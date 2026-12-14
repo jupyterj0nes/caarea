@@ -90,7 +90,21 @@ fn raw_disks_and_volumes_by_what_they_start_with() {
     gpt[511] = 0xAA;
     assert_eq!(image_kind_from_bytes(&gpt, &tail), Some(ImageKind::Raw));
     assert_eq!(image_kind_from_bytes(&head_with(3, b"NTFS    "), &tail), Some(ImageKind::Raw));
-    assert_eq!(image_kind_from_bytes(&head_with(1080, &[0x53, 0xEF]), &tail), Some(ImageKind::Raw));
+    // an ext volume is known by its superblock, not by the two bytes of its magic
+    assert_eq!(image_kind_from_bytes(&head_with(1080, &[0x53, 0xEF]), &tail), None);
+    let mut ext = vec![0u8; 4096];
+    let sb = 1024;
+    ext[sb..sb + 4].copy_from_slice(&65536u32.to_le_bytes()); // inodes
+    ext[sb + 0x04..sb + 0x08].copy_from_slice(&262144u32.to_le_bytes()); // blocks
+    ext[sb + 0x10..sb + 0x14].copy_from_slice(&65000u32.to_le_bytes()); // free inodes
+    ext[sb + 0x18..sb + 0x1C].copy_from_slice(&2u32.to_le_bytes()); // 4 KiB blocks
+    ext[sb + 0x20..sb + 0x24].copy_from_slice(&32768u32.to_le_bytes()); // blocks per group
+    ext[sb + 0x28..sb + 0x2C].copy_from_slice(&8192u32.to_le_bytes()); // inodes per group
+    ext[sb + 0x38..sb + 0x3A].copy_from_slice(&[0x53, 0xEF]);
+    ext[sb + 0x3A] = 1; // clean
+    ext[sb + 0x3C] = 1; // on error: continue
+    ext[sb + 0x4C] = 1; // revision 1
+    assert_eq!(image_kind_from_bytes(&ext, &tail), Some(ImageKind::Raw));
     assert_eq!(image_kind_from_bytes(&head_with(0, b"XFSB"), &tail), Some(ImageKind::Raw));
     assert_eq!(image_kind_from_bytes(&head_with(512, b"LABELONE"), &tail), Some(ImageKind::Raw));
 }

@@ -51,6 +51,11 @@ pub fn user_from_path(path: &Path) -> String {
     let comps: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
     for i in (0..comps.len().saturating_sub(1)).rev() {
         let lc = comps[i].to_ascii_lowercase();
+        // Above the staging folder, or above `ProgramData`, a profile is not the evidence's:
+        // it is the analyst's own, where the temp folder lives.
+        if lc.starts_with("caarea_") || lc == "programdata" {
+            break;
+        }
         if lc == "users" || lc == "documents and settings" {
             let candidate = &comps[i + 1];
             if !candidate.to_ascii_lowercase().ends_with(".dat") {
@@ -90,6 +95,10 @@ mod tests {
         assert_eq!(user_from_path(Path::new(r"C:\Users\bob\AppData\Roaming\x.txt")), "bob");
         assert_eq!(user_from_path(Path::new("/evidence/C/Users/administrator.DEV-SRV01/AppData/x")), "administrator.DEV-SRV01");
         assert_eq!(user_from_path(Path::new(r"C:\Windows\x")), "");
+        // staged under the analyst's profile: the analyst is not the user of the evidence
+        assert_eq!(user_from_path(Path::new("/c/Users/analyst/AppData/Local/Temp/caarea_ingest_1_0/img/ProgramData/Microsoft/Windows/WER/ReportArchive/r/Report.wer")), "");
+        assert_eq!(user_from_path(Path::new("/c/Users/analyst/AppData/Local/Temp/caarea_ingest_1_0/img/Users/bob/AppData/x")), "bob");
+        assert_eq!(user_from_path(Path::new("/c/Users/analyst/case/ProgramData/Microsoft/Windows/WER/r/Report.wer")), "");
     }
 
     #[test]

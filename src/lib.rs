@@ -3,11 +3,15 @@ mod cli;
 pub mod hunt;
 pub mod ingest;
 pub mod parsers;
+pub mod progress;
 pub mod provenance;
 pub mod threads;
 pub mod timeline;
+#[cfg(feature = "ui")]
+pub mod ui;
 pub mod utils;
 
+use std::hash::{Hash, Hasher};
 use std::error::Error;
 use std::fs::File;
 use std::io::Read;
@@ -162,6 +166,37 @@ pub fn dedup_events(events: &mut Vec<Event>) -> usize {
             && later.commandline == first.commandline
             && later.parentprocessname == first.parentprocessname
     });
+    // A carved copy has no path, and with it no user where the user is read from the path
+    // (an error report under a profile). It is the twin of the row that names the user.
+    let twin_key = |e: &Event| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&e.timestamp, &e.computer, artifact_base(&e.artifact), e.event_id, e.pid, &e.target_username, &e.processname, &e.commandline, &e.parentprocessname).hash(&mut h);
+        h.finish()
+    };
+    let carved = |e: &Event| matches!(provenance::split(&e.artifact).1.origin, provenance::Origin::Carved | provenance::Origin::CarvedDeleted);
+    if events.iter().any(|e| carved(e) && e.subject_username.is_empty()) {
+        let named: std::collections::HashSet<u64> = events.iter().filter(|e| !carved(e) && !e.subject_username.is_empty()).map(twin_key).collect();
+        events.retain(|e| !(carved(e) && e.subject_username.is_empty() && named.contains(&twin_key(e))));
+    }
+    // A carved Defender behaviour-monitoring block that was cut says less than the block read
+    // whole (from the log, or from another place on the disk) and nothing else: same process,
+    // same time, each part of what it says among the parts of the other. It is its copy.
+    let bm = |e: &Event| artifact_base(&e.artifact) == "defender:mplog:bm";
+    if events.iter().any(|e| carved(e) && bm(e)) {
+        let process = |e: &Event| (e.timestamp.clone(), e.computer.clone(), e.pid, e.processname.clone());
+        let mut said: std::collections::HashMap<(String, String, u32, String), Vec<String>> = std::collections::HashMap::new();
+        for e in events.iter().filter(|e| bm(e)) {
+            said.entry(process(e)).or_default().push(e.commandline.clone().unwrap_or_default());
+        }
+        events.retain(|e| {
+            if !(carved(e) && bm(e)) {
+                return true;
+            }
+            let mine = e.commandline.as_deref().unwrap_or_default();
+            let parts: Vec<&str> = mine.split(" | ").collect();
+            !said[&process(e)].iter().any(|fuller| fuller.len() > mine.len() && parts.iter().all(|p| fuller.split(" | ").any(|f| f == *p)))
+        });
+    }
     before - events.len()
 }
 
@@ -184,6 +219,61 @@ fn resolve_time_window(
     Ok((start_time.map(|s| s.to_string()), end_time.map(|s| s.to_string())))
 }
 
+/// Where a file given with `-f` goes: to the family that reads it, or nowhere, with the
+/// reason to print. No file is left out without a word.
+#[derive(Debug, PartialEq, Eq)]
+enum FileRoute {
+    Evtx,
+    Hive,
+    Windows,
+    Ntfs,
+    Linux,
+    Skip(String),
+}
+
+/// Decides the route of a `-f` file from its first bytes, its name and the modules asked for
+/// (`all`, `evtx`, `registry`, `windows`, `linux`). A file a family would read, when that
+/// family was left out with `--modules`, is skipped and said so; so is a registry transaction
+/// log (it starts with `regf` as a hive does).
+fn route_file(path: &Path, header: &[u8], modules: &str) -> FileRoute {
+    let run = |family: &str| modules == family || modules == "all";
+    let shown = path.display();
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if utils::is_evtx(header) {
+        if run("evtx") {
+            FileRoute::Evtx
+        } else {
+            FileRoute::Skip(format!("⚠️ {} is an event log and --modules leaves event logs out: skipped", shown))
+        }
+    } else if utils::is_registry_hive(header) {
+        if registry::is_transaction_log_name(&name) {
+            FileRoute::Skip(format!("⚠️ {} is a registry transaction log, not a hive: it belongs with its hive, which replays it when both sit in the same folder. Give the hive, or the folder, instead: skipped", shown))
+        } else if run("registry") {
+            FileRoute::Hive
+        } else {
+            FileRoute::Skip(format!("⚠️ {} is a registry hive and --modules leaves the registry out: skipped", shown))
+        }
+    } else if parsers::windows::is_windows_file(path, header) {
+        if run("windows") {
+            FileRoute::Windows
+        } else {
+            FileRoute::Skip(format!("⚠️ {} is a Windows artifact and --modules leaves the Windows artifacts out: skipped", shown))
+        }
+    } else if parsers::ntfs::is_ntfs_file(path, header) {
+        if run("windows") {
+            FileRoute::Ntfs
+        } else {
+            FileRoute::Skip(format!("⚠️ {} is an $MFT or a change journal and --modules leaves the Windows artifacts out: skipped", shown))
+        }
+    } else if run("linux") {
+        FileRoute::Linux
+    } else if parsers::linux::is_linux_artifact(path) {
+        FileRoute::Skip(format!("⚠️ {} is a Linux artifact and --modules leaves the Linux artifacts out: skipped", shown))
+    } else {
+        FileRoute::Skip(format!("⚠️ No parser of the modules asked for (--modules {}) recognises the file, skipped: {}", modules, shown))
+    }
+}
+
 /// Main function to run the tool
 pub fn run() -> Result<(), Box<dyn Error>> {
     // Child-process mode used by the carver: parse one EVTX file and exit. A corrupt carved
@@ -198,6 +288,44 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     // Build CLI and parse arguments
     let matches = cli::build_cli().get_matches();
+
+    // The window: no evidence is read here, the timelines it opens were written before.
+    if matches.get_flag("ui") {
+        #[cfg(feature = "ui")]
+        {
+            let paths = |name: &str| -> Vec<std::path::PathBuf> { matches.get_many::<String>(name).map(|v| v.map(std::path::PathBuf::from).collect()).unwrap_or_default() };
+            let mut named: Vec<ui::agentlink::Named> = matches.get_many::<String>("ui_event").map(|v| v.filter_map(|e| ui::agentlink::Named::parse(e)).collect()).unwrap_or_default();
+            if let Some(file) = matches.get_one::<String>("ui_events_file") {
+                named.extend(ui::agentlink::named_in_file(Path::new(file))?);
+            }
+            let mut filters = Vec::new();
+            for f in matches.get_many::<String>("ui_filter").into_iter().flatten() {
+                filters.push(ui::data::Clause::parse(f)?);
+            }
+            let mut evidence = paths("directories");
+            evidence.extend(paths("files"));
+            let start = ui::StartOptions {
+                timelines: paths("ui_timeline"),
+                case: matches.get_one::<String>("ui_case").map(std::path::PathBuf::from),
+                evidence,
+                go: matches.get_flag("ui_go"),
+                named,
+                filters,
+                demo: matches.get_one::<String>("ui_demo").cloned(),
+                agent: matches.get_flag("ui_agentc00pr"),
+                hunt: matches.get_flag("ui_hunt"),
+                view: matches.get_one::<String>("ui_view").cloned(),
+                host: matches.get_one::<String>("ui_host").cloned(),
+                still: matches.get_flag("ui_still"),
+                renderer: matches.get_one::<String>("ui_renderer").cloned(),
+                shot: matches.get_one::<String>("ui_shot").map(std::path::PathBuf::from),
+                shot_after: matches.get_one::<f64>("ui_shot_after").copied(),
+            };
+            return ui::run(start).map_err(|e| e.into());
+        }
+        #[cfg(not(feature = "ui"))]
+        return Err("this caarea was built without the window (--no-default-features); build it with `cargo build --release`".into());
+    }
 
     // The worker pool and the memory budget, decided from the machine unless --threads or
     // RAYON_NUM_THREADS says otherwise (`threads`). Nothing downstream depends on either: the
@@ -220,8 +348,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let directories = matches.get_many::<String>("directories").map(|v| v.cloned().collect());
     let files = matches.get_many::<String>("files").map(|v| v.cloned().collect());
     let modules = matches.get_one::<String>("modules").map(|s| s.as_str()).unwrap_or("all");
-    let output = matches.get_one::<String>("output").unwrap();
-    let silent = matches.get_flag("silent");
+    let output = matches.get_one::<String>("output").ok_or("-o/--output is required")?;
+    // The run as JSON lines: the console's words are left out, stdout carries the lines alone.
+    let progress_json = matches.get_flag("progress_json");
+    if progress_json {
+        progress::enable();
+    }
+    let run_started = std::time::Instant::now();
+    let silent = matches.get_flag("silent") || progress_json;
     let overwrite = matches.get_flag("overwrite");
     let toi = matches.get_one::<String>("toi").map(|s| s.as_str());
     let toi_window: f64 = matches
@@ -240,6 +374,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     log_message(silent, &format!("CAAREA v{} - Execution Artifacts Timeliner", env!("CARGO_PKG_VERSION")));
     log_message(silent, "Extracting and analyzing execution artifacts for digital forensics and incident response (DFIR)");
     log_message(silent, &threads::banner(&decision));
+    progress::emit("start", serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "threads": rayon::current_num_threads(), "output": output, "carve": matches.get_flag("carve"), "hunt": matches.get_flag("hunt")}));
 
     // Validate inputs
     cli::validate_input(&directories, &files, output, modules, silent, overwrite)?;
@@ -271,6 +406,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if hunt && Path::new(&hunt_output).exists() && !overwrite {
         return Err(format!("❌ Error: Hunt output file '{}' already exists. Use '--overwrite' to replace it.", hunt_output).into());
     }
+    // said on every run: the switch is of the process, and the window runs several
+    ingest::follow_links_outside(matches.get_flag("follow_links"));
     let workspace = {
         let _t = Phase::start("ingest (stage archives, images, carve)");
         ingest::prepare_evidence(directories.as_deref(), files.as_deref(), silent, stage_dir.as_deref(), carve)?
@@ -282,6 +419,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let run_linux = modules == "linux" || modules == "all";
 
     let mut all_events: Vec<Event> = vec![];
+    let targets_total = workspace.directories.len() + workspace.files.len();
+    let mut targets_done = 0usize;
+    progress::emit("targets", serde_json::json!({"of": targets_total, "directories": workspace.directories.len(), "files": workspace.files.len(), "carved_rows": workspace.events.len()}));
 
     // Process directories. In "all" mode every parser family runs on every directory: a
     // mixed evidence folder (KAPE zips next to UAC tarballs) must not lose one platform.
@@ -289,39 +429,73 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let path = Path::new(dir);
         let hint = workspace.hostname_hint(dir);
         let origin = workspace.origin(dir);
+        // the folder is walked once, in sorted order, for every family (`parsers::scope`)
+        let listing = {
+            let _t = Phase::start(format!("list {}", path.display()));
+            parsers::scope::Listing::of(path, hint)
+        };
+        // a collection or a root file system by its folders; else by the names of its files:
+        // Linux when it holds Linux artifacts and no Windows one (a carved journal)
         let looks_linux = parsers::linux::is_linux_target(path);
+        let linux_alone = !looks_linux && listing.holds_linux_alone();
         log_message(
             silent,
             &format!(
                 "📁 Target {} detected as {}{}{}",
                 path.display(),
-                if looks_linux { "Linux / UAC" } else { "Windows / generic" },
+                if looks_linux {
+                    "Linux / UAC"
+                } else if linux_alone {
+                    "Linux"
+                } else {
+                    "Windows / generic"
+                },
                 hint.map(|h| format!(" [host hint: {}]", h)).unwrap_or_default(),
                 origin.map(|o| format!(" [{}]", o)).unwrap_or_default()
             ),
         );
 
+        let label = workspace.container_label(dir).unwrap_or_else(|| dir.clone());
+        let found = origin.map(|o| o.origin.segment().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "live".to_string());
+        progress::emit("target_start", serde_json::json!({"n": targets_done + 1, "of": targets_total, "target": label, "linux": looks_linux || linux_alone, "host": hint, "found": found}));
         let mut dir_events: Vec<Event> = Vec::new();
+        // each family of sources says what it gave as it ends
+        let family = |name: &str, before: usize, events: &[Event]| {
+            progress::emit("family", serde_json::json!({"family": name, "rows": events.len() - before, "target": label}));
+        };
         if run_evtx {
             let _t = Phase::start(format!("evtx {}", path.display()));
-            dir_events.extend(evtx::process_evtx_target(path, silent)?);
+            let before = dir_events.len();
+            dir_events.extend(evtx::process_evtx_listing(&listing, silent)?);
+            family("evtx", before, &dir_events);
         }
         if run_registry {
             let _t = Phase::start(format!("registry {}", path.display()));
-            dir_events.extend(registry::process_registry_target_with_hint(path, silent, hint)?);
+            let before = dir_events.len();
+            dir_events.extend(registry::process_registry_listing(&listing, silent)?);
+            family("registry", before, &dir_events);
         }
         if run_windows {
             {
                 let _t = Phase::start(format!("windows artifacts {}", path.display()));
-                dir_events.extend(parsers::windows::process_windows_target(path, silent, hint));
+                let before = dir_events.len();
+                dir_events.extend(parsers::windows::process_windows_listing(&listing, silent));
+                family("windows", before, &dir_events);
             }
             let _t = Phase::start(format!("ntfs {}", path.display()));
-            dir_events.extend(parsers::ntfs::process_ntfs_target(path, silent, hint));
+            let before = dir_events.len();
+            dir_events.extend(parsers::ntfs::process_ntfs_listing(&listing, silent));
+            family("ntfs", before, &dir_events);
         }
         if run_linux {
             let _t = Phase::start(format!("linux {}", path.display()));
-            dir_events.extend(parsers::linux::process_linux_target_with_hint(path, silent, hint, tz_override.as_ref())?);
+            let before = dir_events.len();
+            dir_events.extend(parsers::linux::process_linux_listing(&listing, silent, tz_override.as_ref())?);
+            family("linux", before, &dir_events);
         }
+        targets_done += 1;
+        let host = dir_events.first().map(|e| e.computer.clone());
+        progress::emit("target_done", serde_json::json!({"n": targets_done, "of": targets_total, "target": label, "rows": dir_events.len(), "host": host, "total": all_events.len() + dir_events.len()}));
         if let Some(prov) = origin {
             tag_events(&mut dir_events, prov);
         }
@@ -336,51 +510,61 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // Process individual files
     for file in &workspace.files {
         let path = Path::new(file);
+        let rows_before = all_events.len();
+        progress::emit("target_start", serde_json::json!({"n": targets_done + 1, "of": targets_total, "target": file, "file": true}));
 
         // Detect file type by header / magic bytes
         let mut header = [0u8; 8];
         let bytes_read = File::open(path).and_then(|mut f| f.read(&mut header)).unwrap_or(0);
-        let looks_evtx = utils::is_evtx(&header[..bytes_read]);
-        let looks_hive = utils::is_registry_hive(&header[..bytes_read.min(4)]);
-
-        if looks_evtx {
-            if run_evtx {
-                all_events.extend(evtx::process_evtx_target(path, silent)?);
+        match route_file(path, &header[..bytes_read], modules) {
+            // a damaged file is said and the run goes on, as it does for one inside a folder
+            FileRoute::Evtx => match evtx::process_evtx_target(path, silent) {
+                Ok(rows) => all_events.extend(rows),
+                Err(e) => log_message(silent, &format!("⚠️ Warning: cannot parse {}: {}", path.display(), e)),
+            },
+            FileRoute::Hive => match registry::parse_registry_file(path, silent) {
+                Ok(rows) => all_events.extend(rows),
+                Err(e) => log_message(silent, &format!("⚠️ Warning: cannot parse hive {}: {}", path.display(), e)),
+            },
+            FileRoute::Windows => all_events.extend(parsers::windows::process_windows_file(path, &header[..bytes_read], silent).unwrap_or_default()),
+            FileRoute::Ntfs => all_events.extend(parsers::ntfs::process_ntfs_file(path, &header[..bytes_read], silent).unwrap_or_default()),
+            FileRoute::Linux => {
+                let parent = path.parent();
+                let hostname = parent
+                    .map(parsers::linux::detect_linux_hostname)
+                    .unwrap_or_else(|| "LinuxHost".to_string());
+                let tz = tz_override
+                    .clone()
+                    .or_else(|| parent.map(HostTimezone::detect))
+                    .unwrap_or_else(HostTimezone::utc);
+                let mut linux_events = parsers::linux::process_linux_file_tz(path, &hostname, &tz);
+                utils::stamp_source_file(&mut linux_events, &utils::source_file_name(path, path));
+                if linux_events.is_empty() {
+                    log_message(silent, &format!("⚠️ No parser recognised file: {}", path.display()));
+                }
+                all_events.extend(linux_events);
             }
-        } else if looks_hive {
-            if run_registry {
-                all_events.extend(registry::parse_registry_file(path, silent)?);
-            }
-        } else if let Some(win_events) = parsers::windows::process_windows_file(path, &header[..bytes_read], silent) {
-            if run_windows {
-                all_events.extend(win_events);
-            }
-        } else if let Some(ntfs_events) = parsers::ntfs::process_ntfs_file(path, &header[..bytes_read], silent) {
-            if run_windows {
-                all_events.extend(ntfs_events);
-            }
-        } else if run_linux {
-            let parent = path.parent();
-            let hostname = parent
-                .map(parsers::linux::detect_linux_hostname)
-                .unwrap_or_else(|| "LinuxHost".to_string());
-            let tz = tz_override
-                .clone()
-                .or_else(|| parent.map(HostTimezone::detect))
-                .unwrap_or_else(HostTimezone::utc);
-            let mut linux_events = parsers::linux::process_linux_file_tz(path, &hostname, &tz);
-            utils::stamp_source_file(&mut linux_events, &utils::source_file_name(path, path));
-            if linux_events.is_empty() {
-                log_message(silent, &format!("⚠️ No parser recognised file: {}", path.display()));
-            }
-            all_events.extend(linux_events);
-        } else {
-            log_message(silent, &format!("⚠️ File is neither EVTX nor a registry hive, skipped: {}", path.display()));
+            FileRoute::Skip(why) => log_message(silent, &why),
         }
+        targets_done += 1;
+        progress::emit("target_done", serde_json::json!({"n": targets_done, "of": targets_total, "target": file, "rows": all_events.len() - rows_before, "total": all_events.len()}));
     }
 
     // Rows produced by ingestion itself (carved records)
+    progress::emit("reading_done", serde_json::json!({"rows": all_events.len() + workspace.events.len()}));
     all_events.extend(workspace.events.iter().cloned());
+
+    // One host under its short name and its full one (the registry writes `DEV-DC01`, the
+    // event logs of a domain member `DEV-DC01.dev.corp.test`) is one host: folded before the
+    // duplicates, the process tree and the hunt are worked out per host.
+    let folded = {
+        let _t = Phase::start("fold host names");
+        timeline::fold_host_names(&mut all_events)
+    };
+    if !folded.is_empty() {
+        let said: Vec<String> = folded.iter().map(|(from, to, rows)| format!("{} -> {} ({} rows)", from, to, rows)).collect();
+        log_message(silent, &format!("🖥️ One host under two names, its rows put under one: {}", said.join("; ")));
+    }
 
     // Remove exact duplicates (same artifact collected twice)
     let removed = {
@@ -401,9 +585,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
 
     // Hunt over the whole timeline (rows outside the window feed the tree but report nothing).
+    if hunt {
+        progress::emit("hunting", serde_json::json!({"rows": all_events.len()}));
+    }
     let findings = if hunt {
-        let s = start_time.as_deref().and_then(|s| utils::parse_toi_bound(s, false));
-        let e = end_time.as_deref().and_then(|e| utils::parse_toi_bound(e, true));
+        // the hunt's own span, when given: every row stays, only these report
+        let from = matches.get_one::<String>("hunt_from").map(|s| s.as_str()).or(start_time.as_deref());
+        let to = matches.get_one::<String>("hunt_to").map(|s| s.as_str()).or(end_time.as_deref());
+        let s = from.and_then(|s| utils::parse_toi_bound(s, false));
+        let e = to.and_then(|e| utils::parse_toi_bound(e, true));
+        for (flag, given, read) in [("--hunt-from", matches.get_one::<String>("hunt_from"), &s), ("--hunt-to", matches.get_one::<String>("hunt_to"), &e)] {
+            if let (Some(g), None) = (given, read) {
+                return Err(format!("{} '{}' is not a date or a date and time (2026-10-28 or 2026-10-28T14:00:00Z)", flag, g).into());
+            }
+        }
         let _t = Phase::start("hunt rules");
         Some(hunt::run(&all_events, s.as_deref(), e.as_deref()))
     } else {
@@ -434,9 +629,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     let (sorted_timeline, row_tails): (Vec<Event>, Vec<hunt::Tail>) = rows.into_iter().unzip();
     log_message(silent, &format!("Saving timeline to: {}", output));
+    progress::emit("writing", serde_json::json!({"rows": sorted_timeline.len(), "output": output}));
     {
         let _t = Phase::start("write csv");
         timeline::export_timeline(&sorted_timeline, &row_tails, output, silent)?;
+    }
+
+    if matches.get_flag("process_tree") {
+        let path = hunt::tree::default_process_table_path(output);
+        let n = hunt::tree::export_process_table(&sorted_timeline, &path)?;
+        log_message(silent, &format!("🌳 Process table: {} processes saved to: {}", n, path));
     }
 
     if let Some(findings) = findings {
@@ -445,6 +647,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let significant = row_tails.iter().filter(|t| t.hunt == hunt::HUNT_SIGNIFICANT).count();
         let candidate = row_tails.iter().filter(|t| t.hunt == hunt::HUNT_CANDIDATE).count();
         log_message(silent, &format!("🔎 Hunt: {} findings saved to: {} ({} timeline rows judged: {} significant, {} candidate)", findings.len(), hunt_output, judged, significant, candidate));
+        let rules: Vec<serde_json::Value> = hunt::summary(&findings).into_iter().map(|(rule, n)| serde_json::json!({"rule": rule, "n": n})).collect();
+        progress::emit("hunt", serde_json::json!({"findings": findings.len(), "judged": judged, "significant": significant, "candidate": candidate, "rules": rules, "output": hunt_output}));
         for (rule, n) in hunt::summary(&findings) {
             log_message(silent, &format!("   {:<28} {}", rule, n));
         }
@@ -461,6 +665,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // Show total extracted events at the end
     log_message(silent, "✅ Processing completed successfully!");
     log_message(silent, &format!("Extracted a total of {} execution events.", sorted_timeline.len()));
+    progress::emit("end", serde_json::json!({"rows": sorted_timeline.len(), "output": output, "seconds": run_started.elapsed().as_secs_f64()}));
 
     Ok(())
 }
@@ -547,10 +752,80 @@ mod tests {
         assert_eq!(dedup_events(&mut carved_only), 1);
         assert_eq!(carved_only[0].artifact, "linux:shell:bash_history:carved [@0x10]");
 
+        // a carved copy that could not name the user is the twin of the row that does
+        let mut nameless = mk(Origin::Carved, "@0x30");
+        nameless.subject_username = String::new();
+        let mut twins = vec![nameless.clone(), ev(ts, "x.exe", "x.exe", 1)];
+        assert_eq!(dedup_events(&mut twins), 1);
+        assert_eq!(twins[0].subject_username, "u");
+        // alone, or beside another command, it stays
+        let mut alone = vec![nameless, ev(ts, "y.exe", "y.exe", 1)];
+        assert_eq!(dedup_events(&mut alone), 0);
+
+        // a carved behaviour-monitoring block that was cut is the copy of the whole one
+        let block = |artifact: &str, said: &str| Event { artifact: artifact.to_string(), commandline: Some(said.to_string()), ..ev(ts, "evil.exe", "", 7) };
+        let whole = block("defender:mplog:bm", "Defender behaviour-monitoring telemetry: T | signature 9 | session 2 | reported 10-27-2026 09:01:02 (local)");
+        let mut cut = block("defender:mplog:bm", "Defender behaviour-monitoring telemetry: T | session 2");
+        tag_events(std::slice::from_mut(&mut cut), &Provenance::new(Origin::Carved, "@0x9000"));
+        let other = Event { commandline: Some("Defender behaviour-monitoring telemetry: T | session 3".to_string()), ..cut.clone() };
+        let mut blocks = vec![cut.clone(), other.clone(), whole.clone()];
+        assert_eq!(dedup_events(&mut blocks), 1);
+        assert!(blocks.contains(&whole) && blocks.contains(&other) && !blocks.contains(&cut));
+
         let live = ev(ts, "x.exe", "x.exe", 1);
         let mut with_live = vec![mk(Origin::Deleted, ""), live.clone()];
         assert_eq!(dedup_events(&mut with_live), 1);
         assert_eq!(with_live[0], live);
+    }
+
+    #[test]
+    fn every_file_left_out_says_why() {
+        let dir = std::env::temp_dir().join(format!("caarea_route_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let skipped = |r: FileRoute, needle: &str| match r {
+            FileRoute::Skip(why) => assert!(why.contains(needle) && (why.contains("skipped") || why.contains("not parsed")), "{why}"),
+            other => panic!("expected a skip saying '{needle}', got {other:?}"),
+        };
+        let evtx = file("Security.evtx.bak", b"ElfFile\0");
+        assert_eq!(route_file(&evtx, b"ElfFile\0", "all"), FileRoute::Evtx);
+        skipped(route_file(&evtx, b"ElfFile\0", "linux"), "event log");
+
+        let hive = file("SOFTWARE", b"regf\0\0\0\0");
+        assert_eq!(route_file(&hive, b"regf\0\0\0\0", "registry"), FileRoute::Hive);
+        skipped(route_file(&hive, b"regf\0\0\0\0", "evtx"), "registry hive");
+        // a transaction log starts with regf: said, never parsed as a hive, whatever the modules
+        for log in ["SYSTEM.LOG1", "NTUSER.DAT.LOG2"] {
+            let p = file(log, b"regf\0\0\0\0");
+            skipped(route_file(&p, b"regf\0\0\0\0", "all"), "transaction log");
+        }
+
+        // a Prefetch file under another name goes by its first bytes
+        let pf = file("renamed.bin", b"MAM\x04\0\0\0\0");
+        assert_eq!(route_file(&pf, b"MAM\x04\0\0\0\0", "all"), FileRoute::Windows);
+        skipped(route_file(&pf, b"MAM\x04\0\0\0\0", "evtx"), "Windows artifact");
+
+        let mft = file("$MFT", b"FILE0\0\x03\0");
+        assert_eq!(route_file(&mft, b"FILE0\0\x03\0", "windows"), FileRoute::Ntfs);
+        skipped(route_file(&mft, b"FILE0\0\x03\0", "registry"), "$MFT");
+        // `FILE` at the start of something that is no record: not an $MFT
+        let notes = file("notes.txt", b"FILE0 is the first one");
+        assert_eq!(route_file(&notes, b"FILE0 is", "all"), FileRoute::Linux);
+        skipped(route_file(&notes, b"FILE0 is", "windows"), "No parser");
+
+        let audit = file("audit.log", b"type=SYS");
+        assert_eq!(route_file(&audit, b"type=SYS", "all"), FileRoute::Linux);
+        skipped(route_file(&audit, b"type=SYS", "evtx"), "Linux artifact");
+        // a log compressed with bzip2 is read as a .gz one is
+        let bz = file("auth.log.2.bz2", b"BZh91AY&");
+        assert_eq!(route_file(&bz, b"BZh91AY&", "all"), FileRoute::Linux);
+        skipped(route_file(&bz, b"BZh91AY&", "evtx"), "Linux artifact");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

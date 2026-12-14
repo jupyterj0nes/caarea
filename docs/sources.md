@@ -23,7 +23,7 @@ Every source below lands in the same fifteen-column CSV ([the format](csv-format
 | PSReadLine `ConsoleHost_history.txt` | every command typed in an interactive PowerShell | no per-line time: rows carry the file time, in order |
 | `System32\Tasks\**` task XML | author, principal, triggers, every Exec / COM action | row time is the file's modification time |
 | WER `Report.wer` | crashed program, module, exception, PID | `ReportArchive` and `ReportQueue` |
-| Defender `MPLog-*.log`, `MPDetection-*.log` | processes the engine scanned on behalf of (with PID), behaviour-monitoring images, detections | |
+| Defender `MPLog-*.log`, `MPDetection-*.log` | processes the engine scanned on behalf of (with PID), the process each behaviour-monitoring report names (image and PID), detections | a behaviour-monitoring row is dated by the block's own `ProcessCreationTime`, when the process started; the report's name, signature and its own time (host clock) are in the command line |
 | PCA `PcaAppLaunchDic.txt`, `PcaGeneralDb*.txt` (Windows 11) | program launches with time, exit code | |
 | SRUM `SRUDB.dat` | per application and user: runs with start and duration (app timeline, Windows 10 1709+ clients), CPU time and bytes read / written per hour, network bytes per hour (data usage and the newer SDP tables), network connectivity spans; up to 60 days back | pure-Rust ESE reader, dirty databases read as far as their pages allow |
 | Jump Lists (`*.automaticDestinations-ms`, `*.customDestinations-ms`) and `Recent\*.lnk` | which application opened which target and when, access counts, command-line arguments, origin machine | shortcut rows take the shortcut's own file time; well-known AppIDs are named |
@@ -37,6 +37,8 @@ Every source below lands in the same fifteen-column CSV ([the format](csv-format
 | NTUSER.DAT / UsrClass.dat | UserAssist, RunMRU, RecentDocs, TypedPaths, WordWheelQuery, MUICache, Compatibility Assistant store, RecentApps, FeatureUsage, CapabilityAccessManager (camera, microphone, location use per program), Office TrustRecords, profile load/unload | user taken from the path (`Users\<name>\NTUSER.DAT`) |
 | Amcache.hve | files and programs with SHA-1 | |
 
+A row takes its computer from the event itself or, for the files that carry no name (hives other than SYSTEM, Prefetch, task XML, WER, Defender logs, PCA, SRUM, `$MFT`), from the nearest SYSTEM hive above the file. Where a tree holds no SYSTEM hive, its event logs name it: the `Computer` most of their newest records carry (a renamed machine has its old name only in old records). The name of the package the evidence came in is used when the tree names nothing. One host met under its short name and its full one (`DEV-DC01` in the registry, `DEV-DC01.dev.corp.test` in the event logs of a domain member) is put under the short name when both are in the run; a host only ever named in full keeps the full name. A short name written with other capitals (`ws01`, `WS01`) is one host, under the casing most rows carry.
+
 Every `.evtx` in a folder is parsed and filtered by provider and event id, so renamed channel files are fine. Dirty hives are repaired before parsing: `.LOG1`/`.LOG2` entries are verified (Marvin32 hashes), applied in sequence order and only when they belong to that hive. The result matches, byte for byte, what Windows itself produces when it loads the same hive. Freed registry cells and unused `$MFT` records are read by default and carry the `deleted` origin in `artifact`.
 
 ## Linux
@@ -46,8 +48,10 @@ Every `.evtx` in a folder is parsed and filtered by provider and event id, so re
 | `pacct` / `psacct` / `acct` | every terminated process: command, UID, PID, PPID, flags (`struct acct_v3` and legacy `struct acct`, both byte orders) |
 | `audit.log` | `USER_CMD` (sudo) and `execve` calls rebuilt from `SYSCALL` + `EXECVE` + `CWD` + `PROCTITLE`, hex decoded |
 | systemd journal (`/var/log/journal/**/*.journal`, `*.journal~`) | `sudo`, `su`, `pkexec` and cron command lines, units started by systemd, and the first message of every process that logged (PID and command line from the trusted fields). This is where Fedora, RHEL 8+, Arch and Debian 12 keep what `auth.log` used to hold |
-| `auth.log`, `secure`, `cron`, `syslog`, `messages`, `kern.log` | cron jobs, `sudo` commands, `su` switches, kernel segfaults; classic and RFC 3339 timestamps; rotated `.gz` and `.xz` copies are read too |
-| `.bash_history`, `.zsh_history`, `fish_history`, `.python_history`, `.mysql_history`, `.psql_history`, `.sqlite_history`, `.node_repl_history`, `.lesshst`, `.viminfo` | commands (with epoch stamps when present), files edited |
+| `auth.log`, `secure`, `cron`, `syslog`, `messages`, `kern.log` | cron jobs, `sudo` commands, `su` switches, kernel segfaults; classic and RFC 3339 timestamps; rotated `.gz`, `.xz` and `.bz2` copies are read too |
+| `.bash_history`, `.zsh_history`, `fish_history` | shell commands (with epoch stamps when present), as `linux:shell:*` |
+| `.python_history`, `.mysql_history`, `.psql_history`, `.sqlite_history`, `.node_repl_history`, `.irb_history`, `.rediscli_history` | what was typed into the interpreter, as `linux:repl:*`: the interpreter is the process, the statement its command line |
+| `.lesshst`, `.viminfo` | commands run from `less` (`linux:pager:*`), files edited |
 | `dpkg.log`, `apt/history.log`, `dnf.rpm.log`, `yum.log`, `pacman.log`, `zypp/history`, UAC rpm query | package installs, and the exact `apt`, `pacman` and `zypper` command lines with the user who ran them |
 | `/etc/crontab`, `/etc/cron.d/*`, `/var/spool/cron/**`, systemd `.service` and `.timer` units, `/var/lib/systemd/timers/stamp-*` | scheduled jobs, services, timers and when each timer last fired |
 | `wtmp`, `btmp`, `utmp` | logins, logouts, boots, failed logins |
@@ -56,6 +60,8 @@ Every `.evtx` in a folder is parsed and filtered by provider and event id, so re
 | `recently-used.xbel` | documents opened from the desktop |
 | web server access logs | requests to server-side scripts, POSTs, command-injection payloads in the query string |
 | UAC `ps -axo ... lstart`, `running_processes_full_paths.txt` | running processes, deleted binaries still in memory, executions from `/tmp` and `/dev/shm` |
+
+A rotated log compressed with gzip, xz or bzip2 (`auth.log.2.gz`, `audit.log.1.xz`, `syslog.3.bz2`) is inflated and read as the plain one, whatever the log: up to 1 GB inflated, the rest is cut. One that is damaged or cut short gives no rows.
 
 Linux logs that only carry wall-clock time are corrected with the host's own time zone, found in the evidence: see [Time zones](time-zones.md).
 

@@ -1,6 +1,6 @@
 [package]
 name = "caarea"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2021"
 description = "CAAREA - Chronological Artifacts & Activity Reconstruction Engine for Analysis (native Rust DFIR execution timeliner)"
 
@@ -24,9 +24,10 @@ ewf = "0.4"
 ntfs = "0.4"
 mft = "0.7"
 ext4-view = { version = "1.0", features = ["std"] }
-lvm2 = "0.0.3"
 systemd-journal-reader = "0.1.1"
 lzma-rs = "0.3"
+# bzip2 logs (`auth.log.2.bz2`), decoded in Rust: no C code to build
+bzip2-rs = "0.1.2"
 memchr = "2"
 sootmark-ese = "0.1"
 lnk-core = "0.4"
@@ -38,6 +39,20 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 rust-fs-xfs = { version = "0.14", default-features = false }
 rust-fs-core = { version = "0.3", default-features = false }
 
+# The window (`caarea --ui`), only with the `ui` feature: egui drawn by OpenGL or, on a
+# remote desktop or a machine without a GPU driver, by the CPU (softwin).
+eframe = { version = "0.37", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = { version = "0.37", optional = true }
+softwin = { version = "0.1.0", optional = true }
+rfd = { version = "0.17", optional = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
+
+[features]
+# The window is part of the binary, so a double click opens it. `cargo build --release
+# --no-default-features` gives the command line alone, without the window stack.
+default = ["ui"]
+ui = ["dep:eframe", "dep:egui", "dep:softwin", "dep:rfd", "dep:image"]
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_SystemInformation"] }
 
@@ -48,3 +63,6 @@ libc = "0.2"
 opt-level = 3
 lto = "thin"
 codegen-units = 4
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

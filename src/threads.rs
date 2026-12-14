@@ -1,12 +1,18 @@
 //! How many threads a run takes and how much evidence it holds in flight, decided from the
 //! machine when the flags do not say.
 //!
-//! Threads: every core the process may use (`std::thread::available_parallelism`, which honours
-//! an affinity mask and a container's CPU quota), with no figure reserved and no fixed number:
-//! twelve on a desktop of twelve, ninety-six on a server of ninety-six. `--threads N` or
-//! `RAYON_NUM_THREADS` say otherwise; `1` runs every stage in series. The pool is rayon's
-//! global one and every parallel stage shares it (the evtx crate's chunk decoding too), so the
-//! total never exceeds the figure.
+//! Threads, as masstin decides them: the pool is the cores the process may use
+//! (`std::thread::available_parallelism`, which honours an affinity mask and a container's CPU
+//! quota) but one, left to the system: eleven on a desktop of twelve, ninety-five on a server
+//! of ninety-six, one on a machine of one to three. `CAAREA_RESERVE_CORES` leaves more (the
+//! window asks two for the runs it starts: itself and the session need a core of their own).
+//! The pool is the ceiling; what is put to work when a wave of files starts is what the machine
+//! has idle right then, less the cores left to the system, measured over a short moment and
+//! again at most once a second, so the run follows the machine as other work comes and goes.
+//! A small EVTX takes one thread: a pool woken for a handful of chunks costs more than it
+//! saves. `--threads N` or `RAYON_NUM_THREADS` fix the figure instead and nothing is measured;
+//! `1` runs every stage in series. Every parallel stage shares rayon's global pool (the evtx
+//! crate's chunk decoding too), so the total never exceeds the figure.
 //!
 //! Memory: a file being parsed costs several times its size while its records are in flight
 //! (an EVTX measured five times: 10 MB of Security log peak 48 MB above the baseline), and
@@ -20,9 +26,11 @@
 //! timeline does not depend on the budget, the thread count or the memory of the machine.
 
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 static WORKERS: OnceLock<usize> = OnceLock::new();
+static ASKED: OnceLock<bool> = OnceLock::new();
 static BUDGET: OnceLock<u64> = OnceLock::new();
 
 /// What was decided for this run, for the console line.
@@ -34,6 +42,8 @@ pub struct Decision {
     pub cores: usize,
     /// the figure came from `--threads` or `RAYON_NUM_THREADS`
     pub asked: bool,
+    /// cores left to the rest of the machine when the figure was not asked
+    pub reserve: usize,
     /// bytes a wave of files may cost at once
     pub budget: u64,
     /// physical memory free when the run started, when the system said
@@ -50,20 +60,106 @@ pub const EVTX_COST_PER_BYTE: u64 = 5;
 /// decides how many hives share a wave, never what they produce).
 pub const HIVE_COST_PER_BYTE: u64 = 3;
 
-/// The threads for this run: `asked` when it says one or more, every core otherwise; and the
-/// memory budget for the files in flight.
+/// The cores a run leaves to the rest of the machine: one, or what `CAAREA_RESERVE_CORES` says.
+pub fn reserved() -> usize {
+    reserved_from(std::env::var("CAAREA_RESERVE_CORES").ok().as_deref())
+}
+
+/// [`reserved`] from the variable's text: a whole number, one at least; one when it is not one.
+pub fn reserved_from(v: Option<&str>) -> usize {
+    v.and_then(|s| s.trim().parse::<usize>().ok()).filter(|&n| n >= 1).unwrap_or(1)
+}
+
+/// The pool on a machine of `cores` with `reserve` left to the system: the rest when there are
+/// four or more, one thread otherwise.
+pub fn policy_leaving(cores: usize, reserve: usize) -> usize {
+    if cores >= 4 {
+        cores.saturating_sub(reserve.max(1)).max(1)
+    } else {
+        1
+    }
+}
+
+/// The idle cores less the ones left to the system, within the pool, one at least.
+pub fn idle_workers_leaving(idle_cores: f32, workers: usize, reserve: usize) -> usize {
+    ((idle_cores - reserve.max(1) as f32).floor().max(1.0) as usize).min(workers.max(1))
+}
+
+/// The threads worth putting to work right now: the cores idle at this moment less the ones
+/// left to the system, never more than the pool, never less than one; the pool itself when
+/// `--threads` fixed it. Measured over 150 ms, at most once a second.
+pub fn available_now() -> usize {
+    static LAST: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+    let workers = workers();
+    if workers <= 1 || ASKED.get().copied().unwrap_or(false) {
+        return workers;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, n)) = *last {
+        if at.elapsed() < Duration::from_secs(1) {
+            return n;
+        }
+    }
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let idle = idle_fraction(Duration::from_millis(150)).unwrap_or(1.0);
+    let n = idle_workers_leaving(idle * cores as f32, workers, reserved());
+    *last = Some((Instant::now(), n));
+    n
+}
+
+/// Runs a parallel stage on what the machine has idle now: on the global pool when all of it
+/// is free to take, else on a smaller pool of [`available_now`] threads, so every `par_iter`
+/// inside (the evtx crate's too) is held to that figure. The result never depends on it.
+pub fn on_idle_cores<R: Send>(stage: impl FnOnce() -> R + Send) -> R {
+    static POOLS: Mutex<Vec<(usize, Arc<rayon::ThreadPool>)>> = Mutex::new(Vec::new());
+    let n = available_now();
+    if n >= workers() {
+        return stage();
+    }
+    let pool = {
+        let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        match pools.iter().find(|(size, _)| *size == n) {
+            Some((_, p)) => Some(p.clone()),
+            None => rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(move |i| format!("caarea-{}of{}", i, n)).build().ok().map(|p| {
+                let p = Arc::new(p);
+                pools.push((n, p.clone()));
+                p
+            }),
+        }
+    };
+    match pool {
+        Some(p) => p.install(stage),
+        None => stage(),
+    }
+}
+
+/// The threads worth giving an EVTX file of `bytes`: it is decoded a 64 KiB chunk at a time,
+/// and a pool woken for a file of a handful of chunks costs more than it saves. A thread for
+/// every four chunks, the threads of the pool the stage runs on at most, one at least.
+pub fn for_bytes(bytes: u64) -> usize {
+    for_bytes_within(bytes, rayon::current_num_threads())
+}
+
+/// [`for_bytes`] with the ceiling given.
+pub fn for_bytes_within(bytes: u64, ceiling: usize) -> usize {
+    (bytes / 65_536 / 4).clamp(1, ceiling.max(1) as u64) as usize
+}
+
+/// The threads for this run: `asked` when it says one or more, the cores but the ones left to
+/// the system otherwise; and the memory budget for the files in flight.
 pub fn decide(asked: Option<usize>) -> Decision {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let reserve = reserved();
     let (workers, was_asked) = match asked {
         Some(n) if n >= 1 => (n, true),
-        _ => (cores, false),
+        _ => (policy_leaving(cores, reserve), false),
     };
     let free = available_memory();
     let budget = match std::env::var("CAAREA_FILE_BUDGET").ok().and_then(|s| s.trim().parse::<u64>().ok()) {
         Some(b) if b > 0 => b,
         _ => free.map(|m| (m / 4).max(512 << 20)).unwrap_or(2 << 30),
     };
-    Decision { workers, cores, asked: was_asked, budget, free }
+    Decision { workers, cores, asked: was_asked, reserve, budget, free }
 }
 
 /// Builds the global pool with the figure (even when it is the machine's: rayon would otherwise
@@ -73,6 +169,7 @@ pub fn install(d: &Decision) -> Result<(), String> {
         return Ok(());
     }
     let _ = BUDGET.set(d.budget);
+    let _ = ASKED.set(d.asked);
     rayon::ThreadPoolBuilder::new()
         .num_threads(d.workers)
         .thread_name(|i| format!("caarea-{}", i))
@@ -95,7 +192,8 @@ pub fn banner(d: &Decision) -> String {
     let threads = if d.asked {
         format!("{} (asked; the machine has {})", d.workers, d.cores)
     } else {
-        format!("{} ({} core{}; --threads changes it, 1 runs serial)", d.workers, d.cores, if d.cores == 1 { "" } else { "s" })
+        let left = d.cores.saturating_sub(d.workers);
+        format!("{} ({} core{}, {} left to the rest of the machine; fewer while it is busy; --threads fixes it, 1 runs serial)", d.workers, d.cores, if d.cores == 1 { "" } else { "s" }, left)
     };
     let budget = match d.free {
         Some(free) => format!("{} for the files in flight ({} free)", human(d.budget), human(free)),
@@ -155,6 +253,67 @@ pub fn waves(sizes: &[u64], cost_per_byte: u64, budget: u64, workers: usize) -> 
 /// Sizes of the files at `paths`, zero when the file system does not say.
 pub fn sizes_of<P: AsRef<std::path::Path>>(paths: &[P]) -> Vec<u64> {
     paths.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).collect()
+}
+
+/// The share of the machine's cores that sat idle over `window`, when the system tells.
+#[cfg(windows)]
+pub fn idle_fraction(window: Duration) -> Option<f32> {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    }
+    fn times() -> Option<(u64, u64)> {
+        let (mut i, mut k, mut u) = (FileTime::default(), FileTime::default(), FileTime::default());
+        // SAFETY: three out-parameters of the documented size.
+        let ok = unsafe { GetSystemTimes(&mut i, &mut k, &mut u) };
+        let v = |t: FileTime| (t.high as u64) << 32 | t.low as u64;
+        // the kernel time counts the idle time too
+        (ok != 0).then(|| (v(i), v(k) + v(u)))
+    }
+    let (i0, t0) = times()?;
+    std::thread::sleep(window);
+    let (i1, t1) = times()?;
+    let total = t1.saturating_sub(t0);
+    (total > 0).then(|| (i1.saturating_sub(i0) as f32 / total as f32).clamp(0.0, 1.0))
+}
+
+#[cfg(target_os = "linux")]
+pub fn idle_fraction(window: Duration) -> Option<f32> {
+    fn cpu_line() -> Option<(u64, u64)> {
+        let text = std::fs::read_to_string("/proc/stat").ok()?;
+        parse_proc_stat_cpu(text.lines().next()?)
+    }
+    let (i0, t0) = cpu_line()?;
+    std::thread::sleep(window);
+    let (i1, t1) = cpu_line()?;
+    let total = t1.saturating_sub(t0);
+    (total > 0).then(|| (i1.saturating_sub(i0) as f32 / total as f32).clamp(0.0, 1.0))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn idle_fraction(_window: Duration) -> Option<f32> {
+    None
+}
+
+/// `cpu  user nice system idle iowait irq softirq steal …` of /proc/stat: (idle + iowait, total).
+#[allow(dead_code)]
+fn parse_proc_stat_cpu(line: &str) -> Option<(u64, u64)> {
+    let mut it = line.split_whitespace();
+    if it.next()? != "cpu" {
+        return None;
+    }
+    let v: Vec<u64> = it.filter_map(|x| x.parse().ok()).collect();
+    if v.len() < 4 {
+        return None;
+    }
+    let idle = v[3] + v.get(4).copied().unwrap_or(0);
+    Some((idle, v.iter().sum()))
 }
 
 /// Physical memory free right now, bytes, when the system tells.
@@ -221,16 +380,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_core_unless_asked() {
+    fn the_cores_but_one_unless_asked() {
         let d = decide(None);
-        assert_eq!(d.workers, d.cores);
+        assert_eq!(d.workers, policy_leaving(d.cores, d.reserve));
         assert!(!d.asked);
         assert!(d.budget >= 512 << 20);
         let d = decide(Some(3));
         assert_eq!(d.workers, 3);
         assert!(d.asked);
         let d = decide(Some(0));
-        assert_eq!(d.workers, d.cores, "zero means the machine decides");
+        assert_eq!(d.workers, policy_leaving(d.cores, d.reserve), "zero means the machine decides");
+    }
+
+    #[test]
+    fn a_core_is_left_and_what_is_idle_goes_to_work() {
+        assert_eq!(policy_leaving(1, 1), 1);
+        assert_eq!(policy_leaving(3, 1), 1);
+        assert_eq!(policy_leaving(4, 1), 3);
+        assert_eq!(policy_leaving(12, 1), 11);
+        assert_eq!(policy_leaving(12, 2), 10, "the window's runs leave two");
+        assert_eq!(policy_leaving(4, 9), 1, "never fewer than one");
+        assert_eq!(policy_leaving(12, 0), 11, "one at least is left");
+        // eight idle of a pool of eleven: seven go; a busy machine still gets one thread
+        assert_eq!(idle_workers_leaving(8.4, 11, 1), 7);
+        assert_eq!(idle_workers_leaving(8.4, 11, 2), 6);
+        assert_eq!(idle_workers_leaving(0.3, 11, 1), 1);
+        assert_eq!(idle_workers_leaving(100.0, 63, 1), 63);
+        assert_eq!(reserved_from(None), 1);
+        assert_eq!(reserved_from(Some(" 2 ")), 2);
+        assert_eq!(reserved_from(Some("0")), 1);
+        assert_eq!(reserved_from(Some("two")), 1);
+        // before `install` the pool is one, and a stage runs where it is
+        assert_eq!(available_now(), 1);
+        assert_eq!(on_idle_cores(|| 7), 7);
+        // a small log takes one thread, a big one the pool
+        assert_eq!(for_bytes_within(100 << 10, 11), 1);
+        assert_eq!(for_bytes_within(1 << 20, 11), 4);
+        assert_eq!(for_bytes_within(1 << 30, 11), 11);
+        assert_eq!(for_bytes_within(0, 0), 1);
+        assert_eq!(parse_proc_stat_cpu("cpu  100 0 50 800 50 0 0 0 0 0"), Some((850, 1000)));
+        assert_eq!(parse_proc_stat_cpu("cpu0 1 2 3 4"), None);
+        if cfg!(any(windows, target_os = "linux")) {
+            let f = idle_fraction(Duration::from_millis(50)).unwrap();
+            assert!((0.0..=1.0).contains(&f), "{}", f);
+        }
     }
 
     #[test]
@@ -270,9 +463,9 @@ mod tests {
 
     #[test]
     fn banner_says_what_was_decided() {
-        let d = Decision { workers: 12, cores: 12, asked: false, budget: 3 << 30, free: Some(12 << 30) };
-        assert_eq!(banner(&d), "Threads: 12 (12 cores; --threads changes it, 1 runs serial); memory budget 3.0 GiB for the files in flight (12.0 GiB free)");
-        let d = Decision { workers: 1, cores: 8, asked: true, budget: 512 << 20, free: None };
+        let d = Decision { workers: 11, cores: 12, asked: false, reserve: 1, budget: 3 << 30, free: Some(12 << 30) };
+        assert_eq!(banner(&d), "Threads: 11 (12 cores, 1 left to the rest of the machine; fewer while it is busy; --threads fixes it, 1 runs serial); memory budget 3.0 GiB for the files in flight (12.0 GiB free)");
+        let d = Decision { workers: 1, cores: 8, asked: true, reserve: 1, budget: 512 << 20, free: None };
         assert!(banner(&d).starts_with("Threads: 1 (asked; the machine has 8); memory budget 512 MiB"));
     }
 

@@ -1,5 +1,127 @@
 # Changelog
 
+## v0.5.0 (2026-12-14)
+
+### The window: a double click, evidence dropped on it, a case, the timeline
+
+A timeline was read in a spreadsheet, and built on the command line. caarea now has a window, as masstin and faramir do (egui; part of the default build, `--no-default-features` leaves it out). A double click opens it; from a shell caarea is still the command line, and `caarea --ui` opens the window.
+
+- **Evidence in.** Disk images, packages or a folder dropped on the window. It looks under them in the background and says what a run will open; six options, each in words with its flag (hunt, carve, sources, a span of time, Linux time zone, threads and priority); the same run as a command line to copy.
+- **The case.** `<name>.caarea`, a small JSON next to its timeline: the evidence, the options, the last run, how the window was left. Reading again carries verdicts and notes onto the new rows.
+- **The run.** The same binary as a child process with `--progress-json` (new: one JSON object a line), drawn as it goes: the pieces and the parser families while reading, the image as a grid with percentage, bytes and time left while carving, the hunt, what it found. `Stop` ends it at once.
+- **The timeline.** A card per host, tracks per kind of source over time, the rows (filtered on every core, only those in sight drawn), the selected row in words. A right click on a cell: `Contains` / `Does not contain` its text, as chips that add up; copy the cell, the command or the row. `--ui-filter contains=COLUMN:TEXT`.
+- **The hunt.** `Hunt` in the header: what it flagged, the worst row, the rules that fired, and running it, which asks from when the attacker could have been in. New flags `--hunt-from` / `--hunt-to`: the hunt reports only that span; every row stays in the timeline and feeds the process tree.
+- **Dates.** `FROM` / `TO` boxes under the tracks, `Reset the view`, and a span around the selected row.
+- **Processes.** The process tree of a host to walk, and the same processes over time from start to exit.
+- **agentc00pr.** The timeline, a row or the rows shown go into a case of agentc00pr and open there; `--ui-event` / `--ui-events-file` open the window on rows named the way agentc00pr names them to masstin and faramir.
+- `verdict` and `notes` are written back into the CSV; every other column is kept byte for byte. `--ui-still`, `--ui-renderer software`, `--ui-shot`, `--ui-demo`.
+
+- **Asleep when not looked at.** With `Motion` on the window drew thirty frames a second behind another window or minimised too (a third of a core, for hours). It now moves only while it is in front.
+
+On Windows the binary carries the icon of the hound. [The window](docs/window.md).
+
+### The binary starts on a host with no Visual C++ runtime
+
+The Windows build imported `VCRUNTIME140.dll`; on a Windows Server that never had the runtime installed (a lab domain controller) caarea did not start at all (exit `0xC0000135`), so it could not be run in place there. The C runtime is now linked into the binary (`.cargo/config.toml`, `+crt-static`); the same build read that host's live volume (333,857 rows).
+
+### `--process-tree`: the tree the hunt resolved, next to the timeline
+
+The CSV names a parent but not its PID. `--process-tree` writes `<output>.procs.csv`: for each row that starts a process, the row of its parent (by PID and time, or by Sysmon GUID), whether that parent had exited, the parent PID and the exit time when the logs give one. The window draws its tree from it.
+
+### Threads as masstin decides them
+
+The pool took every core. It now leaves one to the system (`CAAREA_RESERVE_CORES` leaves more; a run from the window leaves two and runs below normal priority unless the box is cleared), is one thread on a machine of one to three cores, and is a ceiling: each wave of files measures what the machine has idle and puts that to work, less the cores left, so the run gives way while the machine is busy (`threads::on_idle_cores`). An EVTX takes a thread for every four chunks instead of the whole pool. The Windows file artifacts of a folder (Prefetch, shortcuts, Jump Lists...) are parsed a file per thread, in file order; they were read one after another. `--threads N` fixes the figure as before. The lab: 1.4 s measured, 1.3 s with `--threads 12`, 2.4 s with one thread; the three CSVs are the same bytes.
+
+### What a parser reads from a folder, it reads from a package
+
+A review of how every artifact is picked, on every way in:
+
+- **Archives.** The filter that decides what is unpacked had its own list, shorter than the parsers' rules. It now asks the parsers (`parsers::linux::is_linux_artifact`, `ntfs::is_mft_name` / `is_usn_name`). Read from a zip, a tarball or a UAC package now, as from a folder: journald files, `wtmp` / `btmp` / `utmp`, `cloud-init.log`, mail spools, container configs, `pacman.log`, `dnf.rpm.log`, timer stamps, units under `systemd/user`, rotated web logs (`access_log-2026...`), `$MFT.bin`, `$UsnJrnl-$J`, task definitions exported as `.xml`.
+- **Scheduled tasks with a dot in their name** (`.NET Framework NGEN v4.0.30319`, `updater.exe`) were never read, on any way in: only files with no dot under `Tasks` were looked at.
+- **Linux logs.** Numbered rotations (`secure.1`, `cron.2`) were collected and not read. A rotated `apt/history.log.1.gz` lost its folder when inflated and with it its parser. SUSE's `/var/spool/cron/tabs/<user>`. A compressed file is inflated only when a parser wants what is inside: a 5 GB tarball lying in the folder is no longer put in memory.
+- **The case folder's name no longer leaks into the rows.** A cron table was read as a user's when the word `spool` was anywhere in its path; a shell history took its user from the first `home` in the path, the analyst's own on a Linux workstation.
+- **ext4 images keep each file's own time**, as XFS, NTFS and archives did: cron tables, units, timer stamps and the year of a syslog were dated by the moment of the extraction.
+- **NTFS images:** `Syscache.hve` comes with its transaction logs.
+- **Said, not silent:** a zip whose password is none of the known ones (it looked read and empty); a damaged event log or hive given with `-f` is a warning and the run goes on (it ended the run); a file left out by `--modules`.
+
+### Every way in reads the same places
+
+A second pass over the same review, checked on the lab (a Windows Server and an Ubuntu host read live):
+
+- **Files NTFS keeps compressed** (`ProgramData\Microsoft\Windows\WER` on a server) were copied out of an image or a live volume as their compressed bytes, and gave nothing. They are inflated (LZNT1, `ingest::lznt1`): four reports of the lab server went from no row to four.
+- **A disk image inside an archive** (a KAPE `--vhdx --zip` package) is staged as an image, with its shadow copies and its carving.
+- **Linux images with more than one volume.** Each volume is put at its mount point (`/etc/fstab` by UUID, label, PARTUUID, device or LVM name; by what the volume holds when no table names it), so `/var/log` on its own partition is read. Logical volumes are read in place across their segments. A volume group that lies on several physical volumes of the disk is put together first: each one was read on its own, so a volume was said "not read" while it was, and a file in a segment of the other physical volume was not copied (lab image, two physical volumes, XFS and ext4 volumes: 2,666 rows before, 2,919 after, no warning). More places are taken: units under `/usr/lib/systemd`, `/lib/systemd`, `/run/systemd` and the user folders, podman's `containers.json`, and the histories of the home of every account of `/etc/passwd` (`/var/lib/pgsql`, `/opt/app`...).
+- **NTFS images and live volumes:** each user's own WER reports, and the shortcuts of the Startup folders, the Desktop and Office's Recent.
+- **A folder with several hosts.** Every family walks the folder the same way (a link or junction followed once, entries in name order, loops add nothing), and each file takes the host name and the time zone of its own tree: the nearest SYSTEM hive above it on Windows, the root it lies under on Linux. Only event logs and hives followed links before, so a case folder made of links gave their rows alone. What the evidence says beats the name of the package; a package with a generic name gives no host.
+- **Known by content:** an event log, a hive or a Prefetch file under another name is read from a folder; an ext volume needs a whole superblock, not the two bytes of its magic; a file given with `-f` that starts with `FILE` needs a valid first record to be an `$MFT`.
+- **Histories of interpreters** (`.python_history`, `.mysql_history`, `.psql_history`, `.sqlite_history`, `.node_repl_history`, `.irb_history`, `.rediscli_history`) and of `less` were written as shell commands run by bash. They carry their own names (`linux:repl:*`, `linux:pager:*`): the interpreter is the process, the statement its command line.
+- **A user is a user of the evidence:** a hive staged as `svc_backup_NTUSER.DAT` keeps the whole name; a report under `ProgramData` unpacked beneath the analyst's profile no longer takes the analyst's name; `ntuser.ini`, `.blf` and `.regtrans-ms` are not hives.
+- **Said, not silent:** `.7z`, `.rar`, `.tar.xz`, `.tar.bz2`, `.zst` and bzip2 logs (not read, each said once: a bzip2 log in a folder was said twice); a file that could not be copied out of an image, with its name; a cut-off tarball; a volume with no change journal; every file `-f` leaves out, with the reason. A `.gz` or `.xz` log stops inflating at 1 GB.
+- **`\\.\PhysicalDriveN`** is read as a disk, sized by the system.
+- **The look at the evidence** (the window's inventory) counts by the tests a run makes: a hive by its magic, a zip by its entries, containers that will not be opened apart.
+
+### A host is one host: named by its event logs, and under one name
+
+- **No more `Unknown` beside a named host.** The files that carry no computer name (task XML, WER, Defender logs, PCA, SRUM, Prefetch, `$MFT`, hives other than SYSTEM) took it from the nearest SYSTEM hive, and were `Unknown` in a tree that had none. Such a tree is now named by its event logs: the `Computer` most of their newest records carry (a renamed machine has its old name only in old records; the newest chunk of a few logs is read, not every record). A hive still wins where there is one, and both win over the name of the package. The same name goes to what is carved from an image with no hives, and to a paging file or a memory dump carved beside other evidence.
+- **`DEV-DC01` and `DEV-DC01.dev.corp.test` are one host.** The registry writes the short name, the event logs of a domain member the full one, and the timeline had two hosts. A full name is now put under the short one when both are in the run and the first label is the short name, whatever the case; the run says which. The short name written with other capitals (`ws01` and `WS01`) goes under the casing most rows carry. A host only ever named in full keeps its name; addresses, names that only look alike and earlier names of a machine are left as they are. Only the `computer` column changes. On the lab triage: 183 `Unknown` rows and 3,811 rows under the full name are now the 4,711 rows of `DEV-SRV01`.
+
+### Defender behaviour-monitoring rows carry the process
+
+A `BEGIN BM telemetry` block of `MPLog` gave a row with PID 0 at the time of the log line before it. The row is now the process the block names: its `ProcessID`, its image and, as the time, its `ProcessCreationTime`. The report's name, signature, session and its own time (host clock) are in the command line. One row per report (the lab triage: 14 rows before, 36 now).
+
+### Logs compressed with bzip2 are read
+
+A rotated `.bz2` log (`auth.log.2.bz2`) was named in a warning and left out. It is now inflated and read as `.gz` and `.xz` are (pure-Rust `bzip2-rs`), up to 1 GB inflated. A file written as several streams one after the other (pbzip2, `bzip2` given several files) is read to its last stream.
+
+### Links that lead out of the evidence are not followed
+
+A symbolic link or a junction under a folder given with `-d` is followed only when what it leads to lies inside that folder: in a mounted image or a copied tree an absolute link (`var/log -> /mnt/data/log`, the junction `Users\All Users -> C:\ProgramData`) leads to the disk of the machine caarea runs on, and its files were read as evidence. The links left alone are said once per run, and the window's look under a folder counts them on its card, so a case folder made of links does not read as empty with no reason given. `--follow-links` (in the window, a box of the sixth option, kept in the case) follows them, for a case folder made of links to folders kept elsewhere.
+
+### Images: names, archives, LVM on several disks, 4096-byte sectors
+
+- Two images with the same name in one run (`a\disk.vhdx` and `b\disk.vhdx`, `disk.vhdx` and `disk.raw`) are each staged in a folder of their own. The first keeps the plain name; a later one gets the name, a dash and eight digits made of its path (`disk-5f3a9c21`), the same from run to run, and `source_file` shows it. An image given twice is read once. A volume group with one disk given as an image and another inside an archive (`-f sda.img -f sdb.zip`), or its disks in two archives, is read whole: an image with LVM disks whose group is short of a disk waits until the archives are unpacked, and they are read together (the images of a group were only put together when all were given directly, or all in one archive). A folder kept with `--stage-dir` remembers its image (a file `.caarea-image` in it): another image of the same name given to a later run gets a folder of its own.
+- A disk image unpacked from an archive is removed from the staging folder, with its other segments, once it is read and carved, also under `--stage-dir`. Only the copy caarea unpacked is removed, never a file given as evidence.
+- LVM: a volume group that lies on the disks of several images given in one run is read across them (groups matched by name and UUID). A disk of a group that was not given is named by its PV UUID. A `mirror` or `raid1` volume is read from its first whole leg. A volume that is not read says the type of its segments (`thin` and its pool, `striped` over several disks, `raid5`...). The legs of a mirror and the data of a pool are no longer read as volumes of their own. Checked on images made by LVM itself on the lab host: a volume going from one disk to the other (both orders, and under one `-d`), one disk alone, a RAID 1 from either leg.
+- Disks with 4096-byte sectors (4Kn): the GPT is looked for at byte 512 and then at byte 4096, in images and on `\\.\PhysicalDriveN`; an MBR partition is looked for at its 4096-byte address when its 512-byte one holds nothing. Checked on a 4Kn GPT disk made on the lab host (ext4 and NTFS partitions).
+
+### Messages
+
+- The "Analyzing Linux execution artifacts for host" line is printed only for a host that has Linux artifacts, no longer on a Windows tree.
+- A target with Linux artifacts and no Windows one (a carved journal) is announced as Linux, not as "Windows / generic".
+
+### Carving
+
+- Uncompressed Prefetch of Windows 11 (version 31) is carved, as versions 17 to 30 were.
+- With `--carve`, the paging, swap and hibernation files and the memory dumps (`.dmp`, `.mem`, `.vmem`, `.lime`) found inside a folder are carved; only those given with `-f` were.
+- When the file-system pass cannot read a volume, its allocated `$MFT` records are carved too: they were skipped as already read.
+- The summary of an image counts what its paging files gave (hives known and duplicate, read errors, stalls).
+- Text is carved where it proves itself and carries its own time: WER reports (whole), Defender `MPLog` lines, the two PCA files, and on Linux sources the lines of a web access log that give a time zone. Only what the parser of the file turns into a row is kept; the end of each block is read again in front of the next, so a line or a report cut by a block is seen whole. A carved row carries the host of its disk.
+- A carved copy of a report that is still a file had no user (the user is read from the path) and stood beside the row it copies; it is folded into it. Audit lines and shell history cut by the end of a block are read whole in front of the next block: a part of a line was kept.
+- On the lab server, live with `--carve` (51 GB, 16 min on two cores): a report, 100 Defender lines and 200 PCA lines written under names no parser claims came back from the raw bytes, at their offsets, with the host of the disk.
+- Deleted files, checked on file systems that do not discard what is freed (lab, images built on Linux): on ext4, 60 of 60 audit records, 80 of 80 web lines, 40 of 40 history commands and the journal came back; on NTFS, 200 of 200 PCA lines, 100 of 100 Defender lines and 3 of 3 reports. On a disk that takes discards (the lab's cloud disk, a VHDX) the freed clusters read as zeros and there is nothing to find.
+- **Text inside NTFS-compressed clusters.** `ProgramData\Microsoft\Windows\WER` is a compressed folder on a server: once a `Report.wer` was deleted, its clusters held LZNT1 and the search for its words found nothing. `--carve` now looks at the start of every sector for the header of a compressed chunk followed by what LZNT1 writes first for UTF-16 text, inflates the unit that starts there (each chunk must give its 4096 bytes) and reads the text with the carvers of plain text: reports, Defender log lines, PCA lines. The rows say so and carry the offset of the clusters: `wer:carved [@0x1d3c000 1 report(s) from compressed clusters]`. A report found both ways is written once, and one that is still a file folds into its live row. A report longer than one unit (64 KB) is followed while what comes next reads as report lines: to the next cluster, or sixteen clusters after the start of the unit, where Windows writes the next one; when the next unit is in neither place it ends at the last whole line read. Checked on the lab: four reports deleted from a compressed folder of an NTFS volume written on Linux came back, four of four; three kept in a compressed folder written by Windows Server came back from the raw clusters, the one of 94 KB cut at its first unit.
+- Defender behaviour-monitoring blocks (`BEGIN BM telemetry` ... `END BM telemetry`) are carved, plain or compressed: the process a block names, with its PID, at its `ProcessCreationTime`. A block cut short is kept only when image, PID and creation time are in the whole lines left, and is left out when the whole block is in the run too.
+- `CAAREA_TIMING=1` splits the time of a carve by source. The aligned scan has a one-word first test: 0.8 s to 0.7 s on the two test images, with the new text carving in.
+
+### The timeline is written whole or not at all
+
+The CSV is written beside itself and put in place when complete, and the write is flushed and checked: a run that is stopped, or a disk that fills, leaves the timeline that was there. The window said so and it was not true.
+
+The window, where it did its work on the frame's own thread or kept more than it needed:
+
+- **Filtering** is done by a worker; the rows shown stay until the new ones arrive, Find waits 150 ms after the last key, and only the newest answer is taken.
+- **A verdict or a note** rewrites only its two fields: the rest of the file is copied byte for byte (line ends, short records, bytes that are not UTF-8), by one writer thread, under a temporary name of its own. A write that fails is said and made again; closing writes what is pending, a note still being typed included.
+- **Memory:** a row is 224 bytes at most plus its time and its command line (it was about 392 plus fifteen strings); the file is streamed, the columns with few values are shared.
+- **The table scrolls by row number**, so the row clicked is the row drawn at five million rows.
+- **A run that is stopped** ends with its children (a Job object on Windows), and the wait no longer holds the lock a stop needs. A thread that died is said once instead of waited for.
+- **The case file** keeps keys it does not know at every level, and merges with what another program wrote meanwhile.
+- **Filters:** spaces at the ends of a value count; "Show it in the timeline" clears only what hides the row and says what; a timeline of an older caarea (other columns) is refused instead of read with its columns shifted.
+- Scans of dropped evidence stop when asked and run three at a time; `WHERE TO START` lists a process once; the events file left for agentc00pr is removed.
+
+In the window: a run does not start while the timeline is still being read (the marks it carries over were taken from an empty table); marks made during a run that is stopped or fails are written; a second timeline dropped while the first is loading keeps both; a reading that breaks is said instead of waiting for ever; the header no longer goes over every row on every frame, and frames are thirty a second on both renderers; rows named by the thousand are matched by their second; a filter on a name with letters outside ASCII finds it; the time is filtered as the table shows it; a stopped run's unpacked evidence is removed from the temporary folder.
+
+Tests: the CSV round trip, the tree from the table and guessed from names, the lanes, the layout of the tree the filters of a cell, rows named by agentc00pr, the case file, the inventory of a folder, the progress lines the wheel, the keys, a drag and a right click fed to the window as events (306 unit tests; 260 without the window).
+
 ## v0.4.3 (2026-11-25)
 
 ### QCOW2 disk images are read

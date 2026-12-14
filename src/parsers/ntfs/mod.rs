@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::Local;
-use walkdir::WalkDir;
 
 use crate::parsers::evtx::Event;
 use crate::parsers::windows::detect_hostname;
@@ -128,27 +127,33 @@ pub fn is_usn_name(name: &str) -> bool {
 
 /// Walks `target` for `$MFT` and `$UsnJrnl:$J` copies and returns the execution rows.
 pub fn process_ntfs_target(target: &Path, silent: bool, hint: Option<&str>) -> Vec<Event> {
+    process_ntfs_listing(&crate::parsers::scope::Listing::of(target, hint), silent)
+}
+
+/// [`process_ntfs_target`] on a folder already walked. Each file takes the computer name of
+/// the nearest SYSTEM hive above it, and each journal the folders of the nearest `$MFT`, so
+/// two hosts, or two volumes of one, in the same folder are not mixed.
+pub fn process_ntfs_listing(listing: &crate::parsers::scope::Listing, silent: bool) -> Vec<Event> {
+    let target = listing.root.as_path();
     let mut mfts: Vec<PathBuf> = Vec::new();
     let mut usns: Vec<PathBuf> = Vec::new();
-    for entry in WalkDir::new(target).into_iter().flatten() {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
+    for path in &listing.files {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         if is_mft_name(&name) {
-            mfts.push(entry.into_path());
+            mfts.push(path.clone());
         } else if is_usn_name(&name) {
-            usns.push(entry.into_path());
+            usns.push(path.clone());
         }
     }
     if mfts.is_empty() && usns.is_empty() {
         return Vec::new();
     }
-    let computer = detect_hostname(target, hint);
+    let hosts = listing.windows_hosts();
     let mut events = Vec::new();
-    let mut dirs: HashMap<u64, String> = HashMap::new();
+    // the folders each $MFT names, placed where the $MFT sits (an $MFT that gave none is left out)
+    let mut dirs_found: Vec<(PathBuf, HashMap<u64, String>)> = Vec::new();
     for path in &mfts {
-        match mft::parse_mft_file(path, &computer) {
+        match mft::parse_mft_file(path, hosts.of(path)) {
             Ok(res) => {
                 log_message(
                     silent,
@@ -161,8 +166,8 @@ pub fn process_ntfs_target(target: &Path, silent: bool, hint: Option<&str>) -> V
                         res.deleted_rows
                     ),
                 );
-                if dirs.is_empty() {
-                    dirs = res.dirs;
+                if !res.dirs.is_empty() {
+                    dirs_found.push((path.clone(), res.dirs));
                 }
                 let mut rows = res.events;
                 crate::utils::stamp_source_file(&mut rows, &crate::utils::source_file_name(target, path));
@@ -171,8 +176,10 @@ pub fn process_ntfs_target(target: &Path, silent: bool, hint: Option<&str>) -> V
             Err(e) => log_message(silent, &format!("  ⚠️ $MFT {}: {}", path.display(), e)),
         }
     }
+    let dirs_of = crate::parsers::scope::Nearest::new(target, dirs_found);
+    let no_dirs: HashMap<u64, String> = HashMap::new();
     for path in &usns {
-        match usn::parse_usn_file(path, &computer, &dirs) {
+        match usn::parse_usn_file(path, hosts.of(path), dirs_of.of(path).unwrap_or(&no_dirs)) {
             Ok(res) => {
                 log_message(
                     silent,
@@ -194,12 +201,27 @@ pub fn process_ntfs_target(target: &Path, silent: bool, hint: Option<&str>) -> V
     events
 }
 
+/// Is the file an `$MFT`: by its name, or by its content? `FILE` alone starts many things, so
+/// the first record must hold (sizes that fit, update-sequence fixups in place).
+fn looks_like_mft(path: &Path, name: &str, header: &[u8]) -> bool {
+    is_mft_name(name) || (header.starts_with(b"FILE") && starts_with_file_record(path))
+}
+
+/// Would [`process_ntfs_file`] take this file?
+pub fn is_ntfs_file(path: &Path, header: &[u8]) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    looks_like_mft(path, &name, header) || is_usn_name(&name)
+}
+
 /// A single `$MFT` or `$J` given with `-f`. `None` when the file is neither.
 pub fn process_ntfs_file(path: &Path, header: &[u8], silent: bool) -> Option<Vec<Event>> {
     let name = path.file_name()?.to_string_lossy().to_string();
-    let looks_mft = is_mft_name(&name) || header.starts_with(b"FILE0") || header.starts_with(b"FILE");
+    let looks_mft = looks_like_mft(path, &name, header);
+    if !looks_mft && !is_usn_name(&name) {
+        return None;
+    }
     let computer = path.parent().map(|p| detect_hostname(p, None)).unwrap_or_else(|| "Unknown".to_string());
-    if looks_mft && (is_mft_name(&name) || header.starts_with(b"FILE")) {
+    if looks_mft {
         return match mft::parse_mft_file(path, &computer) {
             Ok(res) => {
                 let mut rows = res.events;
@@ -229,9 +251,59 @@ pub fn process_ntfs_file(path: &Path, header: &[u8], silent: bool) -> Option<Vec
     None
 }
 
+/// Does the file start with a whole `$MFT` record: the `FILE` header with sizes that fit and
+/// the update-sequence fixups where they say they are?
+fn starts_with_file_record(path: &Path) -> bool {
+    use std::io::Read;
+    let mut buf = vec![0u8; 4096];
+    let mut got = 0;
+    if let Ok(mut f) = std::fs::File::open(path) {
+        while got < buf.len() {
+            match f.read(&mut buf[got..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
+            }
+        }
+    }
+    blockcarve::ntfs::file_record_size(&buf[..got]).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_only_starts_with_file_is_not_an_mft() {
+        let dir = std::env::temp_dir().join(format!("caarea_ntfs_f_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // a text that happens to start with FILE
+        let text = dir.join("notes.bin");
+        std::fs::write(&text, b"FILE0 list of things, nothing like a record ...........................").unwrap();
+        assert!(process_ntfs_file(&text, b"FILE0 li", true).is_none());
+        // a real record under any name is taken
+        let rec = dir.join("dump.bin");
+        let mut r = vec![0u8; 1024];
+        r[0..4].copy_from_slice(b"FILE");
+        r[4..6].copy_from_slice(&0x30u16.to_le_bytes()); // update sequence: offset, count
+        r[6..8].copy_from_slice(&3u16.to_le_bytes());
+        r[20..22].copy_from_slice(&0x38u16.to_le_bytes()); // first attribute
+        r[22] = 1;
+        r[24..28].copy_from_slice(&0x60u32.to_le_bytes()); // used, allocated
+        r[28..32].copy_from_slice(&1024u32.to_le_bytes());
+        r[0x30..0x32].copy_from_slice(&[0x11, 0x22]);
+        r[510..512].copy_from_slice(&[0x11, 0x22]);
+        r[1022..1024].copy_from_slice(&[0x11, 0x22]);
+        r[0x38..0x3c].copy_from_slice(&0xffff_ffffu32.to_le_bytes()); // end of attributes
+        std::fs::write(&rec, &r).unwrap();
+        assert!(starts_with_file_record(&rec));
+        assert!(process_ntfs_file(&rec, b"FILE0\0\x03\0", true).is_some());
+        // the name alone still decides for a file called $MFT
+        let named = dir.join("$MFT");
+        std::fs::write(&named, b"FILE0 damaged first record").unwrap();
+        assert!(process_ntfs_file(&named, b"FILE0 da", true).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn system_paths() {

@@ -45,6 +45,40 @@ pub fn is_supported_archive(path: &Path) -> bool {
         || filename.ends_with(".tar")
 }
 
+/// A container caarea does not open, by its name, and why: said once for each such file,
+/// so evidence packed in one is not taken for evidence read. A `.gz` or `.xz` that is a log
+/// the Linux parsers inflate is not one, nor a compressed manual page.
+pub fn unsupported_container(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    let ends = |suffixes: &[&str]| suffixes.iter().any(|x| name.ends_with(x));
+    if is_supported_archive(path) {
+        return None;
+    }
+    if ends(&[".7z"]) || name.contains(".7z.0") {
+        return Some("7-Zip archives are not read");
+    }
+    if ends(&[".rar"]) {
+        return Some("RAR archives are not read");
+    }
+    if ends(&[".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tbz", ".tar.zst", ".tzst", ".tar.lz4", ".tar.lzma"]) {
+        return Some("a tar archive is read plain or gzip-compressed (.tar, .tar.gz, .tgz), not under this compression");
+    }
+    if ends(&[".zst", ".lz4", ".bz2"]) {
+        return Some("this compression is not read");
+    }
+    if ends(&[".gz", ".xz"]) {
+        // a rotated log is inflated by the parser that reads it; any other log, and a manual
+        // page, are what they are named and hold nothing packed
+        let plain = &name[..name.len() - 3];
+        let manual = plain.rsplit_once('.').is_some_and(|(_, section)| section.len() <= 4 && section.starts_with(|c: char| c.is_ascii_digit()));
+        if crate::parsers::linux::is_linux_artifact(path) || manual || plain.contains(".log") {
+            return None;
+        }
+        return Some("a compressed file that is neither a tar archive nor a log");
+    }
+    None
+}
+
 /// Checks if an archive entry is a relevant forensic artifact for execution timelining
 pub fn is_relevant_artifact(entry_name: &str) -> bool {
     let lower = entry_name.replace('\\', "/").to_lowercase();
@@ -87,7 +121,19 @@ pub fn is_relevant_artifact(entry_name: &str) -> bool {
         || file_name == "recentfilecache.bcf"
         || file_name == "objects.data"
         || (file_name.starts_with("pcageneraldb") && file_name.ends_with(".txt"))
-        || (lower.contains("/tasks/") && !file_name.contains('.'))
+        || lower.contains("/tasks/")
+        || lower.starts_with("tasks/")
+        || file_name.ends_with(".xml")
+    {
+        return true;
+    }
+
+    // What the parsers themselves go by: the names of an `$MFT` or a journal copy, and every
+    // file the Linux family would read (journald, wtmp, containers, cloud-init, timers...), so
+    // a parser reached from a folder is reached from a package
+    if crate::parsers::ntfs::is_mft_name(file_name)
+        || crate::parsers::ntfs::is_usn_name(file_name)
+        || crate::parsers::linux::is_linux_artifact(Path::new(&format!("/{}", lower)))
     {
         return true;
     }
@@ -170,6 +216,12 @@ pub fn is_relevant_artifact(entry_name: &str) -> bool {
         return true;
     }
 
+    // A disk image and its segments (KAPE's zipped VHDX): unpacked whole, then read as an
+    // image given directly
+    if crate::ingest::image::is_image_entry_name(entry_name) {
+        return true;
+    }
+
     // Triage metadata markers (useful to preserve triage context)
     if file_name == "_kape.cli" || file_name == "client_info.json" || file_name == "manifest.json" || file_name == "uac.log" {
         return true;
@@ -232,6 +284,56 @@ fn extraction_dir_for(archive_path: &Path, dest_base: &Path) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     abs.to_string_lossy().hash(&mut hasher);
     dest_base.join(format!("{}__{:08x}", stem_clean, hasher.finish() as u32))
+}
+
+/// Where the disk images found inside an archive are staged: beside the archive's own
+/// folder, under the same name, so the label of what comes out of them starts with the
+/// archive's (`kape-ws07/disk/live`).
+pub fn images_dir_for(archive_path: &Path, dest_base: &Path) -> PathBuf {
+    let own = extraction_dir_for(archive_path, dest_base);
+    let name = own.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let stem = name.rsplit_once("__").map(|(s, _)| s.to_string()).unwrap_or(name);
+    let abs = fs::canonicalize(archive_path).unwrap_or_else(|_| archive_path.to_path_buf());
+    let mut hasher = DefaultHasher::new();
+    (abs.to_string_lossy().to_string() + "#images").hash(&mut hasher);
+    dest_base.join(format!("{}__{:08x}", stem, hasher.finish() as u32))
+}
+
+/// What unpacking one archive, and the archives inside it, gave and did not give.
+#[derive(Debug, Default)]
+pub struct UnpackedArchive {
+    /// The folders to read, the archive's own first.
+    pub dirs: Vec<PathBuf>,
+    /// Disk images found among what was unpacked: each is to be read as an image given
+    /// directly (extraction, shadow copies, carving).
+    pub images: Vec<PathBuf>,
+    /// Entries that could not be read or written whole; nothing of them is staged.
+    pub failed: Vec<String>,
+    /// Containers inside that are not opened, each with the reason.
+    pub unopened: Vec<(String, &'static str)>,
+}
+
+/// Writes one archive entry to `out_path`, whole or not at all: what could not be written
+/// to its end (a full disk, a damaged entry, a wrong checksum) is removed, so a truncated
+/// artifact is never parsed as a whole one. `size` is the length the archive gives for the
+/// entry, when it gives one: a stream that ends early reads as a short file with no error.
+pub(crate) fn write_entry<R: Read>(from: &mut R, out_path: &Path, size: Option<u64>) -> io::Result<File> {
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut out_file = File::create(out_path)?;
+    let copied = io::copy(from, &mut out_file).and_then(|n| match size {
+        Some(whole) if n != whole => Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("{} of its {} bytes are in the archive", n, whole))),
+        _ => Ok(n),
+    });
+    match copied {
+        Ok(_) => Ok(out_file),
+        Err(e) => {
+            drop(out_file);
+            let _ = fs::remove_file(out_path);
+            Err(e)
+        }
+    }
 }
 
 /// Reads the top-level entries of a ZIP without deep extraction
@@ -368,6 +470,16 @@ fn cortex_online_mtimes<R: Read + io::Seek>(archive: &mut ZipArchive<R>) -> std:
 /// `<collector>/`. Returns (files put back at their path, files kept under
 /// their collector).
 pub fn unpack_cortex_online(zip_path: &Path, target_dir: &Path, silent: bool) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+    let mut failed = Vec::new();
+    let done = unpack_cortex_online_into(zip_path, target_dir, silent, &mut failed)?;
+    if !failed.is_empty() {
+        log_message(silent, &format!("⚠️ {}: {} file(s) could not be written whole and are left out: {}", zip_path.display(), failed.len(), crate::ingest::first_few(&failed)));
+    }
+    Ok(done)
+}
+
+/// [`unpack_cortex_online`], with the files that could not be written whole named in `failed`.
+fn unpack_cortex_online_into(zip_path: &Path, target_dir: &Path, silent: bool, failed: &mut Vec<String>) -> Result<(usize, usize), Box<dyn std::error::Error>> {
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file)?;
     let mtimes = cortex_online_mtimes(&mut archive);
@@ -416,7 +528,13 @@ pub fn unpack_cortex_online(zip_path: &Path, target_dir: &Path, silent: bool) ->
         }
 
         for j in 0..inner.len() {
-            let Ok(mut f) = inner.by_index(j) else { continue };
+            let mut f = match inner.by_index(j) {
+                Ok(f) => f,
+                Err(e) => {
+                    failed.push(format!("{name}: entry {j} ({e})"));
+                    continue;
+                }
+            };
             if f.is_dir() {
                 continue;
             }
@@ -433,13 +551,14 @@ pub fn unpack_cortex_online(zip_path: &Path, target_dir: &Path, silent: bool) ->
             }
             let as_staged = relative.to_string_lossy().replace('\\', "/");
             let out_path = target_dir.join(relative);
-            if let Some(parent) = out_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let Ok(mut out_file) = File::create(&out_path) else { continue };
-            if io::copy(&mut f, &mut out_file).is_err() {
-                continue;
-            }
+            let whole = f.size();
+            let out_file = match write_entry(&mut f, &out_path, Some(whole)) {
+                Ok(file) => file,
+                Err(e) => {
+                    failed.push(format!("{as_staged} ({e})"));
+                    continue;
+                }
+            };
             // on a usr-merged system /lib, /bin and /sbin are /usr/lib, /usr/bin and
             // /usr/sbin: the listing names a file one way and the collector the other
             let listed = host_path.as_ref().and_then(|p| {
@@ -473,9 +592,14 @@ pub fn unpack_cortex_online(zip_path: &Path, target_dir: &Path, silent: bool) ->
 
 /// Inspects an archive to detect triage package type and hostname
 pub fn inspect_triage_archive(path: &Path) -> Option<TriageInfo> {
-    let path_str = path.to_string_lossy().to_string();
     let entries = read_zip_top_entries(path).unwrap_or_default();
-    let kind = detect_triage_type(&path_str, &entries).unwrap_or(TriageType::Generic);
+    Some(inspect_triage_entries(path, &entries))
+}
+
+/// [`inspect_triage_archive`] for an archive whose list of entries is already read.
+pub fn inspect_triage_entries(path: &Path, entries: &[String]) -> TriageInfo {
+    let path_str = path.to_string_lossy().to_string();
+    let kind = detect_triage_type(&path_str, entries).unwrap_or(TriageType::Generic);
     let hostname = if kind == TriageType::CortexXdrOnline {
         // the host as the agent reported it; the name of the download is the fallback
         cortex_online_hostname(path).or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string()))
@@ -483,11 +607,11 @@ pub fn inspect_triage_archive(path: &Path) -> Option<TriageInfo> {
         extract_triage_hostname(&path_str, kind)
     };
 
-    Some(TriageInfo {
+    TriageInfo {
         kind,
         source_path: path_str,
         hostname,
-    })
+    }
 }
 
 /// Recursively unpacks relevant artifacts from an archive (ZIP, TAR, GZ) into a staging directory
@@ -496,7 +620,43 @@ pub fn unpack_archive_recursive(
     dest_base: &Path,
     silent: bool,
 ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
-    unpack_archive_at_depth(archive_path, dest_base, silent, 0)
+    Ok(unpack_archive_with_images(archive_path, dest_base, silent)?.dirs)
+}
+
+/// [`unpack_archive_recursive`], with the disk images found inside, and what was not read:
+/// said here once for the archive and everything nested in it.
+pub fn unpack_archive_with_images(archive_path: &Path, dest_base: &Path, silent: bool) -> Result<UnpackedArchive, Box<dyn std::error::Error>> {
+    let mut out = UnpackedArchive::default();
+    unpack_archive_at_depth(archive_path, dest_base, silent, 0, &mut out)?;
+    out.images.sort();
+    out.images.dedup();
+    if !out.failed.is_empty() {
+        log_message(
+            silent,
+            &format!("⚠️ {}: {} file(s) could not be read or written whole and are left out: {}", archive_path.display(), out.failed.len(), crate::ingest::first_few(&out.failed)),
+        );
+    }
+    for (name, why) in out.unopened.iter().take(crate::ingest::MOST_NAMED) {
+        log_message(silent, &format!("⚠️ {} inside {} is not opened: {}", name, archive_path.display(), why));
+    }
+    if out.unopened.len() > crate::ingest::MOST_NAMED {
+        log_message(silent, &format!("⚠️ and {} more container(s) inside {} are not opened", out.unopened.len() - crate::ingest::MOST_NAMED, archive_path.display()));
+    }
+    Ok(out)
+}
+
+/// A file unpacked from an archive that is a disk image to read. A container format is
+/// taken by its name or its content; a raw copy (`.dd`, `.raw`, `.img`, `.001`, or no image
+/// name at all) only when its content is a disk's, since an archive of a Linux root holds
+/// files with those names that are nothing of the kind (`initrd.img`).
+pub fn is_image_inside_archive(path: &Path) -> bool {
+    use crate::ingest::image::{is_image_file, is_supported_image, sniff_image_kind};
+    if !is_supported_image(path) {
+        return false;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let raw_name = !is_image_file(path) || [".dd", ".raw", ".img", ".001"].iter().any(|x| name.ends_with(x));
+    !raw_name || sniff_image_kind(path).is_some()
 }
 
 fn unpack_archive_at_depth(
@@ -504,13 +664,14 @@ fn unpack_archive_at_depth(
     dest_base: &Path,
     silent: bool,
     depth: usize,
-) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    out: &mut UnpackedArchive,
+) -> Result<(), Box<dyn std::error::Error>> {
     if depth > MAX_NESTING_DEPTH {
         log_message(
             silent,
             &format!("⚠️ Skipping {}: archive nesting deeper than {} levels", archive_path.display(), MAX_NESTING_DEPTH),
         );
-        return Ok(vec![]);
+        return Ok(());
     }
 
     let target_dir = extraction_dir_for(archive_path, dest_base);
@@ -522,10 +683,11 @@ fn unpack_archive_at_depth(
         // A Cortex XDR online triage keeps each collector's files in a zip of
         // its own, under made-up names (`entry_1_0/auth.log`); its manifest
         // says where each one was. The package is rebuilt as the tree of the
-        // host, one evidence root, and nothing is left to unpack after that.
+        // host, one evidence root. What else the zip holds is then unpacked
+        // as any archive's: nothing of it is passed over.
         let entries = read_zip_top_entries(archive_path).unwrap_or_default();
         if crate::ingest::triage::is_cortex_online_layout(&entries) {
-            let (placed, loose) = unpack_cortex_online(archive_path, &target_dir, silent)?;
+            let (placed, loose) = unpack_cortex_online_into(archive_path, &target_dir, silent, &mut out.failed)?;
             log_message(
                 silent,
                 &format!(
@@ -533,27 +695,35 @@ fn unpack_archive_at_depth(
                     if loose > 0 { format!(", {loose} with no manifest entry kept under their collector") } else { String::new() }
                 ),
             );
-            return Ok(vec![target_dir]);
+            let own = |name: &str| crate::ingest::triage::is_cortex_online_collector_zip(name) || crate::ingest::triage::is_cortex_online_table(name);
+            let others = entries.iter().filter(|n| !n.ends_with('/') && !own(n)).count();
+            let staged = unpack_zip(archive_path, &target_dir, silent, &|name| !own(name), out)?;
+            if others > 0 {
+                log_message(silent, &format!("  └─ {others} file(s) of the package are outside its collectors and tables: {staged} of them are artifacts and were staged as any archive's"));
+            }
+        } else {
+            unpack_zip(archive_path, &target_dir, silent, &|_| true, out)?;
         }
-        unpack_zip(archive_path, &target_dir, silent)?;
     } else if path_str.ends_with(".tar.gz") || path_str.ends_with(".tgz") {
-        unpack_tar_gz(archive_path, &target_dir, silent)?;
+        unpack_tar_gz(archive_path, &target_dir, silent, out)?;
     } else if path_str.ends_with(".tar") {
-        unpack_tar(archive_path, &target_dir, silent)?;
+        unpack_tar(archive_path, &target_dir, silent, out)?;
     }
 
-    let mut all_dirs = vec![target_dir.clone()];
+    out.dirs.push(target_dir.clone());
 
-    // Check for nested archives inside the newly extracted directory and unpack them
-    let nested_dirs = scan_and_unpack_nested(&target_dir, dest_base, silent, depth + 1)?;
-    all_dirs.extend(nested_dirs);
-
-    Ok(all_dirs)
+    // Nested archives inside the newly extracted directory are unpacked; disk images are
+    // handed back to be read as images
+    scan_and_unpack_nested(&target_dir, dest_base, silent, depth + 1, out)
 }
 
 /// Resolves the destination for an entry, or `None` when the entry must be skipped.
-fn destination_for(entry_name: &str, target_dir: &Path, silent: bool) -> Option<PathBuf> {
+fn destination_for(entry_name: &str, target_dir: &Path, silent: bool, out: &mut UnpackedArchive) -> Option<PathBuf> {
     if !is_relevant_artifact(entry_name) {
+        // not unpacked; a container that may hold evidence is named, not passed over
+        if let Some(why) = unsupported_container(Path::new(&format!("/{}", entry_name.replace('\\', "/")))) {
+            out.unopened.push((entry_name.to_string(), why));
+        }
         return None;
     }
     match safe_relative_path(entry_name) {
@@ -566,7 +736,8 @@ fn destination_for(entry_name: &str, target_dir: &Path, silent: bool) -> Option<
 }
 
 /// Unpacks relevant files from a ZIP archive, attempting known forensic passwords if encrypted
-fn unpack_zip(zip_path: &Path, target_dir: &Path, silent: bool) -> Result<(), Box<dyn std::error::Error>> {
+/// Only the entries `keep` accepts are looked at. Gives the number of files staged.
+fn unpack_zip(zip_path: &Path, target_dir: &Path, silent: bool, keep: &dyn Fn(&str) -> bool, out: &mut UnpackedArchive) -> Result<usize, Box<dyn std::error::Error>> {
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file)?;
 
@@ -617,46 +788,55 @@ fn unpack_zip(zip_path: &Path, target_dir: &Path, silent: bool) -> Result<(), Bo
         }
     }
 
-    for i in 0..entry_count {
-        let mut entry = match working_pwd {
-            Some(pwd) if !pwd.is_empty() => match archive.by_index_decrypt(i, pwd) {
-                Ok(Ok(e)) => e,
-                _ => continue,
-            },
-            _ => match archive.by_index(i) {
-                Ok(e) => e,
-                Err(_) => continue,
-            },
-        };
+    if working_pwd.is_none() && matches!(archive.by_index(test_idx), Err(zip::result::ZipError::UnsupportedArchive(why)) if why.to_ascii_lowercase().contains("password")) {
+        return Err(format!("{}: it is encrypted and none of the passwords triage tools use opens it; nothing was read from it", zip_path.display()).into());
+    }
 
-        if entry.is_dir() {
+    let mut staged = 0usize;
+    for i in 0..entry_count {
+        // judged by its name first: an entry that is not wanted is not opened
+        let Some(entry_name) = archive.by_index_raw(i).ok().filter(|e| !e.is_dir()).map(|e| e.name().to_string()) else { continue };
+        if !keep(&entry_name) {
             continue;
         }
-
-        let entry_name = entry.name().to_string();
-        let out_path = match destination_for(&entry_name, target_dir, silent) {
+        let out_path = match destination_for(&entry_name, target_dir, silent, out) {
             Some(p) => p,
             None => continue,
         };
-
-        if let Some(parent) = out_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-
-        if let Ok(mut out_file) = File::create(&out_path) {
-            let _ = io::copy(&mut entry, &mut out_file);
-            // the entry's own modification time, not the moment of extraction: the parsers
-            // that fall back on the file time (cron, systemd units) must see the host's
-            let m = entry.last_modified();
-            if let Some(t) = chrono::NaiveDate::from_ymd_opt(m.year() as i32, m.month() as u32, m.day() as u32)
-                .and_then(|d| d.and_hms_opt(m.hour() as u32, m.minute() as u32, m.second() as u32))
-            {
-                set_file_mtime(&out_file, t.and_utc().timestamp());
+        let opened = match working_pwd {
+            Some(pwd) if !pwd.is_empty() => match archive.by_index_decrypt(i, pwd) {
+                Ok(Ok(e)) => Ok(e),
+                Ok(Err(_)) => Err("the password does not open it".to_string()),
+                Err(e) => Err(e.to_string()),
+            },
+            _ => archive.by_index(i).map_err(|e| e.to_string()),
+        };
+        let mut entry = match opened {
+            Ok(e) => e,
+            Err(e) => {
+                out.failed.push(format!("{} ({})", entry_name, e));
+                continue;
             }
+        };
+
+        let whole = entry.size();
+        match write_entry(&mut entry, &out_path, Some(whole)) {
+            Ok(out_file) => {
+                staged += 1;
+                // the entry's own modification time, not the moment of extraction: the parsers
+                // that fall back on the file time (cron, systemd units) must see the host's
+                let m = entry.last_modified();
+                if let Some(t) = chrono::NaiveDate::from_ymd_opt(m.year() as i32, m.month() as u32, m.day() as u32)
+                    .and_then(|d| d.and_hms_opt(m.hour() as u32, m.minute() as u32, m.second() as u32))
+                {
+                    set_file_mtime(&out_file, t.and_utc().timestamp());
+                }
+            }
+            Err(e) => out.failed.push(format!("{} ({})", entry_name, e)),
         }
     }
 
-    Ok(())
+    Ok(staged)
 }
 
 /// Sets a file's modification time to a Unix epoch; a failure leaves the extraction time.
@@ -669,11 +849,15 @@ fn set_file_mtime(file: &File, epoch: i64) {
 }
 
 /// Extracts the regular-file entries of a tar stream into `target_dir`, safely.
-fn unpack_tar_entries<R: Read>(mut archive: TarArchive<R>, target_dir: &Path, silent: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn unpack_tar_entries<R: Read>(mut archive: TarArchive<R>, target_dir: &Path, silent: bool, out: &mut UnpackedArchive) -> Result<(), Box<dyn std::error::Error>> {
     for entry_res in archive.entries()? {
         let mut entry = match entry_res {
             Ok(e) => e,
-            Err(_) => continue,
+            // a tar is a stream: past a damaged or cut-off entry nothing can be read
+            Err(e) => {
+                out.failed.push(format!("what follows a damaged entry: the archive is cut short or corrupt ({})", e));
+                break;
+            }
         };
 
         let kind = entry.header().entry_type();
@@ -687,7 +871,7 @@ fn unpack_tar_entries<R: Read>(mut archive: TarArchive<R>, target_dir: &Path, si
         if kind.is_symlink() {
             let lower = path.replace('\\', "/").to_lowercase();
             if lower.ends_with("/etc/localtime") || lower == "etc/localtime" {
-                if let (Ok(Some(target)), Some(out_path)) = (entry.link_name(), destination_for(&path, target_dir, silent)) {
+                if let (Ok(Some(target)), Some(out_path)) = (entry.link_name(), destination_for(&path, target_dir, silent, out)) {
                     let sidecar = out_path.with_file_name("localtime.symlink");
                     if let Some(parent) = sidecar.parent() {
                         let _ = fs::create_dir_all(parent);
@@ -704,19 +888,16 @@ fn unpack_tar_entries<R: Read>(mut archive: TarArchive<R>, target_dir: &Path, si
             continue;
         }
 
-        let out_path = match destination_for(&path, target_dir, silent) {
+        let out_path = match destination_for(&path, target_dir, silent, out) {
             Some(p) => p,
             None => continue,
         };
 
-        if let Some(parent) = out_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-
         let mtime = entry.header().mtime().unwrap_or(0);
-        if let Ok(mut out_file) = File::create(&out_path) {
-            let _ = io::copy(&mut entry, &mut out_file);
-            set_file_mtime(&out_file, mtime as i64);
+        let whole = entry.size();
+        match write_entry(&mut entry, &out_path, Some(whole)) {
+            Ok(out_file) => set_file_mtime(&out_file, mtime as i64),
+            Err(e) => out.failed.push(format!("{} ({})", path, e)),
         }
     }
 
@@ -724,43 +905,49 @@ fn unpack_tar_entries<R: Read>(mut archive: TarArchive<R>, target_dir: &Path, si
 }
 
 /// Unpacks relevant files from a tar.gz / tgz archive
-fn unpack_tar_gz(tar_path: &Path, target_dir: &Path, silent: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn unpack_tar_gz(tar_path: &Path, target_dir: &Path, silent: bool, out: &mut UnpackedArchive) -> Result<(), Box<dyn std::error::Error>> {
     let file = File::open(tar_path)?;
     let gz = GzDecoder::new(file);
-    unpack_tar_entries(TarArchive::new(gz), target_dir, silent)
+    unpack_tar_entries(TarArchive::new(gz), target_dir, silent, out)
 }
 
 /// Unpacks relevant files from an uncompressed tar archive
-fn unpack_tar(tar_path: &Path, target_dir: &Path, silent: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn unpack_tar(tar_path: &Path, target_dir: &Path, silent: bool, out: &mut UnpackedArchive) -> Result<(), Box<dyn std::error::Error>> {
     let file = File::open(tar_path)?;
-    unpack_tar_entries(TarArchive::new(file), target_dir, silent)
+    unpack_tar_entries(TarArchive::new(file), target_dir, silent, out)
 }
 
-/// Scans for nested archives inside an extracted directory and unpacks them
+/// Scans an extracted directory: nested archives are unpacked, disk images are handed back
+/// to be read as images. In the order of the names, whatever order the file system lists.
 fn scan_and_unpack_nested(
     extracted_dir: &Path,
     dest_base: &Path,
     silent: bool,
     depth: usize,
-) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    out: &mut UnpackedArchive,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut nested_archives = Vec::new();
 
-    for entry in walkdir::WalkDir::new(extracted_dir).into_iter().flatten() {
+    for entry in walkdir::WalkDir::new(extracted_dir).sort_by_file_name().into_iter().flatten() {
         let path = entry.path();
-        if path.is_file() && is_supported_archive(path) {
+        if !path.is_file() {
+            continue;
+        }
+        if is_supported_archive(path) {
             nested_archives.push(path.to_path_buf());
+        } else if is_image_inside_archive(path) {
+            out.images.push(path.to_path_buf());
         }
     }
 
-    let mut out_dirs = Vec::new();
     for nested in nested_archives {
         log_message(silent, &format!("📦 Unpacking nested archive: {}", nested.display()));
-        if let Ok(dirs) = unpack_archive_at_depth(&nested, dest_base, silent, depth) {
-            out_dirs.extend(dirs);
+        if let Err(e) = unpack_archive_at_depth(&nested, dest_base, silent, depth, out) {
+            log_message(silent, &format!("⚠️ Warning: Failed to extract nested archive {}: {}", nested.display(), e));
         }
     }
 
-    Ok(out_dirs)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -806,5 +993,158 @@ mod tests {
         assert!(is_relevant_artifact("[root]/etc/localtime"));
         assert!(is_relevant_artifact("live_response/system/timedatectl_status.txt"));
         assert!(!is_relevant_artifact("[root]/usr/share/doc/readme.txt"));
+        // what the parsers read from a folder is kept from a package
+        for kept in [
+            "[root]/var/log/journal/abc/system.journal",
+            "[root]/var/log/wtmp",
+            "[root]/var/log/btmp.1",
+            "[root]/var/log/cloud-init.log",
+            "[root]/var/mail/root",
+            "[root]/var/lib/docker/containers/0a1b/config.v2.json",
+            "[root]/var/log/pacman.log",
+            "[root]/var/log/dnf.rpm.log",
+            "[root]/var/lib/systemd/timers/stamp-apt-daily.timer",
+            "[root]/home/ana/.config/systemd/user/x.service",
+            "[root]/var/log/httpd/ssl_access_log-20260101",
+            "[root]/var/log/secure.1",
+            "[root]/var/log/cron.2.gz",
+            "[root]/var/log/apt/history.log.1.gz",
+            "[root]/var/spool/cron/tabs/root",
+            "C/$Extend/$UsnJrnl-$J",
+            "C/$MFT.bin",
+            "C/Windows/System32/Tasks/.NET Framework NGEN v4.0.30319",
+            "Tasks/updater.exe",
+            "export/evil-task.xml",
+        ] {
+            assert!(is_relevant_artifact(kept), "{}", kept);
+        }
+        assert!(!is_relevant_artifact("[root]/etc/cron.allow"));
+        assert!(!is_relevant_artifact("[root]/opt/app/data.bin.gz"));
+        // a disk image inside a package comes out with all its parts
+        for kept in ["C/kape/2026-04-06T183000_ws07.vhdx", "img/disk.E01", "img/disk.E02", "vm/srv.vmdk", "vm/srv-flat.vmdk", "x/snap.qcow2", "x/part.dd", "x/split.001", "x/split.002"] {
+            assert!(is_relevant_artifact(kept), "{}", kept);
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("caarea_archive_{}_{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn zip_of(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        for (name, data) in entries {
+            zip.start_file(*name, zip::write::FileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    /// A reader that gives some bytes and then fails, as a damaged entry does.
+    struct Breaks(usize);
+    impl Read for Breaks {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0 == 0 {
+                return Err(io::Error::other("bad checksum"));
+            }
+            let n = self.0.min(buf.len());
+            buf[..n].fill(b'x');
+            self.0 -= n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_written_whole_leaves_no_file() {
+        let d = scratch("write");
+        let whole = d.join("a/b/whole.log");
+        write_entry(&mut &b"all of it"[..], &whole, Some(9)).unwrap();
+        assert_eq!(fs::read(&whole).unwrap(), b"all of it");
+        let cut = d.join("a/cut.evtx");
+        assert!(write_entry(&mut Breaks(5000), &cut, None).is_err());
+        assert!(!cut.exists(), "a truncated artifact must not stay to be parsed as a whole one");
+        // a stream that ends early gives no error, only fewer bytes than the archive says
+        assert!(write_entry(&mut &b"half"[..], &cut, Some(4096)).is_err());
+        assert!(!cut.exists());
+        // a place that cannot be created is an error too, not a silence
+        assert!(write_entry(&mut &b"x"[..], &whole.join("under-a-file"), None).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_cut_off_tarball_is_said() {
+        use std::io::Write;
+        let d = scratch("cut_tar");
+        let mut tar = tar::Builder::new(Vec::new());
+        for name in ["etc/hostname", "var/log/auth.log", "var/log/syslog"] {
+            let data = vec![b'a'; 3000];
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, name, &data[..]).unwrap();
+        }
+        let bytes = tar.into_inner().unwrap();
+        // the stream ends inside the second file
+        let path = d.join("cut.tar");
+        File::create(&path).unwrap().write_all(&bytes[..5000]).unwrap();
+        let out = unpack_archive_with_images(&path, &d.join("staging"), true).unwrap();
+        assert!(out.failed.iter().any(|f| f.contains("var/log/auth.log")), "{:?}", out.failed);
+        assert!(out.dirs[0].join("etc/hostname").is_file());
+        assert!(!out.dirs[0].join("var/log/auth.log").exists(), "the file the stream ended in is not staged");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_disk_image_inside_an_archive_is_handed_back_as_an_image() {
+        let d = scratch("nested_image");
+        let mut vhdx = vec![0u8; 128 * 1024];
+        vhdx[..8].copy_from_slice(b"vhdxfile");
+        // a raw name whose content is no disk: a Linux root has such files
+        let initrd = vec![0x1fu8; 128 * 1024];
+        let inner = d.join("inner.zip");
+        zip_of(&inner, &[("deep/second.vhdx", &vhdx)]);
+        let inner_bytes = fs::read(&inner).unwrap();
+        let outer = d.join("kape-ws07.zip");
+        zip_of(
+            &outer,
+            &[
+                ("_kape.cli", b"--tsource C:"),
+                ("C/2026-04-06T183000_ws07.vhdx", &vhdx),
+                ("boot/initrd.img", &initrd),
+                ("more/inner.zip", &inner_bytes),
+                ("more/evidence.7z", b"7z"),
+                ("more/readme.txt", b"no"),
+            ],
+        );
+        let staging = d.join("staging");
+        let out = unpack_archive_with_images(&outer, &staging, true).unwrap();
+        let names: Vec<String> = out.images.iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect();
+        assert_eq!(names.len(), 2, "{:?}", out.images);
+        assert!(names.contains(&"2026-04-06T183000_ws07.vhdx".to_string()) && names.contains(&"second.vhdx".to_string()));
+        assert_eq!(out.dirs.len(), 2, "the archive and the one inside it");
+        assert_eq!(out.unopened, vec![("more/evidence.7z".to_string(), "7-Zip archives are not read")]);
+        assert!(out.failed.is_empty());
+        // the old entry point still gives the folders alone
+        assert_eq!(unpack_archive_recursive(&outer, &staging, true).unwrap().len(), 2);
+        // where its images are staged: named after the archive, apart from its own folder
+        let images = images_dir_for(&outer, &staging);
+        assert!(images.file_name().unwrap().to_string_lossy().starts_with("kape-ws07__"));
+        assert_ne!(images, out.dirs[0]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn containers_that_are_not_opened_are_known() {
+        for name in ["case.7z", "case.rar", "logs.tar.xz", "logs.tar.bz2", "root.tar.zst", "dump.zst", "/x/disk.dd.gz", "/x/triage.gz", "CASE.7Z", "split.7z.001"] {
+            assert!(unsupported_container(Path::new(name)).is_some(), "{}", name);
+        }
+        // what is opened, a rotated log the parsers inflate, a manual page, anything else
+        for name in ["case.zip", "uac.tar.gz", "x.tgz", "x.tar", "/var/log/syslog.2.gz", "/var/log/auth.log.1.gz", "/var/log/messages-20260101.xz", "/usr/share/man/man1/ls.1.gz", "/var/log/apt/eipp.log.xz", "notes.txt", "SYSTEM"] {
+            assert!(unsupported_container(Path::new(name)).is_none(), "{}", name);
+        }
     }
 }

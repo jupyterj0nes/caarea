@@ -156,7 +156,7 @@ fn mask_token(tok: &str) -> &str {
     }
     // a name that ends in a long number: metadata-scripts2138094187
     if let Some(i) = tok.rfind(|c: char| !c.is_ascii_digit()) {
-        if tok.len() - i - 1 >= 6 {
+        if tok.len() - i > 6 {
             return &tok[..i + 1];
         }
     }

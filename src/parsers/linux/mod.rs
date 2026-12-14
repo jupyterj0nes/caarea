@@ -22,7 +22,6 @@ use std::error::Error;
 use std::fs;
 use std::path::Path;
 use rayon::prelude::*;
-use walkdir::WalkDir;
 
 use crate::parsers::evtx::Event;
 
@@ -57,31 +56,37 @@ pub fn hostname_from_uac_name(name: &str) -> Option<String> {
 /// /etc/hostname, /proc/sys/kernel/hostname) or a UAC-style folder / archive name.
 /// Returns `None` when neither is available.
 pub fn detect_linux_hostname_opt(target: &Path) -> Option<String> {
+    let tree = crate::utils::walk_tree(target, 5);
+    hostname_among(target, tree.files.iter().map(|p| p.as_path()), tree.dirs.iter().map(|p| p.as_path()))
+}
+
+/// How many folders down from `base` a path is (a file in `base` is 1).
+fn depth_under(base: &Path, path: &Path) -> usize {
+    path.strip_prefix(base).map(|r| r.components().count()).unwrap_or(usize::MAX)
+}
+
+/// [`detect_linux_hostname_opt`] on files and folders already listed, in sorted order: the
+/// first `hostname` file with a name in it, five folders down at most; else the first name of
+/// the UAC kind, `base` itself or three folders down at most.
+fn hostname_among<'a>(base: &Path, files: impl Iterator<Item = &'a Path> + Clone, dirs: impl Iterator<Item = &'a Path>) -> Option<String> {
     // 1. Search for hostname.txt anywhere up to depth 5
-    for entry in WalkDir::new(target).max_depth(5).into_iter().flatten() {
-        let p = entry.path();
-        if p.is_file() {
-            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if fname == "hostname.txt" || fname == "hostname" {
-                if let Ok(content) = fs::read_to_string(p) {
-                    let h = content.trim();
-                    if !h.is_empty() && !h.contains('/') && !h.contains('\\') {
-                        return Some(h.to_string());
-                    }
+    for p in files.clone().filter(|p| depth_under(base, p) <= 5) {
+        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        // (the carver's own note of the host counts as one: `scope::HOST_MARKER`)
+        if fname == "hostname.txt" || fname == "hostname" || fname == crate::parsers::scope::HOST_MARKER {
+            if let Ok(content) = fs::read_to_string(p) {
+                let h = content.trim();
+                if !h.is_empty() && !h.contains('/') && !h.contains('\\') {
+                    return Some(h.to_string());
                 }
             }
         }
     }
 
     // 2. Infer from a folder / archive name like uac-lvmercand01.sir.example.es-linux-20260926001450
-    for entry in WalkDir::new(target).max_depth(3).into_iter().flatten() {
-        let name = entry.file_name().to_string_lossy();
-        if let Some(h) = hostname_from_uac_name(&name) {
-            return Some(h);
-        }
-    }
-
-    None
+    let mut named: Vec<&Path> = files.chain(dirs).filter(|p| depth_under(base, p) <= 3).collect();
+    named.sort();
+    std::iter::once(base).chain(named).find_map(|p| hostname_from_uac_name(&p.file_name()?.to_string_lossy()))
 }
 
 /// Detects the computer hostname, falling back to the directory name
@@ -101,21 +106,100 @@ pub fn is_linux_target(target: &Path) -> bool {
         return false;
     }
 
-    for entry in WalkDir::new(target).max_depth(3).into_iter().flatten() {
-        if entry.file_type().is_dir() {
-            let p = entry.path();
-            if p.join("live_response").is_dir()
-                || p.join("[root]").is_dir()
-                || p.join("uac.log").is_file()
-                || (p.join("etc").is_dir() && p.join("var").join("log").is_dir())
-                || p.join("var").join("log").join("audit").is_dir()
-            {
-                return true;
+    let tree = crate::utils::walk_tree(target, 3);
+    std::iter::once(target).chain(tree.dirs.iter().map(|p| p.as_path())).any(|p| {
+        p.join("live_response").is_dir()
+            || p.join("[root]").is_dir()
+            || p.join("uac.log").is_file()
+            || (p.join("etc").is_dir() && p.join("var").join("log").is_dir())
+            || p.join("var").join("log").join("audit").is_dir()
+    })
+}
+
+/// The folders of a listing that are each the root of one Linux host's evidence, by the same
+/// marks as [`is_linux_target`]: a UAC collection (`live_response`, `[root]`, `uac.log`) or a
+/// root file system (`etc` with `var/log`, or `var/log/audit`). Only the outermost are kept:
+/// a `[root]` inside a collection, or a container's file system inside a host's, is part of it.
+fn host_roots(listing: &crate::parsers::scope::Listing) -> Vec<std::path::PathBuf> {
+    let dirs: HashSet<&Path> = listing.dirs.iter().map(|p| p.as_path()).collect();
+    let name_is = |p: &Path, n: &str| p.file_name().is_some_and(|f| f == n);
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    for d in &listing.dirs {
+        let Some(parent) = d.parent() else { continue };
+        if name_is(d, "live_response") || name_is(d, "[root]") || (name_is(d, "etc") && dirs.contains(parent.join("var").join("log").as_path())) {
+            roots.push(parent.to_path_buf());
+        } else if name_is(d, "audit") && name_is(parent, "log") && parent.parent().is_some_and(|v| name_is(v, "var")) {
+            if let Some(root) = parent.parent().and_then(|v| v.parent()) {
+                roots.push(root.to_path_buf());
             }
         }
     }
+    for f in &listing.files {
+        if name_is(f, "uac.log") {
+            if let Some(parent) = f.parent() {
+                roots.push(parent.to_path_buf());
+            }
+        }
+    }
+    roots.retain(|r| r.starts_with(&listing.root));
+    roots.sort();
+    roots.dedup();
+    let mut outermost: Vec<std::path::PathBuf> = Vec::new();
+    for r in roots {
+        if !outermost.iter().any(|o| r.starts_with(o)) {
+            outermost.push(r);
+        }
+    }
+    outermost
+}
 
-    false
+/// One host of a listing: where its evidence starts, its name and its time zone.
+struct LinuxHost {
+    root: std::path::PathBuf,
+    name: String,
+    tz: HostTimezone,
+}
+
+/// The hosts of a listing and which one a file belongs to. With one host in the folder, or
+/// none marked, the whole folder is that host's, as it always was. With two or more
+/// (`uac-web01-...` next to `uac-db01-...`), each tree is read with its own name and time
+/// zone, found inside it; a file outside every tree takes what the rest of the folder says.
+struct LinuxHosts {
+    hosts: Vec<LinuxHost>,
+    /// index into `hosts` of the host of the files outside every root (always there)
+    loose: usize,
+}
+
+impl LinuxHosts {
+    fn of(&self, file: &Path) -> &LinuxHost {
+        self.hosts.iter().take(self.loose).find(|h| file.starts_with(&h.root)).unwrap_or(&self.hosts[self.loose])
+    }
+
+    fn build(listing: &crate::parsers::scope::Listing, tz_override: Option<&HostTimezone>) -> LinuxHosts {
+        let target = listing.root.as_path();
+        let roots = host_roots(listing);
+        let hint = listing.hint.clone();
+        let dir_name = |p: &Path| p.file_name().and_then(|n| n.to_str()).unwrap_or("LinuxHost").to_string();
+        let mut hosts = Vec::new();
+        if roots.len() >= 2 {
+            for root in &roots {
+                let files = || listing.files.iter().map(|p| p.as_path()).filter(|p| p.starts_with(root));
+                let dirs = listing.dirs.iter().map(|p| p.as_path()).filter(|p| p.starts_with(root));
+                let name = hostname_among(root, files(), dirs).or_else(|| hint.clone()).unwrap_or_else(|| dir_name(root));
+                let tz = tz_override.cloned().unwrap_or_else(|| HostTimezone::detect_among(files().filter(|p| depth_under(root, p) <= 7)));
+                hosts.push(LinuxHost { root: root.clone(), name, tz });
+            }
+        }
+        // the rest of the folder: all of it when there are not two hosts to tell apart
+        let outside = |p: &&Path| roots.len() < 2 || !roots.iter().any(|r| p.starts_with(r));
+        let files = || listing.files.iter().map(|p| p.as_path()).filter(outside);
+        let dirs = listing.dirs.iter().map(|p| p.as_path()).filter(outside);
+        let name = hostname_among(target, files(), dirs).or(hint).unwrap_or_else(|| dir_name(target));
+        let tz = tz_override.cloned().unwrap_or_else(|| HostTimezone::detect_among(files().filter(|p| depth_under(target, p) <= 7)));
+        let loose = hosts.len();
+        hosts.push(LinuxHost { root: target.to_path_buf(), name, tz });
+        LinuxHosts { hosts, loose }
+    }
 }
 
 fn lower_components(path: &Path) -> Vec<String> {
@@ -145,6 +229,10 @@ pub fn is_cron_definition(path: &Path) -> bool {
     if n >= 3 && comps[n - 3] == "spool" && (parent == "cron" || parent == "crontabs") {
         return true;
     }
+    // SUSE keeps the users' tables in /var/spool/cron/tabs
+    if n >= 4 && comps[n - 4] == "spool" && comps[n - 3] == "cron" && parent == "tabs" {
+        return true;
+    }
     if n >= 4 && comps[n - 4] == "spool" && comps[n - 3] == "cron" && parent == "crontabs" {
         return true;
     }
@@ -160,37 +248,190 @@ fn is_systemd_unit(path: &Path, filename: &str) -> bool {
     comps.windows(2).any(|w| w[0] == "systemd" && (w[1] == "system" || w[1] == "user"))
 }
 
-/// Inflates a `.gz` or `.xz` log into a private temporary folder, keeping the file name without
-/// the compression suffix so the usual routing applies. `None` when the format is not supported
-/// or the data is damaged. Files above 1 GB inflated are cut there.
-fn decompress_to_temp(path: &Path) -> Option<std::path::PathBuf> {
-    use std::io::Read;
-    const LIMIT: u64 = 1 << 30;
-    let name = path.file_name()?.to_string_lossy().to_string();
-    let (plain, kind) = if let Some(p) = name.strip_suffix(".gz") {
-        (p.to_string(), "gz")
-    } else if let Some(p) = name.strip_suffix(".xz") {
-        (p.to_string(), "xz")
-    } else {
-        return None;
-    };
-    let raw = fs::File::open(path).ok()?;
-    let mut out: Vec<u8> = Vec::new();
-    match kind {
-        "gz" => {
-            let dec = flate2::read::GzDecoder::new(std::io::BufReader::new(raw));
-            dec.take(LIMIT).read_to_end(&mut out).ok()?;
-        }
-        _ => {
-            let mut reader = std::io::BufReader::new(raw);
-            lzma_rs::xz_decompress(&mut reader, &mut out).ok()?;
-            out.truncate(LIMIT as usize);
-        }
+/// The syslog family by its name: `cron`, `secure`, `auth.log`, `syslog`, `messages`, `kern.log`
+/// and their rotations, dated (`secure-20260101`) or numbered (`secure.1`, `cron.2`).
+fn is_syslog_family(filename: &str) -> bool {
+    let numbered = |stem: &str| filename.strip_prefix(stem).and_then(|r| r.strip_prefix('.')).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+    filename == "cron"
+        || filename.starts_with("cron-")
+        || filename.starts_with("cron.log")
+        || numbered("cron")
+        || filename == "secure"
+        || filename.starts_with("secure-")
+        || numbered("secure")
+        || filename == "auth.log"
+        || filename.starts_with("auth.log.")
+        || filename == "syslog"
+        || filename.starts_with("syslog.")
+        || filename == "messages"
+        || filename.starts_with("messages-")
+        || filename.starts_with("messages.")
+        || filename == "kern.log"
+        || filename.starts_with("kern.log.")
+}
+
+fn is_history_name(filename: &str) -> bool {
+    matches!(
+        filename,
+        ".bash_history" | ".sh_history" | ".ash_history" | ".history" | ".python_history" | ".mysql_history" | ".psql_history" | ".sqlite_history" | ".node_repl_history" | ".irb_history" | ".rediscli_history" | ".lesshst" | ".zsh_history" | "fish_history" | ".viminfo"
+    )
+}
+
+/// Would [`process_linux_file_tz`] read this file? By its name and where it sits, the same
+/// rules, nothing opened: what unpacks an archive keeps a file by this, so a parser that
+/// exists is reached from a package as it is from a folder. A `.gz`, `.xz` or `.bz2` is judged
+/// by the name under the suffix.
+pub fn is_linux_artifact(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    if let Some(plain) = name.strip_suffix(".gz").or_else(|| name.strip_suffix(".xz")).or_else(|| name.strip_suffix(".bz2")) {
+        return !plain.is_empty() && is_linux_artifact(&path.with_file_name(plain));
     }
-    let dir = std::env::temp_dir().join(format!("caarea_inflate_{}_{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
-    fs::create_dir_all(&dir).ok()?;
-    let tmp = dir.join(plain);
-    fs::write(&tmp, out).ok()?;
+    let f = name;
+    let under = |dir: &str| lower_components(path).iter().any(|c| c == dir);
+    journald::is_journal_file(f)
+        || containers::is_container_file(path, f)
+        || cloudinit::is_cloud_init_log(f)
+        || cloudinit::is_mail_spool(path)
+        || f == "ps_-axo_pid_user_lstart_args.txt"
+        || is_history_name(f)
+        || f == "recently-used.xbel"
+        || f == "pacct"
+        || f.starts_with("pacct.")
+        || f == "acct"
+        || f.starts_with("acct.")
+        || f == "audit.log"
+        || f.starts_with("audit.log.")
+        || is_syslog_family(f)
+        || f.contains("access_log")
+        || f.contains("access.log")
+        || f == "dmesg.txt"
+        || f == "dmesg"
+        || f.starts_with("dmesg.")
+        || f.contains("rpm_-q_-a_--queryformat_installtime")
+        || f == "dpkg.log"
+        || f.starts_with("dpkg.log.")
+        || ((f == "history.log" || f.starts_with("history.log.")) && under("apt"))
+        || f == "pacman.log"
+        || f.starts_with("pacman.log.")
+        || f == "dnf.rpm.log"
+        || f.starts_with("dnf.rpm.log.")
+        || f == "yum.log"
+        || f.starts_with("yum.log.")
+        || (f == "history" && under("zypp"))
+        || utmp::is_utmp_file(f)
+        || (f.ends_with(".timer") && (f.starts_with("stamp-") || lower_components(path).windows(2).any(|w| w[0] == "systemd" && (w[1] == "system" || w[1] == "user"))))
+        || is_cron_definition(path)
+        || is_systemd_unit(path, f)
+        || f == "running_processes_full_paths.txt"
+}
+
+/// A log a parser reads, compressed with bzip2 (`auth.log.2.bz2`): it is inflated as a `.gz`
+/// or `.xz` one is. Any other `.bz2` (`backup.tar.bz2`) is not a log and is not read here.
+pub fn is_bzip2_log(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".bz2")) && is_linux_artifact(path)
+}
+
+/// A writer that takes `limit` bytes and then refuses: what inflates a log stops there, with
+/// nothing more held in memory or written.
+struct Capped<W: std::io::Write> {
+    inner: W,
+    left: u64,
+    full: bool,
+}
+
+impl<W: std::io::Write> std::io::Write for Capped<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            self.full = true;
+            return Err(std::io::Error::other("inflated size limit reached"));
+        }
+        let take = (buf.len() as u64).min(self.left) as usize;
+        self.inner.write_all(&buf[..take])?;
+        self.left -= take as u64;
+        Ok(take)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Where the bzip2 streams of a file start. `pbzip2` and `bzip2` given several files write one
+/// stream after the other, each from a whole byte: `BZh`, the level, and the mark of a first
+/// block (or of the end, for a stream of nothing). Ten bytes that data does not hold by
+/// chance.
+fn bzip2_streams(data: &[u8]) -> Vec<usize> {
+    const BLOCK: [u8; 6] = [0x31, 0x41, 0x59, 0x26, 0x53, 0x59];
+    const END: [u8; 6] = [0x17, 0x72, 0x45, 0x38, 0x50, 0x90];
+    let mut starts = vec![0];
+    starts.extend(memchr::memmem::find_iter(data, b"BZh").filter(|&at| at > 0 && data.get(at + 3).is_some_and(|l| (b'1'..=b'9').contains(l)) && data.get(at + 4..at + 10).is_some_and(|m| m == BLOCK || m == END)));
+    starts
+}
+
+/// Inflates a bzip2 file, every stream of it, into `out`. A file larger than the decoder is
+/// given at once is read as one stream.
+fn inflate_bzip2<R: std::io::Read, W: std::io::Write>(raw: R, out: &mut W) -> bool {
+    use std::io::Read;
+    const WHOLE: u64 = 256 << 20;
+    let mut data = Vec::new();
+    let mut raw = std::io::BufReader::new(raw);
+    if (&mut raw).take(WHOLE).read_to_end(&mut data).is_err() {
+        return false;
+    }
+    if data.len() as u64 == WHOLE {
+        return std::io::copy(&mut bzip2_rs::DecoderReader::new(std::io::Cursor::new(data).chain(raw)), out).is_ok();
+    }
+    let starts = bzip2_streams(&data);
+    starts.iter().enumerate().all(|(i, &from)| {
+        let to = starts.get(i + 1).copied().unwrap_or(data.len());
+        std::io::copy(&mut bzip2_rs::DecoderReader::new(&data[from..to]), out).is_ok()
+    })
+}
+
+/// Inflates `raw` (`gz`, `xz` or `bz2`) into `out`, `limit` bytes at most: each is cut while
+/// it inflates. `false` when the data is damaged.
+fn inflate_capped<R: std::io::Read, W: std::io::Write>(kind: &str, raw: R, out: W, limit: u64) -> bool {
+    use std::io::Write;
+    let mut capped = Capped { inner: out, left: limit, full: false };
+    let ok = match kind {
+        "gz" => std::io::copy(&mut flate2::read::GzDecoder::new(std::io::BufReader::new(raw)), &mut capped).is_ok(),
+        // (the decoder gives an error for a stream that is cut, as the other two do)
+        "bz2" => inflate_bzip2(raw, &mut capped),
+        _ => lzma_rs::xz_decompress(&mut std::io::BufReader::new(raw), &mut capped).is_ok(),
+    };
+    // stopped by the limit: what was inflated up to it is kept
+    (ok || capped.full) && capped.flush().is_ok()
+}
+
+/// Inflates a `.gz`, `.xz` or `.bz2` log into a private temporary folder, under the folders it sat in
+/// (the rules that go by the place, `apt/history.log.1`, still hold) and without the
+/// compression suffix, so the usual routing applies. `None` when the format is not supported
+/// or the data is damaged. Files above 1 GB inflated are cut there, as they inflate. Gives
+/// the folder to remove and the file.
+fn decompress_to_temp(path: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    const LIMIT: u64 = 1 << 30;
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path.file_name()?.to_string_lossy().to_string();
+    let (plain, kind) = ["gz", "xz", "bz2"].into_iter().find_map(|kind| name.strip_suffix(kind).and_then(|p| p.strip_suffix('.')).map(|p| (p.to_string(), kind)))?;
+    let raw = fs::File::open(path).ok()?;
+    // one folder per file, also when two threads inflate in the same instant
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("caarea_inflate_{}_{}_{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), serial));
+    let mut place = dir.clone();
+    let parents: Vec<_> = path.parent().map(|p| p.components().filter_map(|c| match c {
+        std::path::Component::Normal(n) => Some(n.to_os_string()),
+        _ => None,
+    }).collect()).unwrap_or_default();
+    for p in &parents[parents.len().saturating_sub(4)..] {
+        place.push(p);
+    }
+    fs::create_dir_all(&place).ok()?;
+    let tmp = place.join(plain);
+    let inflated = fs::File::create(&tmp).map(|f| inflate_capped(kind, raw, std::io::BufWriter::new(f), LIMIT)).unwrap_or(false);
+    if !inflated {
+        let _ = fs::remove_dir_all(&dir);
+        return None;
+    }
     // keep the rotated file's own time for the parsers that use it
     if let Ok(meta) = fs::metadata(path) {
         if let Ok(m) = meta.modified() {
@@ -199,7 +440,7 @@ fn decompress_to_temp(path: &Path) -> Option<std::path::PathBuf> {
             }
         }
     }
-    Some(tmp)
+    Some((dir, tmp))
 }
 
 /// Routes a single file to the Linux parser(s) that understand it, by file name and location.
@@ -216,15 +457,18 @@ pub fn process_linux_file_tz(path: &Path, hostname: &str, tz: &HostTimezone) -> 
     };
     let compressed = filename.ends_with(".gz") || filename.ends_with(".xz") || filename.ends_with(".bz2");
 
-    // 0. Rotated logs compressed by logrotate (`auth.log.2.gz`, `audit.log.1.xz`): inflated to a
-    //    temporary copy with the plain name and routed again. bzip2 is not supported.
+    // 0. Rotated logs compressed by logrotate (`auth.log.2.gz`, `audit.log.1.xz`,
+    //    `syslog.3.bz2`): inflated to a temporary copy with the plain name and routed again.
     if compressed {
+        // only what a parser would read is inflated: a package that sits in the folder, or a
+        // compressed dump of anything, is not put in memory to learn that nothing wants it
+        if !is_linux_artifact(path) {
+            return Vec::new();
+        }
         return match decompress_to_temp(path) {
-            Some(tmp) => {
+            Some((dir, tmp)) => {
                 let events = process_linux_file_tz(&tmp, hostname, tz);
-                if let Some(dir) = tmp.parent() {
-                    let _ = fs::remove_dir_all(dir);
-                }
+                let _ = fs::remove_dir_all(dir);
                 events
             }
             None => Vec::new(),
@@ -253,21 +497,6 @@ pub fn process_linux_file_tz(path: &Path, hostname: &str, tz: &HostTimezone) -> 
     }
 
     // 2. Shell and Editor histories
-    if filename == ".bash_history"
-        || filename == ".sh_history"
-        || filename == ".ash_history"
-        || filename == ".history"
-        || filename == ".python_history"
-        || filename == ".mysql_history"
-        || filename == ".psql_history"
-        || filename == ".sqlite_history"
-        || filename == ".node_repl_history"
-        || filename == ".irb_history"
-        || filename == ".rediscli_history"
-        || filename == ".lesshst"
-    {
-        return histories::parse_bash_history(path, hostname);
-    }
     if filename == ".zsh_history" {
         return histories::parse_zsh_history(path, hostname);
     }
@@ -276,6 +505,12 @@ pub fn process_linux_file_tz(path: &Path, hostname: &str, tz: &HostTimezone) -> 
     }
     if filename == ".viminfo" {
         return histories::parse_viminfo(path, hostname);
+    }
+    if let Some(kind) = histories::interpreter_history(filename) {
+        return histories::parse_interpreter_history(path, hostname, kind);
+    }
+    if is_history_name(filename) {
+        return histories::parse_bash_history(path, hostname);
     }
 
     // 3. Desktop recently used files (recently-used.xbel)
@@ -294,21 +529,7 @@ pub fn process_linux_file_tz(path: &Path, hostname: &str, tz: &HostTimezone) -> 
     }
 
     // 6. Syslog family: cron, sudo and su executions (plus kernel segfaults in the same files)
-    let is_syslog_family = filename == "cron"
-        || filename.starts_with("cron-")
-        || filename.starts_with("cron.log")
-        || filename == "secure"
-        || filename.starts_with("secure-")
-        || filename == "auth.log"
-        || filename.starts_with("auth.log.")
-        || filename == "syslog"
-        || filename.starts_with("syslog.")
-        || filename == "messages"
-        || filename.starts_with("messages-")
-        || filename.starts_with("messages.")
-        || filename == "kern.log"
-        || filename.starts_with("kern.log.");
-    if is_syslog_family {
+    if is_syslog_family(filename) {
         if compressed {
             return Vec::new();
         }
@@ -410,36 +631,50 @@ pub fn process_linux_target_with_hint(
     hint: Option<&str>,
     tz_override: Option<&HostTimezone>,
 ) -> Result<Vec<Event>, Box<dyn Error>> {
-    let hostname = detect_linux_hostname_opt(target)
-        .or_else(|| hint.map(|h| h.to_string()))
-        .unwrap_or_else(|| detect_linux_hostname(target));
-    let tz = tz_override.cloned().unwrap_or_else(|| HostTimezone::detect(target));
-    log_message(
-        silent,
-        &format!(
-            "🐧 Analyzing Linux execution artifacts for host: [{}], host time zone: {}",
-            hostname,
-            tz.describe()
-        ),
-    );
+    process_linux_listing(&crate::parsers::scope::Listing::of(target, hint), silent, tz_override)
+}
+
+/// [`process_linux_target_with_hint`] on a folder already walked. A folder that holds the
+/// evidence of two hosts or more gives each file the name and the time zone of its own host
+/// ([`LinuxHosts`]).
+pub fn process_linux_listing(
+    listing: &crate::parsers::scope::Listing,
+    silent: bool,
+    tz_override: Option<&HostTimezone>,
+) -> Result<Vec<Event>, Box<dyn Error>> {
+    let target = listing.root.as_path();
+    let hosts = LinuxHosts::build(listing, tz_override);
+    for host in &hosts.hosts {
+        // a host is said only when a file of its is one this family reads: not on a Windows
+        // tree, where the name and the zone would be of a host that is not there, and not for
+        // the files outside every tree when there are none
+        if !listing.files.iter().any(|f| is_linux_artifact(f) && std::ptr::eq(hosts.of(f), host)) {
+            continue;
+        }
+        log_message(
+            silent,
+            &format!(
+                "🐧 Analyzing Linux execution artifacts for host: [{}], host time zone: {}{}",
+                host.name,
+                host.tz.describe(),
+                if hosts.hosts.len() > 1 { format!(" ({})", host.root.display()) } else { String::new() }
+            ),
+        );
+    }
+    let hostname = if hosts.hosts.len() > 1 { hosts.hosts.iter().take(hosts.loose).map(|h| h.name.as_str()).collect::<Vec<_>>().join(", ") } else { hosts.hosts[0].name.clone() };
 
     let mut all_events = Vec::new();
 
-    // The files are listed first and sorted, then parsed one per task; `collect` keeps the
-    // list order, so the timeline does not depend on the thread count or on how the file
-    // system enumerates a directory.
-    let mut paths: Vec<std::path::PathBuf> = WalkDir::new(target)
-        .into_iter()
-        .flatten()
-        .filter(|e| e.path().is_file() && e.file_name() != UNDATED_MARKER)
-        .map(|e| e.into_path())
-        .collect();
-    paths.sort();
+    // The files come listed and sorted (`utils::walk_tree`) and are parsed one per task;
+    // `collect` keeps the list order, so the timeline does not depend on the thread count or
+    // on how the file system enumerates a directory.
+    let paths: Vec<&std::path::PathBuf> = listing.files.iter().filter(|p| p.file_name().is_some_and(|n| n != UNDATED_MARKER && n != crate::parsers::scope::HOST_MARKER)).collect();
     let undated: HashSet<String> = fs::read_to_string(target.join(UNDATED_MARKER)).map(|l| l.lines().map(str::to_string).collect()).unwrap_or_default();
-    let per_file: Vec<Vec<Event>> = paths
+    let per_file: Vec<Vec<Event>> = crate::threads::on_idle_cores(|| paths
         .par_iter()
         .map(|path| {
-            let mut file_events = process_linux_file_tz(path, &hostname, &tz);
+            let host = hosts.of(path);
+            let mut file_events = process_linux_file_tz(path, &host.name, &host.tz);
             if !undated.is_empty() {
                 let relative = path.strip_prefix(target).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
                 if undated.contains(&relative) {
@@ -449,7 +684,7 @@ pub fn process_linux_target_with_hint(
             crate::utils::stamp_source_file(&mut file_events, &crate::utils::source_file_name(target, path));
             file_events
         })
-        .collect();
+        .collect());
     all_events.extend(per_file.into_iter().flatten());
 
     all_events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
@@ -527,6 +762,135 @@ WantedBy=multi-user.target
     }
 
     use super::*;
+
+    /// A UAC-like collection of one host under `dir`: its name, its zone, a dpkg log whose
+    /// lines are in the host's wall clock.
+    fn collection(dir: &Path, host: Option<&str>, zone: Option<&str>, package: &str) {
+        let root = dir.join("[root]");
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::create_dir_all(root.join("var").join("log")).unwrap();
+        if let Some(h) = host {
+            std::fs::write(root.join("etc").join("hostname"), format!("{h}\n")).unwrap();
+        }
+        if let Some(z) = zone {
+            std::fs::write(root.join("etc").join("timezone"), format!("{z}\n")).unwrap();
+        }
+        std::fs::write(root.join("var").join("log").join("dpkg.log"), format!("2026-07-01 12:00:00 status installed {package}:amd64 1.0\n")).unwrap();
+    }
+
+    #[test]
+    fn two_linux_hosts_in_one_folder_keep_their_own_name_and_time_zone() {
+        let case = std::env::temp_dir().join(format!("caarea_two_linux_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&case);
+        collection(&case.join("uac-web01-linux-20260701120000"), Some("web01.corp.test"), Some("Europe/Madrid"), "nginx");
+        collection(&case.join("uac-db01-linux-20260701120000"), Some("db01.corp.test"), Some("Asia/Tokyo"), "postgresql");
+        // a third collection that names no host and no zone: its folder name, and UTC
+        collection(&case.join("uac-cache01-linux-20260701120000"), None, None, "redis");
+        let events = process_linux_target_with_hint(&case, true, None, None).unwrap();
+        let of = |pkg: &str| events.iter().find(|e| e.processname.starts_with(pkg)).map(|e| (e.computer.as_str(), e.timestamp.as_str())).unwrap();
+        assert_eq!(of("nginx"), ("web01.corp.test", "2026-07-01T10:00:00.000000Z"));
+        assert_eq!(of("postgresql"), ("db01.corp.test", "2026-07-01T03:00:00.000000Z"));
+        assert_eq!(of("redis"), ("cache01", "2026-07-01T12:00:00.000000Z"));
+        // --tz is for every host
+        let tokyo = HostTimezone::from_spec("Asia/Tokyo").unwrap();
+        let forced = process_linux_target_with_hint(&case, true, None, Some(&tokyo)).unwrap();
+        assert!(forced.iter().all(|e| e.timestamp == "2026-07-01T03:00:00.000000Z"));
+        // the same rows on a second run (the hosts are worked out from the sorted listing)
+        assert_eq!(process_linux_target_with_hint(&case, true, None, None).unwrap(), events);
+        let _ = fs::remove_dir_all(&case);
+    }
+
+    #[test]
+    fn one_linux_host_in_the_folder_is_read_as_before() {
+        // one collection a folder down, with its zone told by a file outside its tree
+        let case = std::env::temp_dir().join(format!("caarea_one_linux_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&case);
+        collection(&case.join("uac-web01-linux-20260701120000"), Some("web01.corp.test"), None, "nginx");
+        fs::write(case.join("timedatectl_status.txt"), "               Local time: Wed 2026-07-01 12:00:00 CEST\n                Time zone: Europe/Madrid (CEST, +0200)\n").unwrap();
+        // a loose file next to it belongs to the same host
+        fs::create_dir_all(case.join("extra").join("var").join("lib").join("dpkg")).unwrap();
+        fs::write(case.join("extra").join("dpkg.log"), "2026-07-01 12:00:00 status installed loose:amd64 1.0\n").unwrap();
+        let events = process_linux_target_with_hint(&case, true, Some("HINT"), None).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.computer == "web01.corp.test" && e.timestamp == "2026-07-01T10:00:00.000000Z"), "{:?}", events.iter().map(|e| (&e.computer, &e.timestamp)).collect::<Vec<_>>());
+        assert_eq!(detect_linux_hostname(&case), "web01.corp.test");
+        // no hostname file: the name of the collection, then the hint, then the folder
+        fs::remove_file(case.join("uac-web01-linux-20260701120000").join("[root]").join("etc").join("hostname")).unwrap();
+        assert!(process_linux_target_with_hint(&case, true, Some("HINT"), None).unwrap().iter().all(|e| e.computer == "web01"));
+        let bare = case.join("extra");
+        assert!(process_linux_target_with_hint(&bare, true, Some("HINT"), None).unwrap().iter().all(|e| e.computer == "HINT"));
+        assert!(process_linux_target_with_hint(&bare, true, None, None).unwrap().iter().all(|e| e.computer == "extra"));
+        let _ = fs::remove_dir_all(&case);
+    }
+
+    /// `b"2026-07-01 12:00:00 status installed nginx:amd64 1.0\n".repeat(4000)` as python's
+    /// `bz2.compress` writes it.
+    const BZ2_OF_4000_DPKG_LINES: [u8; 194] = [
+        0x42, 0x5a, 0x68, 0x39, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59, 0x05, 0x44, 0xdf, 0x37, 0x00, 0xa4, 0x0f, 0xd9, 0x80, 0x00,
+        0x10, 0x40, 0x03, 0x75, 0x90, 0x26, 0xa7, 0x0e, 0x40, 0x30, 0x01, 0x98, 0x00, 0x14, 0x00, 0x62, 0x34, 0xd3, 0x46, 0x85,
+        0x00, 0x18, 0x8d, 0x34, 0xd1, 0xa0, 0x52, 0xaa, 0x36, 0xa6, 0x86, 0x14, 0x19, 0x91, 0x80, 0x4a, 0xae, 0xe0, 0x95, 0x59,
+        0x82, 0x55, 0x7b, 0x04, 0xaa, 0xdc, 0x12, 0xab, 0x00, 0x95, 0x5a, 0x82, 0x55, 0x6a, 0x09, 0x55, 0xd8, 0x12, 0xab, 0x40,
+        0x4a, 0xac, 0x02, 0x55, 0x6c, 0x04, 0xaa, 0xd4, 0x12, 0xab, 0x60, 0x4a, 0xae, 0x80, 0x95, 0x59, 0x01, 0x2a, 0xb6, 0x02,
+        0x55, 0x6c, 0x09, 0x55, 0xd4, 0x12, 0xab, 0xb8, 0x25, 0x57, 0x80, 0x4a, 0xac, 0xc1, 0x2a, 0xb4, 0x04, 0xaa, 0xc0, 0x12,
+        0xab, 0xa8, 0x25, 0x57, 0xc0, 0x4a, 0xae, 0x41, 0x2a, 0xb4, 0x04, 0xaa, 0xe8, 0x09, 0x55, 0xfc, 0x09, 0x55, 0xc0, 0x25,
+        0x57, 0x00, 0x95, 0x5c, 0x82, 0x55, 0x6e, 0x09, 0x55, 0xc0, 0x25, 0x56, 0x40, 0x95, 0x5c, 0x01, 0x2a, 0xb2, 0x04, 0xaa,
+        0xe4, 0x09, 0x55, 0xf0, 0x12, 0xab, 0x30, 0x4a, 0xac, 0x81, 0x2a, 0xb9, 0x02, 0x55, 0x76, 0x04, 0xaa, 0xd0, 0x12, 0xab,
+        0x00, 0x95, 0x5f, 0x45, 0xdc, 0x91, 0x4e, 0x14, 0x24, 0x01, 0x51, 0x37, 0xcd, 0xc0,
+    ];
+
+    #[test]
+    fn a_compressed_log_is_cut_while_it_inflates() {
+        use std::io::Write;
+        let text: Vec<u8> = b"2026-07-01 12:00:00 status installed nginx:amd64 1.0\n".repeat(4000);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&text).unwrap();
+        let gz = gz.finish().unwrap();
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut std::io::Cursor::new(&text), &mut xz).unwrap();
+        // made by python's bz2 module from the same text (the decoder crate does not compress)
+        let bz: Vec<u8> = BZ2_OF_4000_DPKG_LINES.to_vec();
+        for (kind, data) in [("gz", &gz), ("xz", &xz), ("bz2", &bz)] {
+            // under the limit: all of it
+            let mut out = Vec::new();
+            assert!(inflate_capped(kind, &data[..], &mut out, 1 << 30), "{kind}");
+            assert_eq!(out, text, "{kind}");
+            // over it: cut there, and what came before is kept
+            let mut out = Vec::new();
+            assert!(inflate_capped(kind, &data[..], &mut out, 1000), "{kind}");
+            assert_eq!(out, &text[..1000], "{kind}");
+            // damaged: said so
+            let mut out = Vec::new();
+            assert!(!inflate_capped(kind, &data[..data.len() / 2], &mut out, 1 << 30), "{kind}");
+        }
+
+        // through the router: a rotated .xz log gives its rows
+        let dir = std::env::temp_dir().join(format!("caarea_inflate_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("dpkg.log.2.xz"), &xz).unwrap();
+        fs::write(dir.join("dpkg.log.3.gz"), &gz).unwrap();
+        assert_eq!(process_linux_file(&dir.join("dpkg.log.2.xz"), "H").len(), 4000);
+        assert_eq!(process_linux_file(&dir.join("dpkg.log.3.gz"), "H").len(), 4000);
+
+        // and so does a .bz2 one; a .bz2 no parser would read is not a log and gives nothing
+        fs::write(dir.join("dpkg.log.4.bz2"), &bz).unwrap();
+        fs::write(dir.join("backup.tar.bz2"), &bz).unwrap();
+        assert_eq!(process_linux_file(&dir.join("dpkg.log.4.bz2"), "H").len(), 4000);
+        assert!(process_linux_file(&dir.join("backup.tar.bz2"), "H").is_empty());
+        assert!(is_bzip2_log(&dir.join("dpkg.log.4.bz2")));
+        assert!(!is_bzip2_log(&dir.join("backup.tar.bz2")));
+        assert!(!is_bzip2_log(&dir.join("dpkg.log.3.gz")));
+        // a .bz2 log that is cut or is no bzip2 at all: no rows, as for a damaged .gz
+        fs::write(dir.join("dpkg.log.5.bz2"), &bz[..bz.len() / 2]).unwrap();
+        fs::write(dir.join("dpkg.log.6.bz2"), b"BZh91AY&SY").unwrap();
+        assert!(process_linux_file(&dir.join("dpkg.log.5.bz2"), "H").is_empty());
+        assert!(process_linux_file(&dir.join("dpkg.log.6.bz2"), "H").is_empty());
+        // one stream after the other, as pbzip2 writes a file: every one is read
+        fs::write(dir.join("dpkg.log.7.bz2"), [bz.as_slice(), bz.as_slice(), bz.as_slice()].concat()).unwrap();
+        assert_eq!(process_linux_file(&dir.join("dpkg.log.7.bz2"), "H").len(), 12000);
+        assert_eq!(bzip2_streams(&[bz.as_slice(), bz.as_slice()].concat()), vec![0, bz.len()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_cron_definition_detection() {

@@ -1,0 +1,2832 @@
+//! The window (`caarea --ui`, or a double click): evidence dropped on it becomes a case, what
+//! is under it is said before anything is read, a run reads it in a process of its own while
+//! the window shows what it is doing, and the timeline it writes is read here: row by row,
+//! with filters a right click makes, and as the processes of each host, a tree to walk with
+//! the time each one lived. The window does nothing the command line cannot.
+
+pub mod agentlink;
+pub mod case;
+pub mod data;
+pub mod fx;
+pub mod procs;
+pub mod rites;
+pub mod runner;
+pub mod theme;
+pub mod timeline;
+pub mod work;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
+
+use egui::{pos2, vec2, Align2, Color32, Rect, Sense, Stroke};
+
+use crate::ingest::inventory::{self, Found};
+use agentlink::Named;
+use case::Case;
+use data::{Ask, Clause, Mark, Timeline};
+use theme::tint;
+
+/// How the window opens.
+#[derive(Debug, Clone, Default)]
+pub struct StartOptions {
+    pub timelines: Vec<PathBuf>,
+    /// A case to open, or the file a new case is kept in.
+    pub case: Option<PathBuf>,
+    /// Evidence that waits to be read (`-d`, `-f` with `--ui`).
+    pub evidence: Vec<PathBuf>,
+    /// Read what waits without asking (`--ui-go`).
+    pub go: bool,
+    /// `timeline` or `processes`.
+    pub view: Option<String>,
+    pub host: Option<String>,
+    /// Only the rows named (`--ui-event`, `--ui-events-file`).
+    pub named: Vec<Named>,
+    /// Filters (`--ui-filter`).
+    pub filters: Vec<Clause>,
+    /// A picture of a run with no run going on: `read`, `carve`, `hunt`, `found`.
+    pub demo: Option<String>,
+    /// Open on the dialog that takes the timeline to agentc00pr.
+    pub agent: bool,
+    /// Open on the dialog that asks the hunt its dates.
+    pub hunt: bool,
+    /// Motion off.
+    pub still: bool,
+    /// `glow` or `software`; decided from the machine when empty.
+    pub renderer: Option<String>,
+    /// Save a picture of the window here and close.
+    pub shot: Option<PathBuf>,
+    pub shot_after: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Timeline,
+    Processes,
+}
+
+/// What a click asks for; done after the frame is drawn.
+pub enum Action {
+    /// Paths dropped or picked: a case, timelines or evidence.
+    Take(Vec<PathBuf>),
+    View(View),
+    Host(Option<usize>),
+    Select(usize),
+    Focus(usize, usize),
+    Verdict(usize, &'static str),
+    Note(usize, String),
+    Window(Option<(f64, f64)>),
+    ScrollTo(usize),
+    Refilter,
+    /// Adds a filter, or lets it go when the rows are already narrowed by it.
+    Clause(Clause),
+    ClearFilters,
+    ForgetNamed,
+    Copy(String),
+    /// Copies a row as its file has it.
+    CopyRow(usize),
+    /// Goes to a row in the timeline, letting go of what hides it.
+    ShowInTimeline(usize),
+    /// These rows in agentc00pr (none: the case as a whole).
+    Agent(Vec<usize>),
+    Analyse,
+    /// Run the hunt over the case (reads its evidence again, with the hunt on).
+    Hunt,
+    /// Ask the hunt its dates first.
+    HuntAsk,
+    /// Keep the span of time typed in the date boxes.
+    Span,
+    StopRun,
+    CloseRun,
+    Setup(bool),
+    Unqueue(usize),
+    RemoveEvidence(usize),
+}
+
+/// A piece of evidence that waits to be read.
+#[derive(Debug, Clone)]
+pub struct Queued {
+    pub path: String,
+    pub is_dir: bool,
+}
+
+/// The dialog that takes the timeline to a case of agentc00pr.
+pub struct AgentDialog {
+    exe: PathBuf,
+    cases: Vec<(String, String)>,
+    listing: Option<Receiver<Vec<(String, String)>>>,
+    /// The case picked: an index into `cases`, or `None` for a new one.
+    pick: Option<usize>,
+    new_name: String,
+    new_folder: String,
+    rows: Vec<String>,
+    error: Option<String>,
+}
+
+/// How long the picture of what the hunt found stays, at the least.
+const FOUND_SHOWN: f64 = 6.5;
+
+/// How long after the last key the text typed in Find is asked for.
+const FIND_WAIT: f64 = 0.15;
+
+/// How many pieces of evidence are looked under at once: the rest wait their turn.
+const WALKS_AT_ONCE: usize = 3;
+
+/// Evidence being looked under: its own way to be stopped, and the latest of what was found.
+/// Letting go of it stops the look.
+struct Scan {
+    stop: Arc<AtomicBool>,
+    found: Arc<work::Latest<Found>>,
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Timelines read away from the window.
+struct Loaded {
+    t: Timeline,
+    errors: Vec<String>,
+    /// The marks a run left to put back, when it left any: what became of them.
+    carried: Option<data::Carried>,
+}
+
+struct Loading {
+    rx: Receiver<Loaded>,
+    since: f64,
+    what: String,
+    paths: Vec<PathBuf>,
+    /// The rows come after the ones open, not in their place.
+    add: bool,
+    /// What was read, while the table that is open cannot take it yet.
+    got: Option<Loaded>,
+}
+
+pub struct App {
+    /// The logo, drawn for a dark window.
+    logo: egui::TextureHandle,
+    /// The dialog that asks the hunt its dates is open; and the dates as typed.
+    hunt_open: bool,
+    hunt_from_text: String,
+    hunt_to_text: String,
+    /// The span of time kept, as typed in the timeline's date boxes.
+    pub span_from: String,
+    pub span_to: String,
+    /// The hound alone, thick, for the header; and its width over its height.
+    mark: egui::TextureHandle,
+    mark_aspect: f32,
+    pub renderer: String,
+    pub time: f64,
+    pub motion: bool,
+    /// The window, for a thread to ask it for a frame.
+    ctx: egui::Context,
+    /// The table. Shared with the thread that filters it, never copied: the rows do not
+    /// change once read, and the marks are changed through it (`Timeline::set_mark`).
+    pub t: Arc<Timeline>,
+    pub view: View,
+    /// The host the window is on; `None` is every host (the timeline only).
+    pub host: Option<usize>,
+    pub search: String,
+    pub flagged_only: bool,
+    /// The span of time the rows are narrowed to.
+    pub window: Option<(f64, f64)>,
+    /// What the rows are narrowed by: each a column that holds a text, or does not.
+    pub clauses: Vec<Clause>,
+    /// The rows named from outside; empty: no such narrowing.
+    pub named: Vec<Named>,
+    /// The rows shown, as indexes into `t.rows`, in order. Worked out by `filter`; until an
+    /// answer comes they are the rows of the question before.
+    pub shown: Vec<usize>,
+    filter: work::Filter,
+    /// When the text typed in Find is asked for: a moment after the last key.
+    find_due: Option<f64>,
+    /// Once the rows shown are the ones asked for: say how many the span holds; open the
+    /// row named from outside when it is one alone.
+    say_span: bool,
+    open_lone_named: bool,
+    /// Where the table of the timeline stands.
+    pub table: timeline::Scroll,
+    pub selected: Option<usize>,
+    pub scroll_to: Option<usize>,
+    pub note: String,
+    pub tracks: timeline::Tracks,
+    pub procs: procs::State,
+    pub case: Option<Case>,
+    /// A case that will be made when its first evidence is read.
+    case_to_be: Option<Case>,
+    pub queue: Vec<Queued>,
+    inventory: HashMap<String, Found>,
+    scans: HashMap<String, Scan>,
+    walks: work::Walks,
+    setup_open: bool,
+    settings: case::Settings,
+    threads_text: String,
+    run: Option<runner::Run>,
+    pub run_state: Option<rites::RunState>,
+    run_log: Vec<String>,
+    run_marks: HashMap<u64, Mark>,
+    found_until: f64,
+    loading: Option<Loading>,
+    /// Timelines given while another was being read: read after it.
+    load_wait: Vec<PathBuf>,
+    /// A mark was made while a run had the timeline: it is written when the run is over.
+    marks_wait: bool,
+    /// The thread that writes marks into the timeline files.
+    saver: work::Saver,
+    /// The rows whose mark is not the one their file had when it was read.
+    changed: BTreeSet<usize>,
+    /// The files with a write asked for and not answered yet (by the number of the write),
+    /// and the files whose last write failed: tried again at the next mark and at the end.
+    save_n: u64,
+    saving: HashMap<PathBuf, u64>,
+    unsaved: HashSet<PathBuf>,
+    /// A row being read from its file, to copy it as the file has it.
+    copying: Option<Receiver<Result<String, String>>>,
+    agent: Option<AgentDialog>,
+    #[allow(clippy::type_complexity)]
+    agent_job: Option<Receiver<Result<(String, Option<PathBuf>), String>>>,
+    /// The files of rows written for agentc00pr, and when: removed once it has read them.
+    events_files: Vec<(PathBuf, std::time::Instant)>,
+    /// The window was closed: what waited was written.
+    closed: bool,
+    start: StartOptions,
+    window_saved_at: f64,
+    message: Option<(String, f64, bool)>,
+    shot: Option<PathBuf>,
+    shot_after: f64,
+    shot_asked: bool,
+    shot_ready_at: Option<f64>,
+    shot_done: Arc<AtomicBool>,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, renderer: String, start: StartOptions) -> Self {
+        theme::apply(ctx);
+        let (mark, mark_aspect) = fx::logo_mark();
+        let wake: work::Wake = {
+            let ctx = ctx.clone();
+            Arc::new(move || ctx.request_repaint())
+        };
+        // rows written for agentc00pr by a window that could not remove them: they hold command lines
+        std::thread::spawn(|| agentlink::remove_events(&std::env::temp_dir(), agentlink::EVENTS_KEPT));
+        let mut app = App {
+            logo: ctx.load_texture("caarea_logo", fx::logo_image(), egui::TextureOptions::LINEAR),
+            hunt_open: false,
+            hunt_from_text: String::new(),
+            hunt_to_text: String::new(),
+            span_from: String::new(),
+            span_to: String::new(),
+            mark: ctx.load_texture("caarea_mark", mark, egui::TextureOptions::LINEAR),
+            mark_aspect,
+            renderer,
+            time: 0.0,
+            motion: !start.still,
+            ctx: ctx.clone(),
+            t: Arc::new(Timeline::default()),
+            view: if start.view.as_deref() == Some("processes") { View::Processes } else { View::Timeline },
+            host: None,
+            search: String::new(),
+            flagged_only: false,
+            window: None,
+            clauses: start.filters.clone(),
+            named: start.named.clone(),
+            shown: Vec::new(),
+            filter: work::Filter::new(wake.clone()),
+            find_due: None,
+            say_span: false,
+            open_lone_named: false,
+            table: timeline::Scroll::default(),
+            selected: None,
+            scroll_to: None,
+            note: String::new(),
+            tracks: timeline::Tracks::default(),
+            procs: procs::State::default(),
+            case: None,
+            case_to_be: None,
+            queue: Vec::new(),
+            inventory: HashMap::new(),
+            scans: HashMap::new(),
+            walks: work::Walks::new(WALKS_AT_ONCE),
+            setup_open: false,
+            settings: case::Settings::default(),
+            threads_text: String::new(),
+            run: None,
+            run_state: start.demo.as_deref().map(|d| rites::RunState::demo(d, 0.0)),
+            run_log: Vec::new(),
+            run_marks: HashMap::new(),
+            found_until: 0.0,
+            loading: None,
+            load_wait: Vec::new(),
+            marks_wait: false,
+            saver: work::Saver::new(wake),
+            changed: BTreeSet::new(),
+            save_n: 0,
+            saving: HashMap::new(),
+            unsaved: HashSet::new(),
+            copying: None,
+            agent: None,
+            agent_job: None,
+            events_files: Vec::new(),
+            closed: false,
+            start: start.clone(),
+            window_saved_at: 0.0,
+            message: None,
+            shot: start.shot.clone(),
+            shot_after: start.shot_after.unwrap_or(2.0),
+            shot_asked: false,
+            shot_ready_at: None,
+            shot_done: Arc::new(AtomicBool::new(false)),
+        };
+        if let Some(file) = &start.case {
+            if file.is_file() {
+                app.open_case(file);
+            } else {
+                app.case_to_be = Some(Case::new(file));
+            }
+        }
+        if !start.timelines.is_empty() {
+            app.take(start.timelines.clone());
+        }
+        if !start.evidence.is_empty() {
+            app.queue_evidence(start.evidence.clone());
+        }
+        app
+    }
+
+    fn say(&mut self, text: impl Into<String>, bad: bool) {
+        self.message = Some((text.into(), self.time, bad));
+    }
+
+    fn busy(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// What a thread calls to ask the window for a frame.
+    fn wake(&self) -> work::Wake {
+        let ctx = self.ctx.clone();
+        Arc::new(move || ctx.request_repaint())
+    }
+
+    // ---------------------------------------------------------------- what comes in
+
+    /// Paths dropped on the window or picked: a case opens, timelines open, anything else is
+    /// evidence that waits to be read.
+    fn take(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(c) = paths.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(case::EXTENSION))) {
+            self.open_case(&c.clone());
+            return;
+        }
+        if paths.iter().all(|p| p.is_file() && inventory::is_timeline(p)) {
+            // the timeline of a case opens that case
+            if paths.len() == 1 && self.case.is_none() {
+                if let Some(file) = case::case_of_timeline(&paths[0]) {
+                    self.open_case(&file);
+                    return;
+                }
+            }
+            // only what is not open, on its way in, or waiting its turn
+            let mut new: Vec<PathBuf> = Vec::new();
+            {
+                let known: Vec<&PathBuf> = self.t.files.iter().map(|f| &f.path).chain(self.loading.iter().flat_map(|l| l.paths.iter())).chain(self.load_wait.iter()).collect();
+                for p in paths {
+                    if !known.contains(&&p) && !new.contains(&p) {
+                        new.push(p);
+                    }
+                }
+            }
+            if new.is_empty() {
+                return;
+            }
+            if self.loading.is_some() {
+                // one table is read at a time: these come after it
+                self.load_wait.extend(new);
+            } else {
+                // the rows open stay: the new ones are read alone and come after them
+                let add = !self.t.files.is_empty();
+                self.load(new, "Reading the timeline", add);
+            }
+            return;
+        }
+        self.queue_evidence(paths);
+    }
+
+    fn queue_evidence(&mut self, paths: Vec<PathBuf>) {
+        if self.busy() {
+            self.say("a run is going on: add the evidence when it ends, or stop it", true);
+            return;
+        }
+        if self.case.is_none() && self.case_to_be.is_none() {
+            // a new case: where it is kept is asked once
+            let first = &paths[0];
+            let stem = first.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "case".to_string());
+            let mut dialog = rfd::FileDialog::new().set_title("Where the case is kept").add_filter("caarea case", &[case::EXTENSION]).set_file_name(format!("{}.{}", stem, case::EXTENSION));
+            if let Some(dir) = first.parent().filter(|d| d.is_dir()) {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(mut file) = dialog.save_file() else { return };
+            if !file.extension().is_some_and(|e| e.eq_ignore_ascii_case(case::EXTENSION)) {
+                file.set_extension(case::EXTENSION);
+            }
+            self.case_to_be = Some(Case::new(&file));
+        }
+        for p in paths {
+            let abs = std::path::absolute(&p).unwrap_or(p.clone());
+            let text = abs.to_string_lossy().to_string();
+            let known = self.queue.iter().any(|q| q.path.eq_ignore_ascii_case(&text)) || self.case.as_ref().is_some_and(|c| c.has(&text));
+            if known || !abs.exists() {
+                continue;
+            }
+            self.queue.push(Queued { path: text.clone(), is_dir: abs.is_dir() });
+            self.look_under(text);
+        }
+        if let Some(c) = &self.case {
+            self.settings = c.settings.clone();
+        }
+        self.threads_text = if self.settings.threads > 0 { self.settings.threads.to_string() } else { String::new() };
+        self.setup_open = !self.queue.is_empty();
+    }
+
+    /// Looks under a piece of evidence, away from the window, and says what it finds as it
+    /// goes. A few looks run at once and the rest wait their turn; each has its own way to
+    /// be stopped, and only the latest of what it found is kept for the window.
+    fn look_under(&mut self, path: String) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let found: Arc<work::Latest<Found>> = Arc::new(work::Latest::default());
+        let (stopped, latest, ctx, p) = (stop.clone(), found.clone(), self.ctx.clone(), PathBuf::from(&path));
+        let started = self.walks.run(move || {
+            // left out while it waited its turn
+            if stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            let all = inventory::look(&p, &stopped, &mut |f| {
+                latest.offer(|| f.clone());
+                ctx.request_repaint();
+            });
+            latest.finish(all);
+            ctx.request_repaint();
+        });
+        match started {
+            Ok(()) => {
+                self.scans.insert(path, Scan { stop, found });
+            }
+            Err(e) => self.say(format!("{} could not be looked under ({}): the run still reads it", short(&path, 60), e), true),
+        }
+    }
+
+    fn poll_scans(&mut self) {
+        let mut over = Vec::new();
+        let mut broke = Vec::new();
+        for (path, scan) in &self.scans {
+            // asked before the value is taken: the last value is in when the look says it is over
+            let done = scan.found.is_done();
+            if let Some(found) = scan.found.take() {
+                self.inventory.insert(path.clone(), found);
+            }
+            if done {
+                over.push(path.clone());
+            } else if Arc::strong_count(&scan.found) == 1 {
+                // the look let go of its end without a last word: it broke
+                broke.push(path.clone());
+            }
+        }
+        for p in &over {
+            self.scans.remove(p);
+        }
+        for p in broke {
+            self.scans.remove(&p);
+            self.say(format!("the look under {} broke before its end: what it found may not be all, the run looks at everything again", short(&p, 60)), true);
+        }
+    }
+
+    fn open_case(&mut self, file: &Path) {
+        if self.busy() {
+            self.say("a run is going on: open the case when it ends, or stop it", true);
+            return;
+        }
+        match Case::load(file) {
+            Ok(c) => {
+                self.settings = c.settings.clone();
+                // how the window was left; a visit to rows named from outside starts clean
+                if let Some(w) = c.other.get("window").filter(|_| self.start.named.is_empty()) {
+                    if self.start.view.is_none() {
+                        self.view = if w.get("view").and_then(|v| v.as_str()) == Some("processes") { View::Processes } else { View::Timeline };
+                    }
+                    if self.start.filters.is_empty() {
+                        self.clauses = w.get("filters").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|f| f.as_str()).filter_map(|f| Clause::parse(f).ok()).collect();
+                    }
+                    if self.start.host.is_none() {
+                        self.start.host = w.get("host").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    }
+                }
+                let timeline = c.timeline_path();
+                self.queue.clear();
+                self.scans.clear();
+                self.case_to_be = None;
+                // the host kept is the one the case was left on, not the one of what was open
+                self.host = None;
+                self.drop_table();
+                self.loading = None;
+                self.load_wait.clear();
+                let name = c.name.clone();
+                self.case = Some(c);
+                if timeline.is_file() {
+                    self.load(vec![timeline], "Reading the case", false);
+                } else {
+                    self.say(format!("case {} opened: its evidence has not been read yet", name), false);
+                    self.setup_open = true;
+                }
+            }
+            Err(e) => self.say(e, true),
+        }
+    }
+
+    /// Lets go of the table that is open, before another is read: two are never held.
+    fn drop_table(&mut self) {
+        // marks whose write failed get a last try while their rows are still known
+        self.retry_unsaved();
+        if let Some(name) = self.host.and_then(|h| self.t.hosts.get(h)).map(|h| h.name.clone()) {
+            self.start.host = Some(name);
+        }
+        self.host = None;
+        self.filter.cancel();
+        self.find_due = None;
+        self.shown = Vec::new();
+        self.tracks = timeline::Tracks::default();
+        self.table = timeline::Scroll::default();
+        self.selected = None;
+        self.scroll_to = None;
+        self.procs = procs::State::default();
+        self.changed.clear();
+        let old = std::mem::replace(&mut self.t, Arc::new(Timeline::default()));
+        // millions of rows take a while to let go: away from the window (when the thread
+        // that filters still has the table, it goes when that thread is done with it)
+        if old.rows.len() > 100_000 {
+            std::thread::spawn(move || drop(old));
+        }
+    }
+
+    /// Reads timelines away from the window. They take the place of what is open, which is
+    /// let go first; with `add` they are read alone and their rows come after the ones open.
+    fn load(&mut self, paths: Vec<PathBuf>, what: &str, add: bool) {
+        if !add {
+            self.drop_table();
+        }
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        // a run wrote the timeline again: what the analyst had written goes back on its rows
+        let marks = if add { HashMap::new() } else { self.run_marks.clone() };
+        let read = paths.clone();
+        // a thread that cannot start drops its end: seen as a reading that broke
+        let _ = std::thread::Builder::new().name("caarea-load".into()).spawn(move || {
+            let (t, errors) = Timeline::load(&read);
+            let carried = (!marks.is_empty()).then(|| t.carry_marks(&marks));
+            let _ = tx.send(Loaded { t, errors, carried });
+            ctx.request_repaint();
+        });
+        self.loading = Some(Loading { rx, since: self.time, what: what.to_string(), paths, add, got: None });
+    }
+
+    fn poll_loading(&mut self) {
+        let Some(mut l) = self.loading.take() else { return };
+        if l.got.is_none() {
+            match l.rx.try_recv() {
+                Ok(got) => l.got = Some(got),
+                Err(TryRecvError::Empty) => {
+                    self.loading = Some(l);
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    // the reading ended without an answer (it could not start, or it broke)
+                    self.load_wait.clear();
+                    self.say("the timeline could not be read: the reading ended without an answer (out of memory?)", true);
+                    return;
+                }
+            }
+        }
+        if l.add && Arc::get_mut(&mut self.t).is_none() {
+            // rows are added to a table nobody else holds: the thread that filters lets go
+            // of it first, and this is tried again at the next frame
+            self.filter.cancel();
+            self.loading = Some(l);
+            self.ctx.request_repaint();
+            return;
+        }
+        let Some(Loaded { t, mut errors, carried }) = l.got.take() else { return };
+        let rows = t.rows.len();
+        let mut said = false;
+        if l.add {
+            // the rows shown stay what they are until the new ones are asked about
+            if let Some(open) = Arc::get_mut(&mut self.t) {
+                if let Err(e) = open.append(t) {
+                    errors.push(e);
+                }
+            }
+        } else {
+            self.run_marks.clear();
+            self.t = Arc::new(t);
+            if let Some(c) = carried {
+                // the marks are on their rows; their files do not have them yet
+                self.changed.extend(c.changed.iter().copied());
+                for file in 0..self.t.files.len() {
+                    self.write_file(file);
+                }
+                if c.lost > 0 {
+                    self.say(format!("{} of your marks are back on their rows; {} are on rows the timeline no longer has", c.kept, c.lost), true);
+                    said = true;
+                }
+            }
+            let keep_host = self.start.host.take();
+            self.host = keep_host.as_deref().and_then(|name| self.t.hosts.iter().position(|h| h.name.eq_ignore_ascii_case(name)));
+            if let (Some(name), None) = (&keep_host, self.host) {
+                if !self.t.hosts.is_empty() {
+                    self.say(format!("no host named {} in what was opened", name), true);
+                    said = true;
+                }
+            }
+            // rows named from outside: one alone opens as the row it is, once it is found
+            self.open_lone_named = !self.named.is_empty();
+        }
+        self.refilter();
+        if !errors.is_empty() {
+            self.say(errors.join("; "), true);
+        } else if rows == 0 && self.case.is_some() && !l.add {
+            self.say("the evidence was read and no execution was found in it: nothing caarea reads, or a span of time with nothing in it", true);
+        } else if !said {
+            self.say(format!("{} rows {}", rites::thousands(rows as u64), if l.add { "added" } else { "opened" }), false);
+        }
+        // timelines given meanwhile are read now, after these
+        let more: Vec<PathBuf> = std::mem::take(&mut self.load_wait).into_iter().filter(|p| !self.t.files.iter().any(|f| &f.path == p)).collect();
+        if !more.is_empty() {
+            let add = !self.t.files.is_empty();
+            self.load(more, "Reading the timeline", add);
+        }
+        if self.start.hunt {
+            self.start.hunt = false;
+            self.do_action(Action::HuntAsk, None);
+        }
+        if self.start.agent {
+            self.start.agent = false;
+            self.send_to_agent(Vec::new());
+        }
+    }
+
+    // ---------------------------------------------------------------- the run
+
+    /// Reads the whole case into its timeline, in a process of its own.
+    fn analyse(&mut self) {
+        if self.busy() {
+            return;
+        }
+        if self.loading.is_some() {
+            // the marks a run carries over are the ones of the timeline that is open: not before it is
+            self.say("the timeline is still being read: run when it is in", true);
+            return;
+        }
+        // an open case, or one that is made by this run: it goes back where it was when it cannot run
+        let made = self.case.is_some();
+        let mut case = match self.case.take().or(self.case_to_be.take()) {
+            Some(c) => c,
+            None => return,
+        };
+        self.settings.threads = self.threads_text.trim().parse().unwrap_or(0);
+        case.settings = self.settings.clone();
+        for q in self.queue.drain(..) {
+            if !case.has(&q.path) {
+                case.evidence.push(case::Evidence::new(q.path, q.is_dir));
+            }
+        }
+        if case.evidence.is_empty() {
+            self.say("the case has no evidence to read", true);
+            if made {
+                self.case = Some(case);
+            } else {
+                self.case_to_be = Some(case);
+            }
+            return;
+        }
+        if let Err(e) = case.save() {
+            self.say(format!("the case could not be written: {}", e), true);
+            // a case that was open stays open: Close does not throw it away
+            if made {
+                self.case = Some(case);
+            } else {
+                self.case_to_be = Some(case);
+            }
+            return;
+        }
+        let mut args = case.run_args();
+        args.push("--progress-json".to_string());
+        self.case = Some(case);
+        let wake = self.ctx.clone();
+        match runner::Run::start(&args, move || wake.request_repaint()) {
+            Ok(run) => {
+                self.run_marks = self.t.marks_by_key();
+                self.run_log = vec![run.command.clone()];
+                self.run = Some(run);
+                let mut state = rites::RunState::new(self.time);
+                if !self.motion {
+                    state.hunt_shown = 0.0;
+                }
+                self.run_state = Some(state);
+                self.setup_open = false;
+                // the run looks at everything itself: the looks still going on stop
+                self.scans.clear();
+            }
+            Err(e) => self.say(e, true),
+        }
+    }
+
+    fn poll_run(&mut self) {
+        let Some(run) = self.run.as_mut() else { return };
+        let mut ended: Option<Option<i32>> = None;
+        for msg in run.poll() {
+            match msg {
+                runner::Msg::Event(v) => {
+                    if let Some(s) = self.run_state.as_mut() {
+                        s.absorb(&v, self.time);
+                    }
+                }
+                runner::Msg::Said(line) => {
+                    if let Some(s) = self.run_state.as_mut() {
+                        if line.starts_with("Error") || line.contains('❌') {
+                            s.error = Some(line.trim_start_matches("Error:").trim().to_string());
+                        }
+                        s.say(self.time, line.clone());
+                    }
+                    if self.run_log.len() < 20_000 {
+                        self.run_log.push(line);
+                    }
+                }
+                runner::Msg::Ended(code) => ended = Some(code),
+            }
+        }
+        let Some(code) = ended else { return };
+        let stopped = self.run.as_ref().is_some_and(|r| r.stopped);
+        self.run = None;
+        if stopped {
+            self.run_state = None;
+            self.run_marks.clear();
+            self.say("the run was stopped: the timeline is as it was", false);
+            self.write_waiting_marks();
+            return;
+        }
+        if code != Some(0) {
+            if let Some(s) = self.run_state.as_mut() {
+                if s.error.is_none() {
+                    s.error = Some(format!("caarea ended with code {}", code.map(|c| c.to_string()).unwrap_or_else(|| "none".to_string())));
+                }
+                s.stage = rites::Stage::Failed;
+            }
+            self.run_marks.clear();
+            self.write_waiting_marks();
+            return;
+        }
+        // the run is over: the case says so, and its timeline is read
+        let summary = self.run_state.as_ref().map(|s| serde_json::json!({"when": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(), "caarea": env!("CARGO_PKG_VERSION"), "rows": s.rows, "seconds": s.seconds, "significant": s.significant, "candidate": s.candidate, "findings": s.findings}));
+        let mut timeline = None;
+        if let Some(c) = self.case.as_mut() {
+            for e in c.evidence.iter_mut() {
+                e.status = "read".to_string();
+            }
+            if let Some(s) = summary {
+                c.last_run = s;
+            }
+            if let Err(e) = c.save() {
+                self.message = Some((format!("the case could not be written: {}", e), self.time, true));
+            }
+            timeline = Some(c.timeline_path());
+        }
+        let hunted = self.run_state.as_ref().is_some_and(|s| s.stage == rites::Stage::Found);
+        // the picture of the hunt is held first, then what it found has its time
+        let found_from = self.run_state.as_ref().map(|s| s.stage_since.max(self.time)).unwrap_or(self.time);
+        self.found_until = if hunted && self.motion { found_from + FOUND_SHOWN } else { self.time };
+        if !hunted {
+            self.run_state = None;
+        }
+        if let Some(t) = timeline {
+            // the table the run wrote over is let go before the new one is read
+            self.load_wait.clear();
+            self.load(vec![t], "Reading the timeline the run wrote", false);
+        }
+    }
+
+    // ---------------------------------------------------------------- the rows shown
+
+    /// The host the processes are shown of: the one chosen, else the first that has any.
+    pub fn process_host(&self) -> Option<usize> {
+        match self.host {
+            Some(h) => Some(h),
+            None => self.t.hosts.iter().position(|h| !h.procs.is_empty()).or(if self.t.hosts.is_empty() { None } else { Some(0) }),
+        }
+    }
+
+    /// What the rows shown are narrowed by, as it stands now: the host, the search, the span
+    /// of time, the filters and the rows named.
+    fn ask(&self) -> Ask {
+        Ask { host: self.host, flagged: self.flagged_only, window: self.window, clauses: self.clauses.clone(), named: self.named.clone(), search: self.search.trim().to_ascii_lowercase() }
+    }
+
+    /// Asks for the rows shown. They are worked out away from the window, every core taking
+    /// its share; the rows of before stay until the answer comes, and a question asked
+    /// meanwhile takes the place of this one.
+    pub fn refilter(&mut self) {
+        self.find_due = None;
+        let ask = self.ask();
+        if !self.filter.ask(self.t.clone(), ask.clone()) {
+            // the thread is gone: another takes its place
+            self.filter = work::Filter::new(self.wake());
+            if !self.filter.ask(self.t.clone(), ask) {
+                self.say("the rows cannot be narrowed: no thread could be started for it", true);
+            }
+        }
+    }
+
+    /// The rows shown are the ones asked for: none is being worked out and no key waits.
+    pub fn settled(&self) -> bool {
+        !self.filter.pending() && self.find_due.is_none()
+    }
+
+    fn poll_filter(&mut self) {
+        match self.filter.poll() {
+            work::Answer::None => {}
+            work::Answer::Shown(shown) => {
+                self.shown = shown.rows;
+                self.tracks = shown.tracks;
+                if std::mem::take(&mut self.say_span) {
+                    self.say(format!("{} rows in that span", rites::thousands(self.shown.len() as u64)), false);
+                }
+                if std::mem::take(&mut self.open_lone_named) && self.shown.len() == 1 {
+                    let row = self.shown[0];
+                    self.do_action(Action::Select(row), None);
+                }
+            }
+            work::Answer::Broken => self.say("the rows could not be narrowed: the thread that does it broke. Change what narrows them to try again", true),
+        }
+    }
+
+    fn do_action(&mut self, a: Action, ctx: Option<&egui::Context>) {
+        match a {
+            Action::Take(paths) => self.take(paths),
+            Action::View(v) => self.view = v,
+            Action::Host(h) => {
+                self.host = h;
+                self.refilter();
+            }
+            // a click may be older than the table (another was opened in the same frame)
+            Action::Select(row) | Action::Verdict(row, _) | Action::Note(row, _) | Action::CopyRow(row) | Action::ShowInTimeline(row) if row >= self.t.rows.len() => {}
+            Action::Focus(h, p) if self.t.hosts.get(h).is_none_or(|host| p >= host.procs.len()) => {}
+            Action::Select(row) => {
+                self.selected = Some(row);
+                self.note = self.t.mark(row).notes;
+                if let Some((h, p)) = self.t.proc_of(row) {
+                    self.procs.set_focus(h, p, self.time);
+                }
+            }
+            Action::Focus(h, p) => {
+                self.procs.set_focus(h, p, self.time);
+                let row = self.t.hosts[h].procs[p].row;
+                self.selected = Some(row);
+                self.note = self.t.mark(row).notes;
+            }
+            Action::Verdict(row, v) => {
+                let mut mark = self.t.mark(row);
+                mark.verdict = if mark.verdict == v { String::new() } else { v.to_string() };
+                if self.t.set_mark(row, mark) {
+                    self.save(row);
+                }
+            }
+            Action::Note(row, text) => {
+                let mut mark = self.t.mark(row);
+                mark.notes = text;
+                if self.t.set_mark(row, mark) {
+                    self.save(row);
+                }
+            }
+            Action::Window(w) => {
+                self.window = w;
+                // the date boxes say the span kept
+                match w {
+                    Some((a, b)) => {
+                        self.span_from = data::clock(a, true);
+                        self.span_to = data::clock(b, true);
+                    }
+                    None => {
+                        self.span_from.clear();
+                        self.span_to.clear();
+                    }
+                }
+                self.refilter();
+            }
+            Action::Span => {
+                let read = |text: &str, end: bool| -> Result<Option<f64>, String> {
+                    if text.trim().is_empty() {
+                        return Ok(None);
+                    }
+                    crate::utils::parse_toi_bound(text, end).map(|iso| Some(data::secs_of(&iso))).ok_or_else(|| format!("'{}' is not a date or a date and time (2026-10-28 or 2026-10-28 14:00:00)", text.trim()))
+                };
+                match (read(&self.span_from, false), read(&self.span_to, true)) {
+                    (Ok(None), Ok(None)) => self.do_action(Action::Window(None), ctx),
+                    (Ok(a), Ok(b)) => {
+                        let (a, b) = (a.unwrap_or(f64::MIN), b.unwrap_or(f64::MAX));
+                        if a > b {
+                            self.say("the span ends before it starts", true);
+                        } else {
+                            self.window = Some((a, b));
+                            // how many rows it holds is said when they are worked out
+                            self.say_span = true;
+                            self.refilter();
+                        }
+                    }
+                    (Err(e), _) | (_, Err(e)) => self.say(e, true),
+                }
+            }
+            Action::HuntAsk => {
+                self.hunt_from_text = self.settings.hunt_from.clone();
+                self.hunt_to_text = self.settings.hunt_to.clone();
+                self.hunt_open = true;
+            }
+            Action::ScrollTo(row) => self.scroll_to = Some(row),
+            Action::Refilter => self.refilter(),
+            Action::Clause(c) => {
+                match self.clauses.iter().position(|x| *x == c) {
+                    Some(i) => {
+                        self.clauses.remove(i);
+                    }
+                    None => self.clauses.push(c),
+                }
+                self.refilter();
+            }
+            Action::ClearFilters => {
+                self.clauses.clear();
+                self.named.clear();
+                self.window = None;
+                self.flagged_only = false;
+                self.search.clear();
+                self.refilter();
+            }
+            Action::ForgetNamed => {
+                self.named.clear();
+                self.refilter();
+            }
+            Action::Copy(text) => {
+                if let Some(ctx) = ctx {
+                    ctx.copy_text(text);
+                    self.say("copied", false);
+                }
+            }
+            Action::CopyRow(row) => {
+                // the row as its file has it is read from the file, away from the window
+                let (path, record, key) = (self.t.files[self.t.rows[row].file as usize].path.clone(), self.t.record_of(row), self.t.rows[row].key);
+                let (tx, rx) = channel();
+                let wake = self.wake();
+                let _ = std::thread::Builder::new().name("caarea-copy".into()).spawn(move || {
+                    let _ = tx.send(data::record_text(&path, record, key));
+                    wake();
+                });
+                self.copying = Some(rx);
+            }
+            Action::ShowInTimeline(row) => {
+                self.view = View::Timeline;
+                // what hides the row is let go, and said: the row is gone to once it is shown
+                let hides = self.ask().hides(&self.t.rows[row], &self.t.mark(row));
+                if !hides.is_empty() {
+                    let mut said: Vec<String> = Vec::new();
+                    let mut clauses: Vec<usize> = Vec::new();
+                    for h in hides {
+                        match h {
+                            data::Hides::Host => {
+                                self.host = None;
+                                said.push("the host".to_string());
+                            }
+                            data::Hides::Flagged => {
+                                self.flagged_only = false;
+                                said.push("Flagged".to_string());
+                            }
+                            data::Hides::Window => {
+                                self.window = None;
+                                self.span_from.clear();
+                                self.span_to.clear();
+                                said.push("the span of time".to_string());
+                            }
+                            data::Hides::Clause(i) => clauses.push(i),
+                            data::Hides::Named => {
+                                self.named.clear();
+                                said.push("the rows named".to_string());
+                            }
+                            data::Hides::Search => {
+                                self.search.clear();
+                                said.push("the text in Find".to_string());
+                            }
+                        }
+                    }
+                    for &i in clauses.iter().rev() {
+                        said.push(format!("the filter {}", self.clauses.remove(i).said()));
+                    }
+                    self.refilter();
+                    self.say(format!("the row was hidden by what narrowed the rows; let go to show it: {}", said.join(", ")), false);
+                }
+                self.scroll_to = Some(row);
+            }
+            Action::Agent(rows) => self.send_to_agent(rows),
+            Action::Analyse => self.analyse(),
+            Action::Hunt => {
+                if self.busy() {
+                    self.say("a run is going on", true);
+                } else if self.case.is_some() {
+                    self.settings.hunt = true;
+                    self.analyse();
+                } else {
+                    self.say("the hunt reads the evidence, and this timeline has no case: drop its evidence on the window to make one, or write it with --hunt", true);
+                }
+            }
+            Action::StopRun => {
+                if let Some(r) = self.run.as_mut() {
+                    r.stop();
+                }
+            }
+            Action::CloseRun => self.run_state = None,
+            Action::Setup(open) => {
+                self.setup_open = open;
+                if open {
+                    if let Some(c) = &self.case {
+                        self.settings = c.settings.clone();
+                        self.threads_text = if c.settings.threads > 0 { c.settings.threads.to_string() } else { String::new() };
+                    }
+                } else if self.case.is_none() {
+                    // a case that was never made leaves nothing behind: what was looked
+                    // under is forgotten, and the looks still going on stop
+                    self.queue.clear();
+                    self.scans.clear();
+                    self.inventory.clear();
+                    self.case_to_be = None;
+                }
+            }
+            Action::Unqueue(i) => {
+                if i < self.queue.len() {
+                    let q = self.queue.remove(i);
+                    // letting go of the look stops it
+                    self.scans.remove(&q.path);
+                    self.inventory.remove(&q.path);
+                }
+            }
+            Action::RemoveEvidence(i) => {
+                if let Some(c) = self.case.as_mut() {
+                    if i < c.evidence.len() {
+                        let e = c.evidence.remove(i);
+                        let _ = c.save();
+                        self.message = Some((format!("{} is no longer in the case: read the evidence again and its rows leave the timeline", short(&e.path, 60)), self.time, false));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A run that did not end well left the timeline as it was: the marks made meanwhile, which
+    /// waited for it, are written now.
+    fn write_waiting_marks(&mut self) {
+        if !std::mem::take(&mut self.marks_wait) {
+            return;
+        }
+        for file in 0..self.t.files.len() {
+            self.write_file(file);
+        }
+    }
+
+    /// The mark of a row changed: its file is written, away from the window.
+    fn save(&mut self, row: usize) {
+        self.changed.insert(row);
+        if self.busy() {
+            self.say("a run is writing the timeline: your mark is kept and goes onto its row when the run ends", false);
+            self.run_marks = self.t.marks_by_key();
+            self.marks_wait = true;
+            return;
+        }
+        self.write_file(self.t.rows[row].file as usize);
+        // a file whose write failed before is tried again with this one
+        self.retry_unsaved();
+    }
+
+    /// Hands the marks of a file to the thread that writes them: every row of the file whose
+    /// mark changed since it was read, so that a write that failed is made good by the next.
+    fn write_file(&mut self, file: usize) {
+        let Some(f) = self.t.files.get(file) else { return };
+        let patches: Vec<data::Patch> = self.changed.range(f.first..f.first + f.count).map(|&row| self.t.patch(row)).collect();
+        if patches.is_empty() {
+            return;
+        }
+        let path = f.path.clone();
+        self.save_n += 1;
+        let save = work::Save { file: path.clone(), patches, n: self.save_n };
+        if !self.saver.save(save.clone()) {
+            // the thread is gone: another takes its place
+            self.saver = work::Saver::new(self.wake());
+            if !self.saver.save(save) {
+                self.unsaved.insert(path);
+                self.say("your mark is not written: no thread could be started to write it. It is tried again at your next mark and when the window closes", true);
+                return;
+            }
+        }
+        self.saving.insert(path, self.save_n);
+    }
+
+    /// Writes again the files whose last write failed.
+    fn retry_unsaved(&mut self) {
+        let again: Vec<usize> = self.t.files.iter().enumerate().filter(|(_, f)| self.unsaved.contains(&f.path) && !self.saving.contains_key(&f.path)).map(|(i, _)| i).collect();
+        for file in again {
+            self.write_file(file);
+        }
+    }
+
+    /// What the thread that writes marks has done since the last frame.
+    fn poll_saver(&mut self) {
+        let (saved, gone) = self.saver.poll();
+        for s in saved {
+            // a newer write of the same file is on its way: its answer is the one that counts
+            if self.saving.get(&s.file) != Some(&s.n) {
+                continue;
+            }
+            self.saving.remove(&s.file);
+            match s.result {
+                Ok(()) => {
+                    self.unsaved.remove(&s.file);
+                    self.say("written into the timeline", false);
+                }
+                Err(e) => {
+                    self.unsaved.insert(s.file);
+                    self.say(format!("not written: {}. It is tried again at your next mark and when the window closes", e), true);
+                }
+            }
+        }
+        if gone && !self.saving.is_empty() {
+            // the thread broke with writes not done: they are not waited for
+            self.unsaved.extend(self.saving.drain().map(|(file, _)| file));
+            self.say("your marks are not written: the thread that writes them broke. They are tried again at your next mark and when the window closes", true);
+        }
+    }
+
+    /// A row read from its file to be copied.
+    fn poll_copy(&mut self) {
+        let Some(rx) = &self.copying else { return };
+        let got = match rx.try_recv() {
+            Ok(got) => got,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("the row could not be read from its file".to_string()),
+        };
+        self.copying = None;
+        match got {
+            Ok(text) => {
+                self.ctx.copy_text(text);
+                self.say("copied", false);
+            }
+            Err(e) => self.say(format!("not copied: {}", e), true),
+        }
+    }
+
+    /// The window closes: the note being typed is kept, a run going on ends, and every mark
+    /// that is not in its file yet is written before the window goes.
+    fn closing(&mut self) {
+        if std::mem::replace(&mut self.closed, true) {
+            return;
+        }
+        if let Some(row) = self.selected.filter(|&r| r < self.t.rows.len()) {
+            let mut mark = self.t.mark(row);
+            if mark.notes != self.note {
+                mark.notes = self.note.clone();
+                if self.t.set_mark(row, mark) {
+                    self.changed.insert(row);
+                    self.unsaved.insert(self.t.files[self.t.rows[row].file as usize].path.clone());
+                }
+            }
+        }
+        // a run that goes on ends here, and leaves the timeline as it was
+        if self.run.take().is_some() && self.marks_wait {
+            self.unsaved.extend(self.t.files.iter().map(|f| f.path.clone()));
+        }
+        self.scans.clear();
+        self.saving.clear();
+        self.retry_unsaved();
+        // waits for the writer: nothing that was handed to it is left behind
+        for s in self.saver.finish() {
+            if let Err(e) = s.result {
+                eprintln!("caarea: your marks were not written: {}", e);
+            }
+        }
+        // the rows written for agentc00pr: it had a moment to read them (one just written
+        // is left for it, and removed by the next window that opens)
+        for (file, at) in self.events_files.drain(..) {
+            if at.elapsed() >= std::time::Duration::from_secs(10) {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+    }
+
+    /// How the window is left goes into the case, when it changed.
+    fn keep_window(&mut self) {
+        // a visit to rows named from outside does not change how the window was left
+        if self.busy() || !self.start.named.is_empty() || self.time - self.window_saved_at < 2.0 {
+            return;
+        }
+        self.window_saved_at = self.time;
+        let host = self.host.and_then(|h| self.t.hosts.get(h)).map(|h| h.name.clone());
+        let now = serde_json::json!({
+            "view": if self.view == View::Processes { "processes" } else { "timeline" },
+            "host": host,
+            "filters": self.clauses.iter().map(|c| c.spec()).collect::<Vec<_>>(),
+        });
+        if let Some(c) = self.case.as_mut() {
+            if c.other.get("window") != Some(&now) && c.file.is_file() {
+                c.other.insert("window".to_string(), now);
+                let _ = c.save();
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- agentc00pr
+
+    /// These rows in agentc00pr (none: the timeline as a whole), in the case this one is tied
+    /// to; when it is tied to none, the dialog asks which.
+    fn send_to_agent(&mut self, rows: Vec<usize>) {
+        if self.t.files.is_empty() {
+            self.say("there is no timeline to take to agentc00pr yet", true);
+            return;
+        }
+        let Some(exe) = agentlink::find_exe() else {
+            self.say("agentc00pr was not found: it is looked for where it said it is, next to caarea and on the PATH", true);
+            return;
+        };
+        let events: Vec<String> = rows.iter().take(agentlink::MOST_ROWS).map(|&r| agentlink::event_of_row(&self.t.rows[r])).collect();
+        let tied = agentlink::opened_from().or_else(|| self.case.as_ref().and_then(|c| c.agent_case()).filter(|f| Path::new(f).join("case.json").is_file()));
+        match tied {
+            Some(folder) => self.agent_go(exe, folder, None, events),
+            None => {
+                let (tx, rx) = channel();
+                let exe2 = exe.clone();
+                let wake = self.wake();
+                std::thread::spawn(move || {
+                    let _ = tx.send(agentlink::cases(&exe2));
+                    // the dialog is drawn again with the cases, even when nothing else moves
+                    wake();
+                });
+                let name = self.case.as_ref().map(|c| c.name.clone()).or_else(|| self.t.files.first().and_then(|f| f.path.file_stem().map(|s| s.to_string_lossy().to_string()))).unwrap_or_else(|| "case".to_string());
+                self.agent = Some(AgentDialog { exe, cases: Vec::new(), listing: Some(rx), pick: None, new_name: name, new_folder: String::new(), rows: events, error: None });
+            }
+        }
+    }
+
+    /// Takes the timelines into the case when they are not in it, then opens its window.
+    fn agent_go(&mut self, exe: PathBuf, folder: String, new_name: Option<String>, events: Vec<String>) {
+        let timelines: Vec<PathBuf> = self.t.files.iter().map(|f| f.path.clone()).collect();
+        let (tx, rx) = channel();
+        let wake = self.wake();
+        std::thread::spawn(move || {
+            let known = std::fs::read_to_string(Path::new(&folder).join("case.json")).unwrap_or_default().replace("\\\\", "\\");
+            let missing: Vec<PathBuf> = timelines.into_iter().filter(|t| !known.contains(&t.to_string_lossy().to_string())).collect();
+            let added = if missing.is_empty() && new_name.is_none() { Ok(()) } else { agentlink::add(&exe, &folder, new_name.as_deref(), &missing) };
+            let result = added.and_then(|_| agentlink::open(&exe, &folder, &events)).map(|file| (folder, file));
+            let _ = tx.send(result);
+            wake();
+        });
+        self.agent_job = Some(rx);
+        self.say("taking it to agentc00pr", false);
+    }
+
+    fn poll_agent(&mut self) {
+        if let Some(d) = self.agent.as_mut() {
+            match d.listing.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(cases)) => {
+                    d.cases = cases;
+                    d.listing = None;
+                }
+                Some(Err(TryRecvError::Disconnected)) => {
+                    // nobody will answer: the dialog stops waiting
+                    d.listing = None;
+                    d.error = Some("agentc00pr did not say which cases it has; a new case can still be made".to_string());
+                }
+                _ => {}
+            }
+        }
+        // rows written for agentc00pr that it has had the time to read
+        self.events_files.retain(|(file, at)| {
+            let read = at.elapsed() >= agentlink::EVENTS_KEPT;
+            if read {
+                let _ = std::fs::remove_file(file);
+            }
+            !read
+        });
+        let result = match self.agent_job.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(result)) => result,
+            Some(Err(TryRecvError::Disconnected)) => Err("the timeline was not taken to agentc00pr: the thread that takes it broke".to_string()),
+            _ => return,
+        };
+        self.agent_job = None;
+        match result {
+            Ok((folder, events_file)) => {
+                if let Some(file) = events_file {
+                    self.events_files.push((file, std::time::Instant::now()));
+                }
+                self.agent = None;
+                // the case remembers where it was taken, so the next row goes straight there
+                if let Some(c) = self.case.as_mut() {
+                    let link = serde_json::json!({"case": folder});
+                    if c.other.get("agentc00pr") != Some(&link) {
+                        c.other.insert("agentc00pr".to_string(), link);
+                        let _ = c.save();
+                    }
+                }
+                self.say("opened in agentc00pr", false);
+            }
+            Err(e) => match self.agent.as_mut() {
+                Some(d) => d.error = Some(e),
+                None => self.say(e, true),
+            },
+        }
+    }
+
+    /// The hunt asks its dates: from when the attacker could have been in, and up to when.
+    fn hunt_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if !self.hunt_open {
+            return;
+        }
+        let (first, last) = self.t.span.unwrap_or((f64::MAX, f64::MIN));
+        let mut close = false;
+        egui::Window::new("The hunt").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).default_width(580.0).show(ctx, |ui| {
+            ui.set_width(580.0);
+            ui.label(egui::RichText::new("From when could the attacker have been in?").font(theme::sans(18.0)).color(theme::WOOL));
+            ui.add(egui::Label::new(egui::RichText::new("The hunt reports what happened from that moment on. Every row stays in the timeline, and what ran before still builds the process tree, so a parent started earlier is known. Empty: the whole timeline is hunted.").color(theme::DIM)).wrap());
+            if first <= last {
+                ui.colored_label(theme::FAINT, format!("The timeline runs from {} to {} (UTC).", data::clock(first, true), data::clock(last, true)));
+            }
+            ui.add_space(8.0);
+            egui::Grid::new("hunt_dates").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                ui.colored_label(theme::BROOM, "From");
+                ui.add(egui::TextEdit::singleline(&mut self.hunt_from_text).desired_width(250.0).hint_text("2026-10-28 or 2026-10-28 14:00:00"));
+                ui.end_row();
+                ui.colored_label(theme::DIM, "To");
+                ui.add(egui::TextEdit::singleline(&mut self.hunt_to_text).desired_width(250.0).hint_text("empty: to the end"));
+                ui.end_row();
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("The whole timeline").clicked() {
+                    self.hunt_from_text.clear();
+                    self.hunt_to_text.clear();
+                }
+                if let Some((a, b)) = self.window.filter(|(a, b)| a.is_finite() && b.is_finite() && *a > f64::MIN && *b < f64::MAX) {
+                    if ui.small_button("The span kept in the timeline").clicked() {
+                        self.hunt_from_text = data::clock(a, true);
+                        self.hunt_to_text = data::clock(b, true);
+                    }
+                }
+                if let Some(r) = self.selected.and_then(|i| self.t.rows.get(i)).filter(|r| r.secs.is_finite()) {
+                    if ui.small_button("From the selected row").clicked() {
+                        self.hunt_from_text = data::clock(r.secs, true);
+                    }
+                }
+                if first <= last {
+                    for (label, back) in [("The last day", 86_400.0), ("The last week", 604_800.0)] {
+                        if last - first > back && ui.small_button(label).clicked() {
+                            self.hunt_from_text = data::clock(last - back, true);
+                            self.hunt_to_text.clear();
+                        }
+                    }
+                }
+            });
+            let bad = |text: &str, end: bool| !text.trim().is_empty() && crate::utils::parse_toi_bound(text, end).is_none();
+            let wrong = if bad(&self.hunt_from_text, false) {
+                Some("the start is not a date or a date and time")
+            } else if bad(&self.hunt_to_text, true) {
+                Some("the end is not a date or a date and time")
+            } else if self.case.is_none() {
+                Some("the hunt reads the evidence, and this timeline has no case: drop its evidence on the window to make one")
+            } else {
+                None
+            };
+            ui.add_space(6.0);
+            if let Some(w) = wrong {
+                ui.colored_label(theme::BROOM, w);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let go = egui::Button::new(egui::RichText::new("Run the hunt").color(theme::INK).font(theme::sans(15.0))).fill(theme::BROOM).min_size(vec2(180.0, 34.0));
+                if ui.add_enabled(wrong.is_none(), go).on_hover_text("Reads the evidence of the case again with the hunt on; your verdicts and notes go back onto their rows").clicked() {
+                    self.settings.hunt_from = self.hunt_from_text.trim().to_string();
+                    self.settings.hunt_to = self.hunt_to_text.trim().to_string();
+                    actions.push(Action::Hunt);
+                    close = true;
+                }
+                if ui.add(egui::Button::new("Cancel").min_size(vec2(90.0, 34.0))).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close {
+            self.hunt_open = false;
+        }
+    }
+
+    fn agent_dialog(&mut self, ctx: &egui::Context) {
+        let working = self.agent_job.is_some();
+        let Some(d) = self.agent.as_mut() else { return };
+        let mut go: Option<(String, Option<String>)> = None;
+        let mut close = false;
+        egui::Window::new("To agentc00pr").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).default_width(560.0).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.label("agentc00pr is the case workbench of the family: the same evidence through every tool, one timeline of them all. The timeline goes into a case of it and its window opens there.");
+            let what = if d.rows.is_empty() { "The whole timeline is shown there.".to_string() } else { format!("Its window opens on {} row(s) of this timeline alone.", d.rows.len()) };
+            ui.colored_label(theme::DIM, what);
+            ui.add_space(8.0);
+            ui.colored_label(theme::FAINT, "INTO WHICH CASE");
+            if ui.radio(d.pick.is_none(), "A new case").clicked() {
+                d.pick = None;
+            }
+            if d.pick.is_none() {
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    ui.label("name");
+                    ui.add(egui::TextEdit::singleline(&mut d.new_name).desired_width(150.0));
+                    ui.label("kept in");
+                    ui.add(egui::TextEdit::singleline(&mut d.new_folder).desired_width(190.0).hint_text("the folder of your cases"));
+                    if ui.button("Folder...").clicked() {
+                        if let Some(f) = rfd::FileDialog::new().set_title("The folder your cases are kept in").pick_folder() {
+                            d.new_folder = f.to_string_lossy().to_string();
+                        }
+                    }
+                });
+            }
+            if d.listing.is_some() {
+                ui.colored_label(theme::DIM, "asking agentc00pr for its cases...");
+            }
+            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                for (i, (name, folder)) in d.cases.iter().enumerate() {
+                    if ui.radio(d.pick == Some(i), format!("{}   {}", name, folder)).clicked() {
+                        d.pick = Some(i);
+                    }
+                }
+            });
+            if let Some(e) = &d.error {
+                ui.add_space(4.0);
+                ui.colored_label(theme::HEATHER, e);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let ready = match d.pick {
+                    Some(_) => true,
+                    None => !d.new_name.trim().is_empty() && !d.new_folder.trim().is_empty(),
+                };
+                if ui.add_enabled(ready && !working, egui::Button::new(if working { "Taking it there..." } else { "Take it there and open it" })).clicked() {
+                    go = Some(match d.pick {
+                        Some(i) => (d.cases[i].1.clone(), None),
+                        None => (Path::new(d.new_folder.trim()).join(d.new_name.trim()).to_string_lossy().to_string(), Some(d.new_name.trim().to_string())),
+                    });
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if let Some((folder, new_name)) = go {
+            let (exe, rows) = (d.exe.clone(), d.rows.clone());
+            d.error = None;
+            self.agent_go(exe, folder, new_name, rows);
+        } else if close {
+            self.agent = None;
+        }
+    }
+
+    // ---------------------------------------------------------------- the frame
+
+    pub fn frame(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.time = ctx.input(|i| i.time);
+        let mut actions: Vec<Action> = Vec::new();
+
+        self.poll_scans();
+        self.poll_run();
+        self.poll_loading();
+        self.poll_filter();
+        self.poll_saver();
+        self.poll_copy();
+        self.poll_agent();
+        self.keep_window();
+        // the text typed in Find is asked for a moment after the last key
+        if let Some(due) = self.find_due {
+            if self.time >= due {
+                self.refilter();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(due - self.time));
+            }
+        }
+        // the picture of what the hunt found has had its time
+        if self.run.is_none() && self.run_state.as_ref().is_some_and(|s| s.stage == rites::Stage::Found) && self.time >= self.found_until && self.loading.is_none() && self.start.demo.is_none() {
+            self.run_state = None;
+        }
+        // `--ui-go`: what waits is read once it has been looked at
+        if self.start.go && self.setup_open && self.scans.is_empty() && !self.queue.is_empty() {
+            self.start.go = false;
+            actions.push(Action::Analyse);
+        }
+
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if !dropped.is_empty() {
+            actions.push(Action::Take(dropped));
+        }
+        if !ctx.egui_wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
+                actions.push(Action::View(View::Timeline));
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Num2)) {
+                actions.push(Action::View(View::Processes));
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if self.setup_open {
+                    actions.push(Action::Setup(false));
+                } else if self.selected.is_some() {
+                    self.selected = None;
+                } else {
+                    actions.push(Action::ClearFilters);
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::N)) {
+                // the next row the hunt flagged, after the one selected
+                let from = self.selected.and_then(|s| self.shown.iter().position(|&r| r == s)).map(|p| p + 1).unwrap_or(0);
+                if let Some(&row) = self.shown.iter().skip(from).find(|&&r| self.t.rows[r].flagged()) {
+                    actions.push(Action::Select(row));
+                    actions.push(Action::ScrollTo(row));
+                }
+            }
+        }
+
+        self.header(ui, &mut actions);
+        self.status(ui);
+        let running = self.run_state.is_some();
+        let full_picture = running && (self.t.rows.is_empty() || self.time < self.found_until || self.start.demo.is_some() || self.run_state.as_ref().is_some_and(|s| s.stage == rites::Stage::Failed));
+        if self.setup_open && !self.busy() {
+            self.setup(ui, &mut actions);
+        } else if full_picture {
+            self.run_picture(ui, &mut actions);
+        } else if self.t.rows.is_empty() {
+            self.welcome(ui, &mut actions);
+        } else {
+            if running {
+                self.run_band(ui, &mut actions);
+            }
+            self.hosts_strip(ui, &mut actions);
+            self.inspector(ui, &mut actions);
+            match self.view {
+                View::Timeline => timeline::show(self, ui, &mut actions),
+                View::Processes => procs::show(self, ui, &mut actions),
+            }
+        }
+        self.agent_dialog(&ctx);
+        self.hunt_dialog(&ctx, &mut actions);
+        self.overlays(&ctx);
+
+        for a in actions {
+            self.do_action(a, Some(&ctx));
+        }
+
+        // a picture of the window, once what opens has opened
+        if let Some(path) = self.shot.clone() {
+            // with no moment given, the picture waits for what is going on to end
+            let settled = self.start.shot_after.is_some() || (!self.busy() && self.scans.is_empty() && self.run_state.is_none());
+            if settled && self.shot_ready_at.is_none() {
+                self.shot_ready_at = Some(self.time);
+            }
+            let due = if self.start.shot_after.is_some() { self.time > self.shot_after } else { self.shot_ready_at.is_some_and(|at| self.time > at + self.shot_after) };
+            // and for the rows shown to be the ones asked for
+            if !self.shot_asked && due && self.loading.is_none() && self.settled() {
+                self.shot_asked = true;
+                let done = self.shot_done.clone();
+                let ctx2 = ctx.clone();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
+                    let [w, h] = image.size;
+                    if let Err(e) = image::save_buffer(&path, image.as_raw(), w as u32, h as u32, image::ExtendedColorType::Rgba8) {
+                        eprintln!("{}: {e}", path.display());
+                    }
+                    done.store(true, Ordering::SeqCst);
+                    ctx2.request_repaint();
+                })));
+            }
+            if self.shot_done.load(Ordering::SeqCst) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint();
+        }
+
+        // things move thirty times a second; with motion off the window sleeps, and wakes
+        // five times a second while something is being read
+        let working = self.busy() || self.loading.is_some() || !self.scans.is_empty() || self.agent_job.is_some() || self.agent.as_ref().is_some_and(|d| d.listing.is_some()) || !self.settled() || !self.saving.is_empty() || self.copying.is_some();
+        // nothing moves in a window nobody is looking at: behind another one or minimised it
+        // sleeps like a still one, and coming back to it brings a frame by itself
+        let watched = ctx.input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
+        if self.motion && watched {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        } else if working {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        } else if !self.events_files.is_empty() {
+            // a frame when the rows written for agentc00pr are due to be removed
+            ctx.request_repaint_after(agentlink::EVENTS_KEPT);
+        }
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        egui::Panel::top("header").exact_size(64.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(16, 8))).show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                // the hound on its trails and the name, with a light that crosses them
+                let hound_h = 48.0;
+                let hound_w = hound_h * self.mark_aspect;
+                let (rect, _) = ui.allocate_exact_size(vec2(hound_w + 96.0, hound_h), Sense::hover());
+                let p = ui.painter();
+                let hound = Rect::from_min_size(rect.left_top(), vec2(hound_w, hound_h));
+                if self.motion {
+                    let t = ((self.time % 6.0) / 6.0) as f32;
+                    let x = rect.left() - 30.0 + t * (rect.width() + 60.0);
+                    let clip = p.with_clip_rect(rect);
+                    fx::glow_ellipse(&clip, pos2(x, rect.center().y), 30.0, 24.0, tint(theme::TRAIL, 0.45));
+                }
+                p.image(self.mark.id(), hound, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+                p.text(pos2(hound.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, "caarea", theme::mono(22.0), theme::WOOL);
+                ui.add_space(10.0);
+                let has_rows = !self.t.rows.is_empty();
+                if has_rows {
+                    for (v, label) in [(View::Timeline, "Timeline"), (View::Processes, "Processes")] {
+                        if ui.selectable_label(self.view == v, label).on_hover_text(if v == View::Timeline { "Every row of the timelines, in order (1)" } else { "The processes of a host as a tree, with the time each one lived (2)" }).clicked() {
+                            actions.push(Action::View(v));
+                        }
+                    }
+                    ui.add_space(10.0);
+                    let find = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Find in the rows").desired_width(230.0));
+                    if find.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        // Enter asks at once
+                        actions.push(Action::Refilter);
+                    } else if find.changed() {
+                        // not at every key: a moment after the last one
+                        self.find_due = Some(self.time + FIND_WAIT);
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(FIND_WAIT));
+                    }
+                    if ui.toggle_value(&mut self.flagged_only, "Flagged").on_hover_text("Only the rows the hunt marked significant or candidate").changed() {
+                        actions.push(Action::Refilter);
+                    }
+                    self.hunt_button(ui, actions);
+                }
+                if let Some(c) = self.case.as_ref().or(self.case_to_be.as_ref()) {
+                    ui.add_space(8.0);
+                    ui.colored_label(theme::DIM, format!("case {}", short(&c.name, 28))).on_hover_text(c.file.display().to_string());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.checkbox(&mut self.motion, "Motion").on_hover_text("The stars, the dust, the scent on the trail, the pictures of a run. Off, the window is still and sleeps");
+                    if ui.button("Open...").on_hover_text("Open a case (.caarea) or a timeline CSV that caarea wrote").clicked() {
+                        if let Some(paths) = rfd::FileDialog::new().add_filter("case or timeline", &[case::EXTENSION, "csv"]).pick_files() {
+                            actions.push(Action::Take(paths));
+                        }
+                    }
+                    if has_rows && ui.button("agentc00pr").on_hover_text("Take the timeline into a case of agentc00pr, the workbench of the family, and open it there").clicked() {
+                        actions.push(Action::Agent(Vec::new()));
+                    }
+                    if self.case.is_some() && !self.setup_open && ui.button("Evidence...").on_hover_text("The evidence of the case and how it is read: add more, carve, hunt, read it again").clicked() {
+                        actions.push(Action::Setup(true));
+                    }
+                });
+            });
+        });
+    }
+
+    /// The hunt, from the header: what it found, the ways into it, and running it.
+    fn hunt_button(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let significant: usize = self.t.hosts.iter().map(|h| h.significant).sum();
+        let candidate: usize = self.t.hosts.iter().map(|h| h.candidate).sum();
+        let hunted = significant + candidate > 0 || self.case.as_ref().is_some_and(|c| c.settings.hunt && !c.last_run.is_null());
+        let (label, color) = if !hunted {
+            ("Hunt".to_string(), theme::BROOM)
+        } else if significant > 0 {
+            (format!("Hunt · {}", significant + candidate), theme::HEATHER)
+        } else {
+            (format!("Hunt · {}", candidate), theme::BROOM)
+        };
+        let button = ui.add(egui::Button::new(egui::RichText::new(label).color(color)).stroke(Stroke::new(1.0, color))).on_hover_text("The hunt rebuilds the process tree of every host and marks what contradicts it");
+        egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(340.0);
+            ui.label(egui::RichText::new("The hunt").font(theme::sans(17.0)).color(theme::WOOL));
+            if !hunted {
+                ui.add(egui::Label::new(egui::RichText::new("This timeline has not been hunted. The hunt rebuilds the process tree of every host and marks what contradicts it: core processes with the wrong parent, Office, web servers and services starting shells, dead creators, look-alike names, programs run from scratch folders.").color(theme::DIM)).wrap());
+            } else {
+                ui.horizontal(|ui| {
+                    ui.colored_label(theme::HEATHER, format!("{} significant", significant));
+                    ui.colored_label(theme::BROOM, format!("{} candidate", candidate));
+                });
+                if significant + candidate == 0 {
+                    ui.colored_label(theme::DIM, "It ran and marked nothing.");
+                }
+            }
+            if significant + candidate > 0 {
+                ui.separator();
+                if ui.button(if self.flagged_only { "Show every row again" } else { "Show only what it flagged" }).clicked() {
+                    self.flagged_only = !self.flagged_only;
+                    actions.push(Action::View(View::Timeline));
+                    actions.push(Action::Refilter);
+                    ui.close();
+                }
+                // the worst first: the highest score
+                let worst = self.t.flagged.iter().map(|&i| (i, &self.t.rows[i])).max_by_key(|(_, r)| (&*r.hunt == "significant", r.score.unwrap_or(0)));
+                if let Some((ix, r)) = worst {
+                    if ui.button(format!("Go to the worst: {} (score {})", short(r.name(), 26), r.score.unwrap_or(0))).clicked() {
+                        actions.push(Action::ClearFilters);
+                        actions.push(Action::View(View::Timeline));
+                        actions.push(Action::Select(ix));
+                        actions.push(Action::ScrollTo(ix));
+                        ui.close();
+                    }
+                    if self.t.proc_of(ix).is_some() && ui.button("Walk it in the process tree").clicked() {
+                        actions.push(Action::ClearFilters);
+                        actions.push(Action::Host(Some(r.host_ix as usize)));
+                        actions.push(Action::Select(ix));
+                        actions.push(Action::View(View::Processes));
+                        ui.close();
+                    }
+                }
+                // the rules that fired, each a way to its rows
+                let mut rules: Vec<(String, usize)> = Vec::new();
+                for r in self.t.flagged.iter().map(|&i| &self.t.rows[i]) {
+                    for part in r.why.split("rule ").skip(1) {
+                        let name = part.split([' ', ':', ';', ',']).next().unwrap_or("").to_string();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        match rules.iter_mut().find(|(n, _)| *n == name) {
+                            Some(e) => e.1 += 1,
+                            None => rules.push((name, 1)),
+                        }
+                    }
+                }
+                rules.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                if !rules.is_empty() {
+                    ui.separator();
+                    ui.colored_label(theme::FAINT, "THE RULES THAT FIRED · click one for its rows");
+                    for (name, n) in rules.iter().take(14) {
+                        if ui.button(format!("{}   {}", name, n)).clicked() {
+                            actions.push(Action::View(View::Timeline));
+                            actions.push(Action::Clause(Clause::new(Some("why"), &format!("rule {}", name), false)));
+                            ui.close();
+                        }
+                    }
+                }
+            }
+            ui.separator();
+            if self.case.is_some() {
+                let go = egui::Button::new(egui::RichText::new(if hunted { "Run the hunt again..." } else { "Run the hunt..." }).color(theme::INK)).fill(theme::BROOM);
+                if ui.add(go).on_hover_text("Asks from when the attacker could have been in, then reads the evidence of the case again with the hunt on; your verdicts and notes go back onto their rows").clicked() {
+                    actions.push(Action::HuntAsk);
+                    ui.close();
+                }
+            } else {
+                ui.add(egui::Label::new(egui::RichText::new("The hunt reads the evidence. This timeline has no case: drop its evidence on the window to make one, or write the timeline with --hunt.").color(theme::DIM)).wrap());
+            }
+        });
+    }
+
+    fn status(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("status").exact_size(26.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(16, 4))).show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let files = self.t.files.len();
+                ui.colored_label(theme::DIM, format!("{} timeline{} · {} hosts · {} of {} rows · all times UTC", files, if files == 1 { "" } else { "s" }, self.t.hosts.len(), rites::thousands(self.shown.len() as u64), rites::thousands(self.t.rows.len() as u64)));
+                if self.filter.pending() {
+                    // the rows of before stay in sight while the new ones are worked out
+                    ui.colored_label(theme::BROOM, "narrowing...");
+                }
+                if let Some((text, at, bad)) = &self.message {
+                    if self.time - at < 8.0 || *bad {
+                        ui.colored_label(if *bad { theme::HEATHER } else { theme::TRAIL }, short(text, 110)).on_hover_text(text);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.message.as_ref().is_none_or(|(_, at, bad)| !*bad && self.time - at >= 8.0) {
+                        ui.colored_label(theme::FAINT, format!("drawn by {} · 1 timeline · 2 processes · N next flagged · Esc clears", self.renderer));
+                    }
+                });
+            });
+        });
+    }
+
+    fn welcome(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::INK)).show(ui, |ui| {
+            let rect = ui.max_rect();
+            let p = ui.painter().clone();
+            fx::backdrop(&p, rect, self.time, self.motion);
+            fx::dust(&p, rect, self.time, self.motion, 40);
+            // the hound on its trails, the first thing seen; under it, where evidence is dropped
+            let zone_h = 190.0;
+            let room = (rect.height() - zone_h - 90.0).max(120.0);
+            let logo_w = (rect.width() * 0.5).clamp(360.0, 780.0).min(room * fx::LOGO_ASPECT);
+            let logo_h = logo_w / fx::LOGO_ASPECT;
+            let top = rect.top() + ((rect.height() - logo_h - zone_h - 40.0) * 0.4).max(20.0);
+            let logo = Rect::from_min_size(pos2(rect.center().x - logo_w * 0.5, top), vec2(logo_w, logo_h));
+            let c = pos2(rect.center().x, logo.bottom() + 40.0 + zone_h * 0.5 + 40.0);
+            fx::glow_ellipse(&p, logo.center(), logo.width() * 0.55, logo.height() * 0.6, tint(theme::TRAIL, 0.10 + 0.04 * fx::pulse(self.time, 5.0) * self.motion as u8 as f32));
+            if self.motion {
+                // the scent crosses the trails
+                let t = ((self.time % 5.0) / 5.0) as f32;
+                let x = logo.left() + t * logo.width();
+                fx::glow_ellipse(&p.with_clip_rect(logo), pos2(x, logo.top() + logo.height() * 0.36), 70.0, 46.0, tint(theme::TRAIL, 0.35));
+            }
+            p.image(self.logo.id(), logo, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+            // where evidence is dropped: a border that walks when things move
+            let zone = Rect::from_center_size(c + vec2(0.0, -40.0), vec2(620.0, 190.0));
+            p.rect_filled(zone, 10.0, tint(theme::INK_DEEP, 0.55));
+            fx::marching_border(&p, zone, self.time, self.motion, theme::TRAIL);
+            let c = c + vec2(0.0, -30.0);
+            p.text(c + vec2(0.0, -64.0), Align2::CENTER_CENTER, "Drop evidence here", theme::sans(19.0), theme::WOOL);
+            p.text(c + vec2(0.0, -38.0), Align2::CENTER_CENTER, "disk images, triage packages or a folder that holds them: a case is made of it", theme::sans(13.0), theme::DIM);
+            p.text(c + vec2(0.0, -18.0), Align2::CENTER_CENTER, "a .caarea case or a timeline CSV opens as it is", theme::sans(13.0), theme::DIM);
+            let y = c.y + 24.0;
+            if ui.put(Rect::from_center_size(pos2(c.x - 180.0, y), vec2(160.0, 36.0)), egui::Button::new("Add a folder...")).clicked() {
+                if let Some(f) = rfd::FileDialog::new().set_title("A folder of evidence").pick_folder() {
+                    actions.push(Action::Take(vec![f]));
+                }
+            }
+            if ui.put(Rect::from_center_size(pos2(c.x, y), vec2(160.0, 36.0)), egui::Button::new("Add files...")).clicked() {
+                if let Some(f) = rfd::FileDialog::new().set_title("Disk images, packages, artifacts").pick_files() {
+                    actions.push(Action::Take(f));
+                }
+            }
+            if ui.put(Rect::from_center_size(pos2(c.x + 180.0, y), vec2(160.0, 36.0)), egui::Button::new("Open a case...")).clicked() {
+                if let Some(paths) = rfd::FileDialog::new().add_filter("case or timeline", &[case::EXTENSION, "csv"]).pick_files() {
+                    actions.push(Action::Take(paths));
+                }
+            }
+            if let Some(case) = &self.case {
+                p.text(pos2(c.x, zone.bottom() + 26.0), Align2::CENTER_CENTER, format!("case {}: {} piece(s) of evidence, no rows yet", case.name, case.evidence.len()), theme::sans(13.0), theme::DIM);
+                if ui.put(Rect::from_center_size(pos2(c.x, zone.bottom() + 58.0), vec2(220.0, 34.0)), egui::Button::new("Evidence and options...")).clicked() {
+                    actions.push(Action::Setup(true));
+                }
+            }
+        });
+    }
+
+    /// What is under what was given, and how it is read: the screen between the evidence and the run.
+    fn setup(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        // what to read and the button that reads it stay in sight, under the options
+        let pieces = self.queue.iter().filter(|q| !self.case.as_ref().is_some_and(|c| c.has(&q.path))).count() + self.case.as_ref().map(|c| c.evidence.len()).unwrap_or(0);
+        let is_new = self.case.is_none();
+        let still_looking = !self.scans.is_empty();
+        let nothing_found = !still_looking && !self.queue.is_empty() && self.queue.iter().all(|q| self.inventory.get(&q.path).is_some_and(|f| !f.has_evidence() && f.count("file") == 0));
+        egui::Panel::bottom("setup_go").exact_size(if nothing_found { 84.0 } else { 62.0 }).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(16, 10))).show(ui, |ui| {
+            let width = (ui.available_width() - 80.0).min(940.0);
+            let side = ((ui.available_width() - width) * 0.5).max(0.0);
+            if nothing_found {
+                ui.horizontal(|ui| {
+                    ui.add_space(side);
+                    // a case folder made of links to folders elsewhere reads as empty: say why
+                    let links = !self.settings.follow_links && self.queue.iter().any(|q| self.inventory.get(&q.path).is_some_and(|f| f.links_outside > 0));
+                    ui.colored_label(theme::BROOM, if links {
+                        "Nothing caarea reads was recognised under what you gave, and links lead out of it: tick \"follow links out of the folder\" in option 6 if the evidence is where they lead."
+                    } else {
+                        "Nothing caarea reads was recognised under what you gave. It can still be tried: a file of an unknown kind is read as a Linux log."
+                    });
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(side);
+                let label = if is_new {
+                    format!("Create the case and read {} piece{}", pieces, if pieces == 1 { "" } else { "s" })
+                } else if self.queue.is_empty() {
+                    "Read the evidence again".to_string()
+                } else {
+                    format!("Add {} and read the case again", self.queue.len())
+                };
+                let go = egui::Button::new(egui::RichText::new(label).color(theme::INK).font(theme::sans(15.0))).fill(theme::TRAIL).min_size(vec2(300.0, 38.0));
+                if ui.add_enabled(pieces > 0, go).on_hover_text("caarea reads every piece of the case in a process of its own and writes its timeline; your verdicts and notes go back onto their rows").clicked() {
+                    actions.push(Action::Analyse);
+                }
+                if ui.add(egui::Button::new(if is_new { "Cancel" } else { "Close" }).min_size(vec2(90.0, 38.0))).clicked() {
+                    actions.push(Action::Setup(false));
+                }
+                if still_looking {
+                    ui.colored_label(theme::DIM, "still looking under what you gave; you can go on meanwhile, the run looks at everything again");
+                }
+            });
+        });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::INK)).show(ui, |ui| {
+            let rect = ui.max_rect();
+            let p = ui.painter().clone();
+            fx::backdrop(&p, rect, self.time, self.motion);
+            p.rect_filled(rect, 0.0, tint(theme::INK_DEEP, 0.62));
+            let width = (rect.width() - 80.0).min(940.0);
+            let side = (rect.width() - width) * 0.5;
+            let new_case = self.case.is_none();
+            let looking = !self.scans.is_empty();
+            egui::ScrollArea::vertical().id_salt("setup_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(side);
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        ui.add_space(18.0);
+                        let name = self.case.as_ref().or(self.case_to_be.as_ref()).map(|c| c.name.clone()).unwrap_or_default();
+                        ui.label(egui::RichText::new(if new_case { format!("A new case: {}", name) } else { format!("Case {}", name) }).font(theme::sans(24.0)).color(theme::WOOL));
+                        if let Some(c) = self.case.as_ref().or(self.case_to_be.as_ref()) {
+                            ui.colored_label(theme::FAINT, format!("kept in {} · its timeline is {}", c.file.display(), c.timeline));
+                        }
+                        ui.add_space(14.0);
+
+                        // ---- what was found
+                        ui.colored_label(theme::FAINT, if looking { "FOUND IN WHAT YOU GAVE · still looking..." } else { "FOUND IN WHAT YOU GAVE" });
+                        ui.add_space(4.0);
+                        if self.queue.is_empty() && new_case {
+                            ui.colored_label(theme::DIM, "Nothing waits. Drop evidence on the window, or add it below.");
+                        }
+                        for (i, q) in self.queue.iter().enumerate() {
+                            let found = self.inventory.get(&q.path);
+                            let still = self.scans.contains_key(&q.path);
+                            if evidence_card(ui, &q.path, "new", found, still, self.time, self.motion, "Leave it out", self.settings.follow_links) {
+                                actions.push(Action::Unqueue(i));
+                            }
+                        }
+                        if let Some(c) = &self.case {
+                            for (i, e) in c.evidence.iter().enumerate() {
+                                if evidence_card(ui, &e.path, &e.status, None, false, self.time, self.motion, "Take it out of the case", false) {
+                                    actions.push(Action::RemoveEvidence(i));
+                                }
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Add a folder...").clicked() {
+                                if let Some(f) = rfd::FileDialog::new().set_title("A folder of evidence").pick_folder() {
+                                    actions.push(Action::Take(vec![f]));
+                                }
+                            }
+                            if ui.button("Add files...").clicked() {
+                                if let Some(f) = rfd::FileDialog::new().set_title("Disk images, packages, artifacts").pick_files() {
+                                    actions.push(Action::Take(f));
+                                }
+                            }
+                            ui.colored_label(theme::FAINT, "or drop more on the window");
+                        });
+                        ui.add_space(16.0);
+
+                        // ---- how it is read
+                        ui.colored_label(theme::FAINT, "HOW IT IS READ");
+                        ui.add_space(4.0);
+                        let s = &mut self.settings;
+                        option(ui, "1", "Hunt the timeline", "Rebuilds the process tree of every host and marks what contradicts it: core processes with the wrong parent, Office, web servers and services starting shells, dead creators, look-alike names. Each mark carries its score, its ATT&CK technique and why. (--hunt)", |ui| {
+                            ui.checkbox(&mut s.hunt, "Hunt");
+                            ui.add(egui::TextEdit::singleline(&mut s.hunt_from).desired_width(170.0).hint_text("from when: 2026-10-28")).on_hover_text("From when the attacker could have been in: the hunt reports what happened from that moment on. Empty: everything (--hunt-from)");
+                            ui.add(egui::TextEdit::singleline(&mut s.hunt_to).desired_width(130.0).hint_text("to: the end")).on_hover_text("Up to when the hunt reports. Empty: to the end (--hunt-to)");
+                        });
+                        option(ui, "2", "Carve what was deleted", "Also scans the raw bytes of every disk image, and of any file that is not a known artifact (a pagefile, a memory dump), for hives, event log chunks, MFT and journal records and Prefetch files no file system points to any more. It reads the whole image: slow, minutes for each ten gigabytes. Deleted registry keys, unused MFT records and shadow copies are read without it. (--carve)", |ui| {
+                            ui.checkbox(&mut s.carve, "Carve");
+                        });
+                        option(ui, "3", "Which sources", "Every parser by default. One family alone is faster when only it matters. (-m)", |ui| {
+                            egui::ComboBox::from_id_salt("modules").selected_text(s.modules.clone()).show_ui(ui, |ui| {
+                                for (m, what) in [("all", "everything"), ("evtx", "event logs"), ("registry", "registry hives"), ("windows", "Prefetch and file artifacts"), ("linux", "Linux")] {
+                                    ui.selectable_value(&mut s.modules, m.to_string(), format!("{} · {}", m, what));
+                                }
+                            });
+                        });
+                        option(ui, "4", "A span of time", "Only the rows between two moments are written; the rows outside still feed the process tree, so a parent started before is still named. Empty: everything. UTC, a date or a date and time. (--start-time, --end-time)", |ui| {
+                            ui.add(egui::TextEdit::singleline(&mut s.start).desired_width(150.0).hint_text("from 2026-11-01"));
+                            ui.add(egui::TextEdit::singleline(&mut s.end).desired_width(150.0).hint_text("to 2026-11-04"));
+                        });
+                        option(ui, "5", "Linux time zone", "For Linux logs that carry no zone (classic syslog, dpkg). Empty: found in the evidence itself. An IANA name, UTC or +02:00. (--tz)", |ui| {
+                            ui.add(egui::TextEdit::singleline(&mut s.tz).desired_width(150.0).hint_text("Europe/Madrid"));
+                        });
+                        let threads_text = &mut self.threads_text;
+                        option(ui, "6", "The machine", "The cores but two, left to this window and the desktop, and fewer while the machine is busy; as much memory in flight as a quarter of what is free; below normal priority, so whatever else you do comes first. A figure of threads fixes it. The timeline is the same byte for byte. (--threads, --priority low)", |ui| {
+                            ui.add(egui::TextEdit::singleline(threads_text).desired_width(60.0).hint_text("threads"));
+                            ui.checkbox(&mut s.low_priority, "low priority");
+                            ui.checkbox(&mut s.follow_links, "follow links out of the folder").on_hover_text("A link or junction under a folder given is followed only inside that folder: in a mounted image it leads to the disk of this machine. On for a case folder made of links to folders elsewhere. (--follow-links)");
+                        });
+                        ui.add_space(10.0);
+
+                        // ---- the command, and go
+                        let mut preview = self.case.clone().or(self.case_to_be.clone());
+                        if let Some(c) = preview.as_mut() {
+                            c.settings = self.settings.clone();
+                            c.settings.threads = self.threads_text.trim().parse().unwrap_or(0);
+                            for q in &self.queue {
+                                if !c.has(&q.path) {
+                                    c.evidence.push(case::Evidence::new(q.path.clone(), q.is_dir));
+                                }
+                            }
+                            ui.colored_label(theme::FAINT, "THE SAME, AS A COMMAND");
+                            let command = runner::shown(&c.run_args());
+                            egui::Frame::new().fill(theme::INK_DEEP).stroke(Stroke::new(1.0, theme::LINE)).corner_radius(5).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(egui::Label::new(egui::RichText::new(&command).font(theme::mono(12.0)).color(theme::DIM)).wrap());
+                            });
+                        }
+                        ui.add_space(24.0);
+                    });
+                });
+            });
+        });
+    }
+
+    /// The run, over the whole window.
+    fn run_picture(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::INK)).show(ui, |ui| {
+            let rect = ui.max_rect();
+            let Some(state) = &self.run_state else { return };
+            rites::draw(ui.painter(), rect, state, self.time, self.motion, Some(self.logo.id()));
+            let corner = Rect::from_min_size(pos2(rect.right() - 126.0, rect.top() + 16.0), vec2(110.0, 32.0));
+            if self.run.is_some() {
+                if ui.put(corner, egui::Button::new("Stop")).on_hover_text("Ends the run: the timeline stays as it was, and what the run unpacked is removed").clicked() {
+                    actions.push(Action::StopRun);
+                }
+            } else if state.stage == rites::Stage::Failed && ui.put(corner, egui::Button::new("Close")).clicked() {
+                actions.push(Action::CloseRun);
+            }
+        });
+    }
+
+    /// The run as a band under rows that can still be read.
+    fn run_band(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        egui::Panel::bottom("run_band").exact_size(112.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::PANEL)).show(ui, |ui| {
+            let rect = ui.max_rect();
+            let Some(state) = &self.run_state else { return };
+            rites::band(ui.painter(), rect, state, self.time, self.motion);
+            let corner = Rect::from_min_size(pos2(rect.right() - 112.0, rect.top() + 14.0), vec2(96.0, 30.0));
+            if self.run.is_some() {
+                if ui.put(corner, egui::Button::new("Stop")).clicked() {
+                    actions.push(Action::StopRun);
+                }
+            } else if ui.put(corner, egui::Button::new("Close")).clicked() {
+                actions.push(Action::CloseRun);
+            }
+        });
+    }
+
+    /// What lies over everything: files held over the window, a timeline being read.
+    fn overlays(&mut self, ctx: &egui::Context) {
+        let hovering = ctx.input(|i| i.raw.hovered_files.len());
+        let reading = self.loading.as_ref().filter(|l| self.time - l.since > 0.25).map(|l| (l.what.clone(), self.time - l.since));
+        if hovering == 0 && reading.is_none() {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("overlay")).order(egui::Order::Foreground).fixed_pos(pos2(0.0, 0.0)).interactable(false).show(ctx, |ui| {
+            let rect = ctx.content_rect();
+            let p = ui.painter();
+            p.rect_filled(rect, 0.0, tint(theme::INK_DEEP, 0.78));
+            let c = rect.center();
+            if hovering > 0 {
+                let zone = Rect::from_center_size(c, vec2(rect.width() - 120.0, rect.height() - 120.0));
+                fx::marching_border(p, zone, self.time, self.motion, theme::TRAIL);
+                let what = if self.busy() {
+                    "A run is going on: drop it when it ends".to_string()
+                } else if self.case.is_some() {
+                    format!("Add {} piece{} of evidence to the case", hovering, if hovering == 1 { "" } else { "s" })
+                } else {
+                    format!("Start a case with {} piece{} of evidence", hovering, if hovering == 1 { "" } else { "s" })
+                };
+                p.text(c, Align2::CENTER_CENTER, what, theme::sans(26.0), theme::WOOL);
+                p.text(c + vec2(0.0, 34.0), Align2::CENTER_CENTER, "a .caarea case or a timeline CSV opens as it is", theme::sans(14.0), theme::DIM);
+            } else if let Some((what, secs)) = reading {
+                p.text(c, Align2::CENTER_CENTER, format!("{}... {:.0} s", what, secs), theme::sans(20.0), theme::WOOL);
+                rites::bar(p, Rect::from_center_size(c + vec2(0.0, 30.0), vec2(360.0, 8.0)), None, self.time, self.motion, theme::TRAIL);
+            }
+        });
+    }
+
+    /// The hosts, one card each: a click narrows the window to one.
+    fn hosts_strip(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        egui::Panel::top("hosts").exact_size(64.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::INK).inner_margin(egui::Margin::symmetric(16, 8))).show(ui, |ui| {
+            egui::ScrollArea::horizontal().id_salt("hosts_scroll").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let on_processes = self.view == View::Processes;
+                    let chosen = if on_processes { self.process_host() } else { self.host };
+                    if !on_processes && self.t.hosts.len() > 1 {
+                        let total: usize = self.t.hosts.iter().map(|h| h.rows).sum();
+                        if host_card(ui, "every host", &format!("{} rows", total), 0, 0, chosen.is_none(), self.time, self.motion) {
+                            actions.push(Action::Host(None));
+                        }
+                    }
+                    for (i, h) in self.t.hosts.iter().enumerate() {
+                        let sub = if on_processes { format!("{} processes", h.procs.len()) } else { format!("{} rows", h.rows) };
+                        if host_card(ui, &h.name, &sub, h.significant, h.candidate, chosen == Some(i), self.time, self.motion) {
+                            actions.push(Action::Host(Some(i)));
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    /// The row selected, told whole: what ran, who ran it, why it was flagged, and the
+    /// analyst's verdict and note.
+    fn inspector(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        egui::Panel::right("inspector").exact_size(340.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(16, 14))).show(ui, |ui| {
+            let Some(row_ix) = self.selected.filter(|&r| r < self.t.rows.len()) else {
+                ui.colored_label(theme::DIM, "Click a row or a process to read it here.");
+                return;
+            };
+            // the table is held, not copied: the row is read where it is
+            let t = self.t.clone();
+            let r = &t.rows[row_ix];
+            let verdict = t.mark(row_ix).verdict;
+            egui::ScrollArea::vertical().id_salt("inspector_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.label(egui::RichText::new(r.name()).font(theme::mono(18.0)).color(theme::WOOL));
+                if let Some(c) = theme::hunt_color(&r.hunt) {
+                    ui.colored_label(c, format!("{} · {}", r.hunt, r.score.unwrap_or(0)));
+                } else if !r.hunt.is_empty() {
+                    ui.colored_label(theme::DIM, &*r.hunt);
+                }
+                let pid = if r.pid > 0 { format!(" · PID {}", r.pid) } else { String::new() };
+                ui.colored_label(theme::DIM, format!("{}{}", r.host, pid));
+                ui.colored_label(theme::DIM, format!("{} UTC", r.ts.replace('T', " ").trim_end_matches('Z')));
+                ui.add_space(4.0);
+                egui::Frame::new().fill(theme::INK).stroke(Stroke::new(1.0, theme::LINE)).corner_radius(5).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let shown: String = r.cmd.chars().take(1600).collect();
+                    ui.add(egui::Label::new(egui::RichText::new(shown).font(theme::mono(12.0)).color(theme::WOOL)).wrap());
+                });
+                ui.add_space(6.0);
+                let field = |ui: &mut egui::Ui, name: &str, value: &str, color: Color32| {
+                    if value.is_empty() {
+                        return;
+                    }
+                    ui.colored_label(theme::FAINT, name);
+                    ui.add(egui::Label::new(egui::RichText::new(value).color(color)).wrap());
+                };
+                field(ui, "PROCESS", &r.process, theme::WOOL);
+                field(ui, "STARTED BY", &r.parent, theme::WOOL);
+                field(ui, "USER", &r.user, theme::WOOL);
+                field(ui, "RAN AS", &r.target_user, theme::WOOL);
+                field(ui, "ARTIFACT", &r.artifact, theme::origin_color(&r.state).unwrap_or(theme::WOOL));
+                field(ui, "READ FROM", &r.source, theme::DIM);
+                let starts = t.proc_of(row_ix);
+                if let Some((h, p)) = starts {
+                    let proc_ = &t.hosts[h].procs[p];
+                    let lived = match proc_.end {
+                        Some(end) => format!("{} (exit at {})", data::span(end - proc_.start), data::clock(end, false)),
+                        None => "no exit recorded".to_string(),
+                    };
+                    field(ui, "LIVED", &lived, theme::WOOL);
+                    let mut chain: Vec<&str> = t.ancestors(h, p, 6).iter().rev().map(|&a| t.rows[t.hosts[h].procs[a].row].name()).collect();
+                    chain.push(r.name());
+                    field(ui, "LINEAGE", &chain.join(" > "), theme::TRAIL);
+                    if proc_.parent_exited {
+                        ui.colored_label(theme::BROOM, "Its creator had already exited when it started.");
+                    }
+                }
+                field(ui, "WHY IT WAS FLAGGED", &r.why, theme::WOOL);
+                ui.add_space(8.0);
+                if starts.is_some() && self.view == View::Timeline {
+                    if ui.button("Follow it in the processes").clicked() {
+                        actions.push(Action::Host(Some(r.host_ix as usize)));
+                        actions.push(Action::Select(row_ix));
+                        actions.push(Action::View(View::Processes));
+                    }
+                } else if self.view == View::Processes && ui.button("Show it in the timeline").on_hover_text("Goes to this row among all the rows; what narrows the rows and hides it is let go").clicked() {
+                    actions.push(Action::ShowInTimeline(row_ix));
+                }
+                if ui.button("In agentc00pr").on_hover_text("This row in agentc00pr, next to what the other tools say of the same host").clicked() {
+                    actions.push(Action::Agent(vec![row_ix]));
+                }
+                ui.add_space(8.0);
+                ui.colored_label(theme::FAINT, "YOUR VERDICT");
+                ui.horizontal(|ui| {
+                    for v in ["confirmed", "suspicious", "benign"] {
+                        let on = verdict == v;
+                        let c = theme::verdict_color(v);
+                        let text = egui::RichText::new(v).color(if on { theme::INK } else { c });
+                        if ui.add(egui::Button::new(text).fill(if on { c } else { theme::PANEL }).stroke(Stroke::new(1.0, c))).clicked() {
+                            actions.push(Action::Verdict(row_ix, v));
+                        }
+                    }
+                });
+                ui.colored_label(theme::FAINT, "YOUR NOTE, WRITTEN INTO THE CSV");
+                let note = ui.add(egui::TextEdit::singleline(&mut self.note).desired_width(f32::INFINITY));
+                if note.lost_focus() {
+                    actions.push(Action::Note(row_ix, self.note.clone()));
+                }
+            });
+        });
+    }
+}
+
+/// A numbered option of the setup: its name, what it does in words, and its controls.
+fn option(ui: &mut egui::Ui, n: &str, name: &str, what: &str, controls: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(tint(theme::PANEL, 0.92)).stroke(Stroke::new(1.0, theme::LINE)).corner_radius(6).inner_margin(egui::Margin::symmetric(12, 9)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(n).font(theme::mono(18.0)).color(theme::TRAIL));
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(name).font(theme::sans(15.0)).color(theme::WOOL));
+                    ui.add_space(10.0);
+                    controls(ui);
+                });
+                ui.add(egui::Label::new(egui::RichText::new(what).font(theme::sans(12.0)).color(theme::DIM)).wrap());
+            });
+        });
+    });
+    ui.add_space(5.0);
+}
+
+/// A piece of evidence: where it is, what was found under it, and a way to leave it out.
+/// True when asked to leave it out.
+#[allow(clippy::too_many_arguments)]
+fn evidence_card(ui: &mut egui::Ui, path: &str, status: &str, found: Option<&Found>, looking: bool, time: f64, motion: bool, remove_label: &str, follows: bool) -> bool {
+    let mut remove = false;
+    egui::Frame::new().fill(tint(theme::PANEL, 0.92)).stroke(Stroke::new(1.0, if status == "new" { theme::TRAIL } else { theme::LINE })).corner_radius(6).inner_margin(egui::Margin::symmetric(12, 9)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let (dot, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
+            let c = if status == "new" { theme::TRAIL } else { theme::DIM };
+            if looking && motion {
+                fx::glow_disc(ui.painter(), dot.center(), 9.0, tint(theme::TRAIL, 0.6 * fx::pulse(time, 1.0)));
+            }
+            fx::diamond(ui.painter(), dot.center(), 4.0, c);
+            ui.label(egui::RichText::new(short(path, 96)).font(theme::mono(13.0)).color(theme::WOOL)).on_hover_text(path);
+            ui.colored_label(c, status);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(remove_label).clicked() {
+                    remove = true;
+                }
+            });
+        });
+        let Some(f) = found else {
+            if looking {
+                ui.colored_label(theme::DIM, "looking under it...");
+            }
+            return;
+        };
+        let mut line = f.line();
+        if looking {
+            line.push_str(&format!(" · still looking: {} files in {} folders so far", rites::thousands(f.files_seen as u64), rites::thousands(f.folders_seen as u64)));
+        }
+        ui.colored_label(if f.has_evidence() { theme::TRAIL } else { theme::DIM }, line);
+        if let Some(links) = f.links_line(follows) {
+            ui.colored_label(if follows { theme::DIM } else { theme::BROOM }, links);
+        }
+        if f.truncated && !looking {
+            ui.colored_label(theme::BROOM, "The look stopped before the end: there may be more than shown here. The run looks at everything again.");
+        }
+        // the pieces a run opens, two on a line, ten at most
+        let pieces: Vec<&inventory::Piece> = f.pieces.iter().filter(|p| p.kind != "file").collect();
+        egui::Grid::new(("pieces", path)).num_columns(2).spacing([24.0, 2.0]).show(ui, |ui| {
+            for (i, piece) in pieces.iter().take(10).enumerate() {
+                let name = piece.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.colored_label(theme::FAINT, piece.kind);
+                    ui.label(egui::RichText::new(short(&name, 34)).font(theme::mono(12.0)).color(theme::WOOL)).on_hover_text(piece.path.display().to_string());
+                    if !piece.detail.is_empty() {
+                        ui.colored_label(theme::DIM, &piece.detail);
+                    }
+                });
+                if i % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+        if pieces.len() > 10 {
+            ui.colored_label(theme::FAINT, format!("and {} more", pieces.len() - 10));
+        }
+        if !f.timelines.is_empty() {
+            ui.colored_label(theme::FAINT, format!("{} timeline(s) caarea wrote are under it: they are not read as evidence; open them from Open...", f.timelines.len()));
+        }
+    });
+    ui.add_space(5.0);
+    remove
+}
+
+/// The first `max` characters of a text, with dots when it was longer.
+pub fn short(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut s: String = text.chars().take(max.saturating_sub(2)).collect();
+        s.push_str("..");
+        s
+    }
+}
+
+/// A host as a card: its name, what it has, and how much of it the hunt flagged. True when clicked.
+#[allow(clippy::too_many_arguments)]
+fn host_card(ui: &mut egui::Ui, name: &str, sub: &str, significant: usize, candidate: usize, on: bool, time: f64, motion: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(214.0, 46.0), Sense::click());
+    let p = ui.painter();
+    if on {
+        fx::halo(p, rect, theme::TRAIL, if motion { 0.7 + 0.3 * fx::pulse(time, 2.6) } else { 0.8 });
+    }
+    let fill = if on { theme::TRAIL_DEEP } else if resp.hovered() { theme::CARD } else { theme::PANEL };
+    p.rect_filled(rect, 5.0, fill);
+    p.rect_stroke(rect, 5.0, Stroke::new(1.0, if on { theme::TRAIL } else { theme::LINE }), egui::StrokeKind::Inside);
+    p.text(rect.left_top() + vec2(12.0, 6.0), Align2::LEFT_TOP, short(name, 22), theme::mono(14.0), theme::WOOL);
+    let mut x = rect.left() + 12.0;
+    let y = rect.bottom() - 13.0;
+    let g = p.text(pos2(x, y), Align2::LEFT_CENTER, sub, theme::sans(11.5), theme::DIM);
+    x = g.right() + 10.0;
+    for (n, c) in [(significant, theme::HEATHER), (candidate, theme::BROOM)] {
+        if n > 0 {
+            fx::diamond(p, pos2(x + 4.0, y), 4.0, c);
+            let g = p.text(pos2(x + 11.0, y), Align2::LEFT_CENTER, n.to_string(), theme::sans(11.5), c);
+            x = g.right() + 8.0;
+        }
+    }
+    resp.on_hover_text(format!("{}: {}", name, sub)).clicked()
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.closing();
+    }
+}
+
+impl softwin::SoftApp for App {
+    fn frame(&mut self, ui: &mut egui::Ui) {
+        App::frame(self, ui);
+    }
+
+    fn on_exit(&mut self) {
+        self.closing();
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // however the window went: what the analyst wrote is in its file
+        self.closing();
+    }
+}
+
+fn window_options(shot: bool) -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(format!("caarea {}", env!("CARGO_PKG_VERSION")))
+            .with_inner_size(if shot { [1500.0, 940.0] } else { [1480.0, 920.0] })
+            .with_min_inner_size([1040.0, 660.0])
+            .with_drag_and_drop(true)
+            .with_icon(std::sync::Arc::new(fx::window_icon()))
+            .with_app_id("caarea"),
+        centered: true,
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    }
+}
+
+/// Opens the window and stays in it until it is closed.
+pub fn run(start: StartOptions) -> Result<(), String> {
+    let shot = start.shot.is_some();
+    let software = |why: &str, start: StartOptions| {
+        let ctx = egui::Context::default();
+        let name = format!("the CPU ({}, {why})", softwin::simd_name());
+        let app = App::new(&ctx, name, start);
+        softwin::run(window_options(shot).viewport, ctx, app)
+    };
+    let gpu = |start: StartOptions| eframe::run_native("caarea", window_options(shot), Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, "OpenGL".to_string(), start))))).map_err(|e| e.to_string());
+    match start.renderer.as_deref().unwrap_or("") {
+        "glow" => gpu(start),
+        "software" => software("asked for", start),
+        _ => {
+            let (on_cpu, why) = softwin::should_draw_on_cpu();
+            if on_cpu {
+                return software(&why, start);
+            }
+            match gpu(start.clone()) {
+                Ok(()) => Ok(()),
+                // OpenGL could not open the window (a server, a VM without a GPU): the CPU can
+                Err(e) => {
+                    eprintln!("OpenGL could not open the window ({e}); drawn by the CPU instead");
+                    software("OpenGL could not open the window", start)
+                }
+            }
+        }
+    }
+}
+
+/// The window without a screen: the same frames, drawn into nothing, with the clock and the
+/// pointer in the hands of the test.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEADER: &str = crate::timeline::HEADER;
+
+    struct Win {
+        ctx: egui::Context,
+        app: App,
+        time: f64,
+        events: Vec<egui::Event>,
+        /// What the frames asked to be put on the clipboard.
+        copied: Vec<String>,
+    }
+
+    impl Win {
+        fn open(start: StartOptions) -> Win {
+            let ctx = egui::Context::default();
+            let app = App::new(&ctx, "nothing".to_string(), StartOptions { still: true, ..start });
+            Win { ctx, app, time: 1.0, events: Vec::new(), copied: Vec::new() }
+        }
+
+        /// One frame, a twentieth of a second after the last.
+        fn frame(&mut self) {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1500.0, 940.0))), time: Some(self.time), events: std::mem::take(&mut self.events), ..Default::default() };
+            self.time += 0.05;
+            let app = &mut self.app;
+            // what a screen would be given is let go
+            let mut out = self.ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            for c in out.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = c {
+                    self.copied.push(text);
+                }
+            }
+        }
+
+        fn button(&mut self, at: egui::Pos2, button: egui::PointerButton, pressed: bool) {
+            self.events.push(egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::default() });
+            self.frame();
+        }
+
+        fn right_click(&mut self, at: egui::Pos2) {
+            self.events.push(egui::Event::PointerMoved(at));
+            self.frame();
+            self.button(at, egui::PointerButton::Secondary, true);
+            self.button(at, egui::PointerButton::Secondary, false);
+        }
+
+        fn key(&mut self, key: egui::Key) {
+            for pressed in [true, false] {
+                self.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::default() });
+                self.frame();
+            }
+        }
+
+        /// The first row under `x` between two heights that a click selects, and where.
+        fn row_at(&mut self, x: f32) -> (f32, usize) {
+            self.app.selected = None;
+            for y in (400..900).step_by(8) {
+                self.click(pos2(x, y as f32));
+                if let Some(row) = self.app.selected {
+                    return (y as f32, row);
+                }
+            }
+            panic!("no click on the table selected a row");
+        }
+
+        /// Frames until something that other threads work on is so.
+        fn until(&mut self, what: &str, so: impl Fn(&App) -> bool) {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                self.frame();
+                if so(&self.app) {
+                    return;
+                }
+                assert!(std::time::Instant::now() < end, "never came: {}", what);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
+        fn settle(&mut self) {
+            self.until("the rows shown", |a| a.loading.is_none() && a.settled());
+        }
+
+        fn written(&mut self) {
+            self.until("the marks written", |a| a.saving.is_empty());
+        }
+
+        fn click(&mut self, at: egui::Pos2) {
+            self.events.push(egui::Event::PointerMoved(at));
+            self.frame();
+            for pressed in [true, false] {
+                self.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() });
+                self.frame();
+            }
+        }
+    }
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("caarea_win_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A timeline of `n` rows on two hosts, a minute apart; every tenth row is whoami.
+    fn timeline(dir: &Path, name: &str, n: usize, breaks: &str) -> PathBuf {
+        let mut body = String::from(HEADER);
+        body.push_str(breaks);
+        for i in 0..n {
+            let (host, exe) = (if i % 2 == 0 { "WS" } else { "DC" }, if i % 10 == 3 { "whoami.exe" } else { "svc.exe" });
+            body.push_str(&format!("\"2026-11-03T{:02}:{:02}:00.000000Z\",\"{}\",\"evtx:4688\",4688,\"live\",\"\",\"\",\"C:\\Windows\\{}\",\"\",\"u\",\"\",{},\"{} /all {}\",\"Security.evtx\",,,,,{}", i / 60 % 24, i % 60, host, exe, 100 + i, exe, i, breaks));
+        }
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_mark_is_written_away_from_the_window_and_a_note_being_typed_when_it_closes() {
+        let d = dir("marks");
+        let file = timeline(&d, "t.csv", 40, "\r\n");
+        let before = std::fs::read_to_string(&file).unwrap();
+        let mut w = Win::open(StartOptions { timelines: vec![file.clone()], ..Default::default() });
+        w.settle();
+        assert_eq!((w.app.t.rows.len(), w.app.shown.len()), (40, 40));
+        // a verdict: on the row at once, in the file a moment later, and nowhere else in it
+        w.app.do_action(Action::Select(7), None);
+        w.app.do_action(Action::Verdict(7, "confirmed"), None);
+        assert_eq!(w.app.t.mark(7).verdict, "confirmed");
+        assert!(!w.app.saving.is_empty(), "the write was handed over, not done in the frame");
+        w.written();
+        assert!(w.app.unsaved.is_empty());
+        let line = |text: &str, row: usize| text.split("\r\n").nth(row + 1).unwrap().to_string();
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(line(&after, 7), line(&before, 7).replace(",,,,,", ",,,,\"confirmed\","));
+        assert_eq!(after.replace(&line(&after, 7), &line(&before, 7)), before, "every other byte is as it was");
+        // the same verdict again takes it off: the file is the first one, byte for byte
+        w.app.do_action(Action::Verdict(7, "confirmed"), None);
+        w.written();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        // a note typed and not left when the window closes is written too
+        w.app.do_action(Action::Select(9), None);
+        w.app.note = "typed, the box never left".to_string();
+        drop(w);
+        let closed = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(line(&closed, 9), line(&before, 9).replace(",,,,,", ",,,,,\"typed, the box never left\""));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "nothing is left beside the timeline");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_write_that_fails_is_said_and_made_good_by_the_next() {
+        let d = dir("failed");
+        let file = timeline(&d, "t.csv", 20, "\n");
+        let good = std::fs::read(&file).unwrap();
+        let mut w = Win::open(StartOptions { timelines: vec![file.clone()], ..Default::default() });
+        w.settle();
+        // the file is not there when the mark is written (a share that went away)
+        std::fs::remove_file(&file).unwrap();
+        w.app.do_action(Action::Verdict(3, "benign"), None);
+        w.written();
+        assert!(w.app.unsaved.contains(&file));
+        assert!(w.app.message.as_ref().is_some_and(|(text, _, bad)| *bad && text.starts_with("not written")), "{:?}", w.app.message);
+        // it is back: the next mark writes both
+        std::fs::write(&file, &good).unwrap();
+        w.app.do_action(Action::Verdict(5, "suspicious"), None);
+        w.written();
+        assert!(w.app.unsaved.is_empty());
+        let back = Timeline::read(&file).unwrap();
+        assert_eq!((back.mark(3).verdict.as_str(), back.mark(5).verdict.as_str()), ("benign", "suspicious"));
+        // gone again, and the window closes: the write is tried, and nothing is waited on for ever
+        std::fs::remove_file(&file).unwrap();
+        w.app.do_action(Action::Verdict(6, "benign"), None);
+        drop(w);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_rows_shown_come_from_another_thread_and_find_waits_for_the_last_key() {
+        let d = dir("rows");
+        let file = timeline(&d, "t.csv", 3000, "\n");
+        let mut w = Win::open(StartOptions { timelines: vec![file], filters: vec![Clause::parse("contains=process:whoami").unwrap()], ..Default::default() });
+        w.settle();
+        assert_eq!(w.app.shown.len(), 300, "the filter given at the start is in before the rows are called shown");
+        assert!(w.app.shown.iter().all(|r| r % 10 == 3));
+        assert_eq!(w.app.tracks.counts[0].iter().sum::<u32>(), 300);
+        // keys typed in Find: nothing is asked until a moment after the last one
+        w.app.do_action(Action::ClearFilters, None);
+        w.settle();
+        assert_eq!(w.app.shown.len(), 3000);
+        for text in ["/", "/a", "/all 29"] {
+            w.app.search = text.to_string();
+            w.app.find_due = Some(w.app.time + FIND_WAIT);
+            w.frame();
+            assert!(!w.app.filter.pending() && w.app.find_due.is_some(), "asked too early, at {:?}", text);
+            assert_eq!(w.app.shown.len(), 3000, "the rows of before stay");
+        }
+        assert!(!w.app.settled());
+        w.settle();
+        assert_eq!(w.app.shown, [29].into_iter().chain(290..300).chain(2900..3000).collect::<Vec<usize>>());
+        // a span with one end says how many rows it holds, when they are known
+        w.app.do_action(Action::ClearFilters, None);
+        w.app.span_from = "2026-11-03 01:00".to_string();
+        w.app.span_to.clear();
+        w.app.do_action(Action::Span, None);
+        w.settle();
+        assert!(w.app.message.as_ref().is_some_and(|(text, _, _)| text.ends_with("rows in that span")), "{:?}", w.app.message);
+        assert_eq!(w.app.shown.first(), Some(&60));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_row_hidden_by_filters_is_shown_in_the_timeline_and_gone_to() {
+        let d = dir("show");
+        let file = timeline(&d, "t.csv", 3000, "\n");
+        let mut w = Win::open(StartOptions { timelines: vec![file], view: Some("processes".to_string()), ..Default::default() });
+        w.settle();
+        // row 2000 is svc.exe on WS at 09:20: every one of these hides it
+        w.app.do_action(Action::Host(Some(1)), None);
+        w.app.do_action(Action::Clause(Clause::new(Some("process"), "whoami", false)), None);
+        w.app.do_action(Action::Clause(Clause::new(Some("host"), "ws", false)), None);
+        w.app.do_action(Action::Window(Some((0.0, 10.0))), None);
+        w.app.search = "nothing has this".to_string();
+        w.app.do_action(Action::Refilter, None);
+        w.settle();
+        assert!(w.app.shown.is_empty());
+        w.app.do_action(Action::ShowInTimeline(2000), None);
+        assert_eq!(w.app.view, View::Timeline);
+        assert_eq!((w.app.host, w.app.window, w.app.search.as_str()), (None, None, ""));
+        assert_eq!(w.app.clauses, vec![Clause::new(Some("host"), "ws", false)], "what did not hide it stays");
+        assert!(w.app.message.as_ref().is_some_and(|(text, _, _)| text.contains("the host") && text.contains("process contains \"whoami\"")), "{:?}", w.app.message);
+        w.settle();
+        w.frame();
+        // the rows of WS are the even ones: row 2000 is the 1000th of them, four rows down
+        assert_eq!(w.app.shown.len(), 1500);
+        assert_eq!((w.app.table.first, w.app.table.off, w.app.scroll_to), (996, 0.0, None));
+        // a click on a row drawn selects that very row: the first in sight is the one the
+        // table stands on, and the row gone to is four rows under it
+        w.app.selected = None;
+        let mut hit = None;
+        for y in (400..900).step_by(8) {
+            w.click(pos2(300.0, y as f32));
+            if let Some(row) = w.app.selected {
+                hit = Some((y, row));
+                break;
+            }
+        }
+        let (y, row) = hit.expect("a click on the table selects a row");
+        assert_eq!(row, 1992);
+        w.click(pos2(300.0, y as f32 + 4.0 * 24.0));
+        assert_eq!(w.app.selected, Some(2000));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_wheel_the_keys_a_drag_and_a_right_click_do_what_a_hand_would() {
+        let d = dir("hand");
+        let file = timeline(&d, "t.csv", 3000, "\n");
+        let mut w = Win::open(StartOptions { timelines: vec![file], ..Default::default() });
+        w.settle();
+        w.frame();
+        let (y, first) = w.row_at(300.0);
+        assert_eq!(w.app.table.first, 0);
+        // the wheel, with the pointer on the table: the rows go by
+        w.events.push(egui::Event::PointerMoved(pos2(300.0, y)));
+        w.frame();
+        for _ in 0..5 {
+            w.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -3.0), modifiers: egui::Modifiers::default(), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel });
+            w.frame();
+        }
+        for _ in 0..40 {
+            w.frame();
+        }
+        let wheeled = w.app.table.first;
+        assert!(wheeled > 0, "the wheel did not move the table");
+        let (_, row) = w.row_at(300.0);
+        assert!(row > first, "the row under the pointer is a later one: {} after {}", row, first);
+        // the wheel away from the table leaves it where it is
+        w.events.push(egui::Event::PointerMoved(pos2(300.0, 8.0)));
+        w.frame();
+        w.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -3.0), modifiers: egui::Modifiers::default(), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel });
+        for _ in 0..20 {
+            w.frame();
+        }
+        assert_eq!(w.app.table.first, wheeled);
+        // End and Home
+        w.key(egui::Key::End);
+        w.frame();
+        let (_, row) = w.row_at(300.0);
+        assert!(row > 2900 && w.app.table.first > 2900, "End goes to the last rows: {} {}", row, w.app.table.first);
+        w.key(egui::Key::Home);
+        w.frame();
+        assert_eq!(w.app.table.first, 0);
+        // a right click on a row opens its menu, and a button of it copies
+        let (y, row) = w.row_at(300.0);
+        let mut copied = None;
+        for dy in (10..330).step_by(6) {
+            w.app.do_action(Action::ClearFilters, None);
+            w.app.do_action(Action::Host(None), None);
+            w.settle();
+            w.copied.clear();
+            w.right_click(pos2(300.0, y));
+            w.frame();
+            w.click(pos2(340.0, y + dy as f32));
+            w.frame();
+            w.until("the copy", |a| a.copying.is_none());
+            if let Some(text) = w.copied.pop() {
+                copied = Some(text);
+                break;
+            }
+            // the menu is closed before the next try
+            w.click(pos2(1400.0, 300.0));
+        }
+        let copied = copied.expect("a button of the menu of a row copies");
+        assert!(copied == "evtx:4688" || copied.contains("/all") || copied.contains("svc.exe") || copied.contains("2026-11-03"), "what was copied is of the row {}: {:?}", row, copied);
+        w.click(pos2(1400.0, 300.0));
+        w.app.do_action(Action::ClearFilters, None);
+        w.app.do_action(Action::Host(None), None);
+        w.settle();
+        // a drag along the lanes of the timeline keeps the span dragged over
+        assert_eq!(w.app.window, None);
+        let mut dragged = None;
+        for y in (60..400).step_by(10) {
+            let (a, b) = (pos2(500.0, y as f32), pos2(900.0, y as f32));
+            w.events.push(egui::Event::PointerMoved(a));
+            w.frame();
+            w.button(a, egui::PointerButton::Primary, true);
+            for x in [560.0, 700.0, 840.0, 900.0] {
+                w.events.push(egui::Event::PointerMoved(pos2(x, y as f32)));
+                w.frame();
+            }
+            w.button(b, egui::PointerButton::Primary, false);
+            w.frame();
+            if let Some(span) = w.app.window {
+                dragged = Some(span);
+                break;
+            }
+        }
+        let (from, to) = dragged.expect("a drag on the lanes sets a span");
+        assert!(from < to);
+        w.settle();
+        assert!(!w.app.shown.is_empty() && w.app.shown.len() < 3000, "the span keeps a part of the rows: {}", w.app.shown.len());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_second_timeline_comes_after_the_first_which_stays_as_it_is() {
+        let d = dir("two");
+        let (a, b) = (timeline(&d, "a.csv", 500, "\n"), timeline(&d, "b.csv", 300, "\n"));
+        let mut w = Win::open(StartOptions { timelines: vec![a.clone()], ..Default::default() });
+        w.settle();
+        w.app.do_action(Action::Verdict(10, "benign"), None);
+        w.written();
+        w.app.take(vec![b.clone(), a.clone()]);
+        assert!(w.app.loading.as_ref().is_some_and(|l| l.add && l.paths == vec![b.clone()]), "only the new file is read");
+        assert_eq!(w.app.t.rows.len(), 500, "the rows open stay while it is read");
+        w.settle();
+        assert_eq!((w.app.t.rows.len(), w.app.t.files.len(), w.app.shown.len()), (800, 2, 800));
+        assert_eq!(w.app.t.mark(10).verdict, "benign");
+        // a mark on a row of the second file goes into the second file
+        w.app.do_action(Action::Verdict(510, "confirmed"), None);
+        w.written();
+        assert_eq!(Timeline::read(&b).unwrap().mark(10).verdict, "confirmed");
+        assert_eq!(Timeline::read(&a).unwrap().mark(10).verdict, "benign");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn evidence_is_looked_under_away_from_the_window_and_a_look_let_go_stops() {
+        let d = dir("look");
+        let (a, b) = (d.join("a"), d.join("b"));
+        for folder in [&a, &b] {
+            std::fs::create_dir_all(folder.join("inner")).unwrap();
+            std::fs::write(folder.join("inner").join("notes.txt"), "x").unwrap();
+        }
+        let mut w = Win::open(Default::default());
+        w.app.case_to_be = Some(Case::new(&d.join("acme.caarea")));
+        w.app.queue_evidence(vec![a.clone(), b.clone()]);
+        assert_eq!((w.app.queue.len(), w.app.setup_open), (2, true));
+        w.until("the looks to end", |app| app.scans.is_empty());
+        assert_eq!(w.app.inventory.len(), 2);
+        assert!(w.app.inventory.values().all(|f| f.files_seen == 1));
+        // one left out: what was found under it is forgotten
+        w.app.do_action(Action::Unqueue(0), None);
+        assert_eq!((w.app.queue.len(), w.app.inventory.len()), (1, 1));
+        // a look that broke before its last word is said, not waited for
+        w.app.scans.insert("gone".to_string(), Scan { stop: Arc::new(AtomicBool::new(false)), found: Arc::new(work::Latest::default()) });
+        w.frame();
+        assert!(w.app.scans.is_empty());
+        assert!(w.app.message.as_ref().is_some_and(|(text, _, bad)| *bad && text.contains("broke")), "{:?}", w.app.message);
+        // the setup closed with no case made: every look still going on is told to stop
+        let stop = Arc::new(AtomicBool::new(false));
+        let found: Arc<work::Latest<Found>> = Arc::new(work::Latest::default());
+        w.app.scans.insert("still going".to_string(), Scan { stop: stop.clone(), found: found.clone() });
+        w.app.do_action(Action::Setup(false), None);
+        assert!(stop.load(Ordering::Relaxed), "each look has its own way to be stopped, and it was used");
+        assert!(w.app.scans.is_empty() && w.app.queue.is_empty() && w.app.inventory.is_empty() && w.app.case_to_be.is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_case_that_cannot_be_written_stays_where_it_was() {
+        let d = dir("case");
+        let mut w = Win::open(Default::default());
+        // its folder is not there: it cannot be written
+        let mut case = Case::new(&d.join("gone").join("acme.caarea"));
+        case.evidence.push(case::Evidence::new("D:\\ev\\a.E01", false));
+        w.app.case = Some(case);
+        w.app.analyse();
+        assert!(w.app.case.is_some() && w.app.case_to_be.is_none() && w.app.run.is_none(), "an open case stays open");
+        assert!(w.app.message.as_ref().is_some_and(|(text, _, bad)| *bad && text.starts_with("the case could not be written")), "{:?}", w.app.message);
+        // Close, after that, does not throw the case away
+        w.app.do_action(Action::Setup(false), None);
+        assert!(w.app.case.is_some());
+        // a case not made yet stays a case to be
+        w.app.case_to_be = w.app.case.take();
+        w.app.analyse();
+        assert!(w.app.case.is_none() && w.app.case_to_be.is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

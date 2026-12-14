@@ -14,7 +14,9 @@ pub fn parse_cron_table_file(file_path: &Path, computer_name: &str) -> Vec<Event
     };
 
     let filename = file_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let is_spool = file_path.to_string_lossy().contains("spool");
+    // a user's table by the folders right above it (`spool/cron/<user>`, `spool/cron/crontabs/<user>`),
+    // not by the word anywhere in the path: the case folder may be called anything
+    let is_spool = file_path.components().rev().skip(1).take(3).any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("spool"));
 
     let fallback_timestamp = fs::metadata(file_path)
         .ok()

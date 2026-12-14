@@ -248,6 +248,67 @@ impl ProcessTree {
     }
 }
 
+/// Header of the process table written next to the timeline for the window.
+pub const PROCESS_TABLE_HEADER: &str = "row,parent_row,parent_state,ppid,exit";
+
+/// Default path of the process table: `host.csv` becomes `host.procs.csv`.
+pub fn default_process_table_path(output: &str) -> String {
+    let p = std::path::Path::new(output);
+    match (p.file_stem(), p.extension()) {
+        (Some(stem), Some(ext)) => p
+            .with_file_name(format!("{}.procs.{}", stem.to_string_lossy(), ext.to_string_lossy()))
+            .to_string_lossy()
+            .into_owned(),
+        _ => format!("{}.procs.csv", output),
+    }
+}
+
+/// One line of the process table per process start of `events` (the timeline as it is
+/// written, in its order): `row` is the row's place in the timeline counted from 0,
+/// `parent_row` the row of the process that created it (empty when the logs do not hold
+/// it), `parent_state` how sure that is (`found`, `exited`: the creator had already
+/// exited, `unknown`), `ppid` the creator PID as logged (0 when the source has none) and
+/// `exit` when the process ended, where a 4689 or a Sysmon 5 says so. The CSV columns do
+/// not carry the creator PID, so the window cannot rebuild the tree without this file.
+pub fn process_table(events: &[Event]) -> Vec<String> {
+    let tree = ProcessTree::build(events);
+    let mut exits: HashMap<usize, &str> = HashMap::new();
+    for starts in tree.by_pid.values() {
+        for s in starts {
+            if let Some(end) = s.end.as_deref() {
+                exits.insert(s.idx, end);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (i, e) in events.iter().enumerate() {
+        if !is_process_start(&e.artifact) {
+            continue;
+        }
+        let (parent, state) = match tree.parent(i) {
+            ParentLookup::Found(p) => (p.to_string(), "found"),
+            ParentLookup::Exited { parent, .. } => (parent.to_string(), "exited"),
+            ParentLookup::Unknown => (String::new(), "unknown"),
+        };
+        let ppid = e.meta.as_ref().map(|m| m.ppid).unwrap_or(0);
+        out.push(format!("{},{},{},{},{}", i, parent, state, ppid, exits.get(&i).copied().unwrap_or("")));
+    }
+    out
+}
+
+/// Writes the process table; returns how many processes it holds.
+pub fn export_process_table(events: &[Event], path: &str) -> std::io::Result<usize> {
+    use std::io::Write;
+    let lines = process_table(events);
+    let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+    writeln!(w, "{}", PROCESS_TABLE_HEADER)?;
+    for l in &lines {
+        writeln!(w, "{}", l)?;
+    }
+    w.flush()?;
+    Ok(lines.len())
+}
+
 /// File name as logged (case kept), for display.
 fn display_name(path: &str) -> String {
     let p = path.trim();

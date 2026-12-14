@@ -1,8 +1,124 @@
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
-use std::path::Path;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::parsers::evtx::Event;
+
+/// The files and folders under a root, each list sorted by path.
+#[derive(Debug, Default, Clone)]
+pub struct Tree {
+    pub files: Vec<PathBuf>,
+    pub dirs: Vec<PathBuf>,
+}
+
+/// Every file under `root`, sorted. See [`walk_tree`] for the rule on links.
+pub fn walk_files(root: &Path) -> Vec<PathBuf> {
+    walk_tree(root, usize::MAX).files
+}
+
+/// Walks `root` down to `max_depth` (the root is depth 0, what it holds depth 1), the one walk
+/// every parser family uses. A link to a folder (symlink or junction) is followed once per real
+/// folder it leads to: not at all when that folder is inside a tree already walked (the root,
+/// or the target of a link followed before), so a link that points back into the tree, at
+/// itself or at its own parent neither loops nor lists a file twice. Links are taken in the
+/// order of the sorted walk, so the first of two links to one place is the one followed. A
+/// link to a file is a file. The result does not depend on the order the OS lists a folder in.
+pub fn walk_tree(root: &Path, max_depth: usize) -> Tree {
+    walk_tree_as(root, max_depth, crate::ingest::follows_links_outside())
+}
+
+/// [`walk_tree`], told whether the links that lead out of the evidence are followed.
+fn walk_tree_as(root: &Path, max_depth: usize, outside: bool) -> Tree {
+    let mut tree = Tree::default();
+    if !root.is_dir() {
+        return tree;
+    }
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    // the real paths of the trees walked so far
+    let mut walked: Vec<PathBuf> = vec![real(root)];
+    // a link is followed only inside the folder given as evidence: in a mounted image an
+    // absolute link leads to the analyst's own disk (the rule of `ingest::list_following`)
+    let bound = (!outside).then(|| crate::ingest::evidence_root_of(&walked[0]));
+    let mut links: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    walk_real(root, &walked[0].clone(), 0, max_depth, &walked, bound.as_deref(), &mut links, &mut tree);
+    while let Some((link, depth)) = links.pop_front() {
+        let target = real(&link);
+        if bound.as_ref().is_some_and(|b| !target.starts_with(b)) || walked.iter().any(|w| target.starts_with(w)) {
+            continue;
+        }
+        tree.dirs.push(link.clone());
+        walked.push(target.clone());
+        walk_real(&link, &target, depth, max_depth, &walked, bound.as_deref(), &mut links, &mut tree);
+    }
+    tree.files.sort();
+    tree.dirs.sort();
+    tree
+}
+
+/// One real tree of [`walk_tree`]: `dir` as it is named in the walk, `real` as it is on disk,
+/// `depth` the depth of `dir`. Folder links are queued, not entered.
+#[allow(clippy::too_many_arguments)]
+fn walk_real(dir: &Path, real: &Path, depth: usize, max_depth: usize, walked: &[PathBuf], bound: Option<&Path>, links: &mut VecDeque<(PathBuf, usize)>, tree: &mut Tree) {
+    if depth >= max_depth {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<std::fs::DirEntry> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            // a link that leads nowhere is left out
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_dir() => links.push_back((path, depth + 1)),
+                Ok(m) if m.is_file() && bound.is_none_or(|b| std::fs::canonicalize(&path).is_ok_and(|t| t.starts_with(b))) => tree.files.push(path),
+                _ => {}
+            }
+        } else if kind.is_dir() {
+            let real_child = real.join(entry.file_name());
+            // a tree walked before, met again from above it (a link to a parent of the root)
+            if walked.contains(&real_child) {
+                continue;
+            }
+            tree.dirs.push(path.clone());
+            walk_real(&path, &real_child, depth + 1, max_depth, walked, bound, links, tree);
+        } else if kind.is_file() {
+            tree.files.push(path);
+        }
+    }
+}
+
+/// What the first bytes of a file say it is, for a file whose name says nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sniffed {
+    Evtx,
+    Hive,
+    Prefetch,
+}
+
+/// Names the content by its first 8 bytes: an event log (`ElfFile\0`), a registry hive
+/// (`regf`), a Prefetch file (`MAM\x04` compressed, or `SCCA` at offset 4).
+pub fn sniff(head: &[u8]) -> Option<Sniffed> {
+    if is_evtx(head) {
+        Some(Sniffed::Evtx)
+    } else if is_registry_hive(head) {
+        Some(Sniffed::Hive)
+    } else if head.starts_with(b"MAM\x04") || (head.len() >= 8 && &head[4..8] == b"SCCA") {
+        Some(Sniffed::Prefetch)
+    } else {
+        None
+    }
+}
+
+/// [`sniff`] on a file: one open, 8 bytes read.
+pub fn sniff_file(path: &Path) -> Option<Sniffed> {
+    use std::io::Read;
+    let mut head = [0u8; 8];
+    let got = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+    sniff(&head[..got])
+}
 
 /// What `source_file` says for a file: its path relative to the target it was found under
 /// (`export/logs/Security.evtx`, `partition_0_vss_0/Windows/System32/config/SYSTEM`), with
@@ -208,6 +324,76 @@ mod tests {
             parentprocessname: "p.exe".to_string(),
             meta: None,
         }
+    }
+
+    /// A link to a folder: a junction on Windows (no privilege needed), a symlink elsewhere.
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().map(|o| o.status.success()).unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    #[test]
+    fn the_walk_follows_a_link_once_and_cannot_loop() {
+        let base = std::env::temp_dir().join(format!("caarea_walk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("case");
+        let outside = base.join("elsewhere");
+        for d in [root.join("b").join("deep"), root.join("a"), outside.join("logs")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in [root.join("b").join("deep").join("2.txt"), root.join("a").join("1.txt"), root.join("z.txt"), outside.join("logs").join("x.evtx")] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let rel = |tree: &Tree| -> Vec<String> { tree.files.iter().map(|f| source_file_name(&root, f)).collect() };
+
+        // no link: every file, sorted, whatever order the OS lists them in
+        assert_eq!(rel(&walk_tree(&root, usize::MAX)), vec!["a/1.txt", "b/deep/2.txt", "z.txt"]);
+        // depth as WalkDir counts it: the root is 0, what it holds 1
+        assert_eq!(rel(&walk_tree(&root, 1)), vec!["z.txt"]);
+        assert_eq!(rel(&walk_tree(&root, 2)), vec!["a/1.txt", "z.txt"]);
+
+        // links: one to itself (`AppData\Local\Application Data`), one to its own parent, one
+        // above the root, two to the same folder outside
+        let made = link_dir(&root.join("a"), &root.join("a").join("self"))
+            && link_dir(&root, &root.join("b").join("up"))
+            && link_dir(&base, &root.join("b").join("deep").join("above"))
+            && link_dir(&outside, &root.join("m_link"))
+            && link_dir(&outside, &root.join("n_link"));
+        if !made {
+            eprintln!("links cannot be made here: the link part of the test is skipped");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        // a link that leads out of the folder given is not followed: in a mounted image it
+        // leads to the disk of this machine. The loops add nothing
+        let tree = walk_tree_as(&root, usize::MAX, false);
+        assert_eq!(rel(&tree), vec!["a/1.txt", "b/deep/2.txt", "z.txt"]);
+        assert_eq!(walk_files(&root), tree.files);
+        // asked to follow them: the folder outside is read once, under the first of its two
+        // links; the link above the root gives what is there and not the root again
+        let tree = walk_tree_as(&root, usize::MAX, true);
+        let files = rel(&tree);
+        assert_eq!(files, vec!["a/1.txt", "b/deep/2.txt", "b/deep/above/elsewhere/logs/x.evtx", "z.txt"], "{files:?}");
+        // the same answer every time
+        assert_eq!(rel(&walk_tree_as(&root, usize::MAX, true)), files);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_first_bytes_name_a_file() {
+        assert_eq!(sniff(b"ElfFile\0"), Some(Sniffed::Evtx));
+        assert_eq!(sniff(b"regf\x01\0\0\0"), Some(Sniffed::Hive));
+        assert_eq!(sniff(b"MAM\x04\x10\0\0\0"), Some(Sniffed::Prefetch));
+        assert_eq!(sniff(b"\x1e\0\0\0SCCA"), Some(Sniffed::Prefetch));
+        assert_eq!(sniff(b"ElfChnk\0"), None);
+        assert_eq!(sniff(b"MAM"), None);
+        assert_eq!(sniff(b""), None);
     }
 
     #[test]

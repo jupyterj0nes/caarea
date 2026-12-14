@@ -1,0 +1,5 @@
+# caarea is run in place on the hosts under investigation, and a Windows host that never had
+# the Visual C++ runtime installed has no VCRUNTIME140.dll: the binary did not start there
+# (exit 0xC0000135). The C runtime is linked into the binary instead.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

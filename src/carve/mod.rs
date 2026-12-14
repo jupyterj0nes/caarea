@@ -10,15 +10,20 @@
 //! how it is tagged, is decided here.
 //!
 //! Carving is opt-in (`--carve`). Whole hives and EVTX chunks are written to the staging
-//! folder and go through the normal parsers; small structures (MFT records, index entries,
-//! journal records, Prefetch files, orphan event records) become rows directly. Every row
+//! folder and go through the normal parsers, and so do the text structures that carry their
+//! own time (`text`: error reports, Defender and PCA log lines, access log lines, also inside the
+//! clusters of a file NTFS kept compressed (`lznt1`); `linux`: audit lines, stamped history);
+//! small structures (MFT records, index entries, journal
+//! records, Prefetch files, orphan event records) become rows directly. Every row
 //! carries the `carved` origin with the byte offset and, inside a pagefile or a blob, the
 //! container's name.
 
 pub mod evtx;
 pub use blockcarve::hive;
 pub mod linux;
+pub mod lznt1;
 pub mod ntfs;
+pub mod text;
 pub use blockcarve::scan;
 pub use blockcarve::source;
 
@@ -102,6 +107,47 @@ pub struct CarveStats {
     pub utmp: usize,
     pub audit_lines: usize,
     pub history_lines: usize,
+    /// Windows Error Reporting reports written (`Report.wer`).
+    pub wer_reports: usize,
+    /// Reports found past the cap of one source, not written.
+    pub wer_left: usize,
+    /// Defender support log lines kept (`MPLog`); a behaviour-monitoring block is one.
+    pub mplog_lines: usize,
+    /// Program Compatibility Assistant lines kept (`PcaAppLaunchDic`, `PcaGeneralDb`).
+    pub pca_lines: usize,
+    /// Access log lines kept (requests the web parser makes a row of).
+    pub web_lines: usize,
+    /// Reports, Defender lines and PCA lines, of the counts above, that were read from the
+    /// clusters of a file NTFS kept compressed.
+    pub text_compressed: usize,
+}
+
+impl CarveStats {
+    /// Adds the counts of a file carved inside this source (a pagefile of the disk).
+    pub fn add(&mut self, s: &CarveStats) {
+        self.hives += s.hives;
+        self.hives_known += s.hives_known;
+        self.hives_duplicate += s.hives_duplicate;
+        self.hives_rejected += s.hives_rejected;
+        self.evtx_chunks_dropped += s.evtx_chunks_dropped;
+        self.signatures += s.signatures;
+        self.read_errors += s.read_errors;
+        self.stalls += s.stalls;
+        self.evtx_chunks += s.evtx_chunks;
+        self.evtx_files += s.evtx_files;
+        self.orphan_records += s.orphan_records;
+        self.file_records += s.file_records;
+        self.indx_entries += s.indx_entries;
+        self.usn_records += s.usn_records;
+        self.prefetch += s.prefetch;
+        self.bytes_read += s.bytes_read;
+        self.wer_reports += s.wer_reports;
+        self.wer_left += s.wer_left;
+        self.mplog_lines += s.mplog_lines;
+        self.pca_lines += s.pca_lines;
+        self.web_lines += s.web_lines;
+        self.text_compressed += s.text_compressed;
+    }
 }
 
 /// What one carving pass produced: directories with synthetic files for the normal parsers,
@@ -143,6 +189,19 @@ impl CarveOutput {
                 s.journals, s.pacct, s.utmp, s.audit_lines, s.history_lines
             ));
         }
+        if s.wer_reports > 0 || s.mplog_lines > 0 || s.pca_lines > 0 || s.wer_left > 0 {
+            parts.push(format!(
+                "{} error report(s){}, {} Defender log line(s), {} PCA line(s){}",
+                s.wer_reports,
+                if s.wer_left > 0 { format!(" ({} more left: over the cap of one source)", s.wer_left) } else { String::new() },
+                s.mplog_lines,
+                s.pca_lines,
+                if s.text_compressed > 0 { format!(" ({} of them from compressed clusters)", s.text_compressed) } else { String::new() }
+            ));
+        }
+        if s.web_lines > 0 {
+            parts.push(format!("{} web request(s)", s.web_lines));
+        }
         if s.read_errors > 0 || s.stalls > 0 {
             parts.push(format!("{} read error(s), {} stall(s)", s.read_errors, s.stalls));
         }
@@ -153,19 +212,20 @@ impl CarveOutput {
     }
 }
 
-const SIGNATURES: [&[u8]; 10] = [
+const SIGNATURES: [&[u8]; 11] = [
     hive::REGF_MAGIC,
     evtx::CHUNK_MAGIC,
     ntfs::FILE_MAGIC,
     ntfs::INDX_MAGIC,
     prefetch::MAM_MAGIC,
+    b"\x1f\0\0\0SCCA",
     b"\x1e\0\0\0SCCA",
     b"\x1a\0\0\0SCCA",
     b"\x17\0\0\0SCCA",
     b"\x11\0\0\0SCCA",
     linux::JOURNAL_MAGIC,
 ];
-const SIG_JOURNAL: usize = 9;
+const SIG_JOURNAL: usize = 10;
 
 fn progress_bar(size: u64, silent: bool, label: &str) -> ProgressBar {
     if silent {
@@ -182,7 +242,9 @@ fn progress_bar(size: u64, silent: bool, label: &str) -> ProgressBar {
 }
 
 /// Scans one source end to end. `known` holds fingerprints of hives already extracted by
-/// the file-system pass; `container` names a pagefile or blob (None for the disk itself).
+/// the file-system pass; `container` names a pagefile or blob (None for the disk itself);
+/// `mft_parsed` says the file-system pass read the live `$MFT` of this disk, so its allocated
+/// records are not news (when that pass failed they are all there is).
 #[allow(clippy::too_many_arguments)]
 pub fn carve_source(
     src: &mut dyn BlockSource,
@@ -192,6 +254,7 @@ pub fn carve_source(
     container: Option<&str>,
     computer: &str,
     linux: bool,
+    mft_parsed: bool,
     silent: bool,
 ) -> CarveOutput {
     let label = src.label().to_string();
@@ -210,7 +273,14 @@ pub fn carve_source(
     let dirs = &mut out.dirs;
     let tag = |offset: u64| Provenance::carved(offset, container);
 
-    let mut on_hit = |src: &mut dyn BlockSource, offset: u64, window: &[u8], which: usize| -> HitAction {
+    // where the time of the pass goes (`CAAREA_TIMING=1`): the validators of the signatures,
+    // the text structures, the 8-byte-aligned records; the rest is reading
+    let mut time_hits = Duration::ZERO;
+    let mut time_text = Duration::ZERO;
+    let mut time_aligned = Duration::ZERO;
+    let pass_started = std::time::Instant::now();
+
+    let mut on_hit_inner = |src: &mut dyn BlockSource, offset: u64, window: &[u8], which: usize| -> HitAction {
         match which {
             0 => {
                 let header = match hive::validate_base_block(window) {
@@ -274,7 +344,7 @@ pub fn carve_source(
                     // on the disk itself an allocated record is the live $MFT (already parsed);
                     // only freed records, or any record inside a pagefile or blob, are news
                     let allocated = blockcarve::ntfs::file_record_allocated(window);
-                    if allocated && !in_container {
+                    if allocated && !in_container && mft_parsed {
                         return HitAction::SkipTo(offset + size as u64);
                     }
                     let rows = ntfs::file_record_events(&window[..size], computer, &source_name);
@@ -345,6 +415,13 @@ pub fn carve_source(
         }
     };
 
+    let mut on_hit = |src: &mut dyn BlockSource, offset: u64, window: &[u8], which: usize| -> HitAction {
+        let started = std::time::Instant::now();
+        let action = on_hit_inner(src, offset, window, which);
+        time_hits += started.elapsed();
+        action
+    };
+
     // 8-byte aligned structures without a sector-aligned signature: USN records and orphan
     // EVTX records. Checked per block (a record cut by a block boundary is missed).
     let mut block_events: Vec<Event> = Vec::new();
@@ -353,12 +430,25 @@ pub fn carve_source(
     let mut pacct_count = 0usize;
     let mut utmp_count = 0usize;
     let mut text = linux::TextCarve::default();
+    // text with a time of its own: Windows structures everywhere, access logs on Linux sources
+    let mut texts = text::TextCarve::new(out_dir, linux);
     let mut on_block = |base: u64, block: &[u8]| {
+        let started = std::time::Instant::now();
         if linux {
             text.scan_block(base, block);
         }
+        texts.scan_block(base, block);
+        let text_done = std::time::Instant::now();
+        time_text += text_done - started;
         let mut pos = 0usize;
         while pos + 60 <= block.len() {
+            // One load tells whether any structure can start here: nearly every position
+            // fails all the tests below on these 8 bytes, and is passed in a few compares.
+            let w = u64::from_le_bytes(block[pos..pos + 8].try_into().unwrap());
+            if !aligned_candidate(w, linux) {
+                pos += 8;
+                continue;
+            }
             let b = &block[pos..];
             if linux {
                 // process accounting: version byte 3 is the cheapest first test
@@ -427,9 +517,15 @@ pub fn carve_source(
             }
             pos += 8;
         }
+        time_aligned += text_done.elapsed();
     };
 
-    let mut on_progress = |offset: u64, _size: u64| pb.set_position(offset);
+    let total = src.size();
+    crate::progress::emit("carve_start", serde_json::json!({"source": source_name, "of": total}));
+    let mut on_progress = |offset: u64, _size: u64| {
+        pb.set_position(offset);
+        crate::progress::tick("carve_progress", || serde_json::json!({"source": source_name, "done": offset, "of": total}));
+    };
     let scan_stats = scan::scan_many(src, &cfg, &SIGNATURES, &mut on_hit, &mut on_progress, Some(&mut on_block));
     pb.finish_and_clear();
 
@@ -450,6 +546,30 @@ pub fn carve_source(
         prov.detail = format!("{} {} line(s)", prov.detail, count);
         dirs.push((dir, prov));
     }
+    for made in texts.finish() {
+        let mut prov = Provenance::carved(made.first_offset, container);
+        prov.detail = format!("{} {} {}", prov.detail, made.count, made.unit);
+        dirs.push((made.dir, prov));
+    }
+    stats.wer_reports = texts.wer_reports;
+    stats.wer_left = texts.wer_left;
+    stats.mplog_lines = texts.mplog_lines();
+    stats.pca_lines = texts.pca_lines();
+    stats.web_lines = texts.web_lines();
+    stats.text_compressed = texts.packed_count();
+    if std::env::var_os("CAAREA_TIMING").is_some() {
+        let total = pass_started.elapsed();
+        eprintln!(
+            "[timing]   carve {:<28} {:>8.3} s for {} MB: signatures {:.3} s, text {:.3} s, aligned records {:.3} s, reading and the rest {:.3} s",
+            source_name,
+            total.as_secs_f64(),
+            scan_stats.bytes_read >> 20,
+            time_hits.as_secs_f64(),
+            time_text.as_secs_f64(),
+            time_aligned.as_secs_f64(),
+            total.saturating_sub(time_hits + time_text + time_aligned).as_secs_f64()
+        );
+    }
     stats.bytes_read = scan_stats.bytes_read;
     stats.signatures = scan_stats.signatures;
     stats.read_errors = scan_stats.read_errors;
@@ -462,7 +582,28 @@ pub fn carve_source(
         stats.evtx_files += 1;
         stats.evtx_chunks_dropped += dropped;
     }
+    // what was carved does not say whose it is: each folder is told the host of the disk, so
+    // its rows carry the computer of the live ones and fold into them (`scope::HOST_MARKER`)
+    for (dir, _) in dirs.iter() {
+        crate::parsers::scope::write_host_marker(dir, computer);
+    }
     out
+}
+
+/// Can one of the 8-byte-aligned structures start with these 8 bytes (read little-endian)?
+/// The first test of each, on one word: an orphan event record (`**\0\0`), a USN record
+/// (major version 2 or 3, minor 0, at offset 4) and, on Linux sources, a process-accounting
+/// record (version 3 in the second byte) or a utmp record (a session type as a 32-bit number,
+/// in either byte order). The block loop runs the full tests only where this says yes, so it
+/// finds exactly what it found before.
+#[inline]
+fn aligned_candidate(w: u64, linux: bool) -> bool {
+    let low = w as u32;
+    let high = (w >> 32) as u32;
+    if low == 0x0000_2a2a || high == 2 || high == 3 {
+        return true;
+    }
+    linux && ((w >> 8) & 0x7f == 3 || matches!(low, 2 | 6 | 7 | 8) || matches!(low, 0x0200_0000 | 0x0600_0000 | 0x0700_0000 | 0x0800_0000))
 }
 
 /// Carves a disk image or live volume: the whole device first, then the pagefile, swapfile
@@ -479,7 +620,11 @@ pub fn carve_image(image_path: &Path, out_dir: &Path, extracted_root: Option<&Pa
         let linux = !lp.ext4.is_empty() || !lp.lvm.is_empty() || ntfs_parts.is_empty();
         (ntfs_parts, linux)
     };
-    let mut out = carve_source(&mut *src, out_dir, &known, &known_chunks, None, computer, linux, silent);
+    // the host of the disk: the one ingestion named (a Windows name, from the SYSTEM hive)
+    // or, when it named none, the one the files taken out of a Linux image say
+    let linux_host = if computer == "Unknown" { extracted_root.and_then(crate::parsers::linux::detect_linux_hostname_opt) } else { None };
+    let computer = linux_host.as_deref().unwrap_or(computer);
+    let mut out = carve_source(&mut *src, out_dir, &known, &known_chunks, None, computer, linux, extracted_root.is_some(), silent);
     for (idx, part_offset) in partitions.into_iter().enumerate() {
         for name in ["pagefile.sys", "swapfile.sys", "hiberfil.sys"] {
             let container_dir = out_dir.join(format!("partition_{}_{}", idx, name.replace('.', "_")));
@@ -487,16 +632,7 @@ pub fn carve_image(image_path: &Path, out_dir: &Path, extracted_root: Option<&Pa
                 Ok(Some(o)) => {
                     out.dirs.extend(o.dirs);
                     out.events.extend(o.events);
-                    let s = &o.stats;
-                    out.stats.hives += s.hives;
-                    out.stats.evtx_chunks += s.evtx_chunks;
-                    out.stats.evtx_files += s.evtx_files;
-                    out.stats.orphan_records += s.orphan_records;
-                    out.stats.file_records += s.file_records;
-                    out.stats.indx_entries += s.indx_entries;
-                    out.stats.usn_records += s.usn_records;
-                    out.stats.prefetch += s.prefetch;
-                    out.stats.bytes_read += s.bytes_read;
+                    out.stats.add(&o.stats);
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -529,7 +665,7 @@ fn carve_ntfs_file(
             return None;
         }
         let mut container = DirectSource::new(data, size, name.to_string());
-        Some(carve_source(&mut container, out_dir, known, known_chunks, Some(name), computer, false, silent))
+        Some(carve_source(&mut container, out_dir, known, known_chunks, Some(name), computer, false, false, silent))
     })?;
     Ok(out.flatten())
 }
@@ -538,5 +674,131 @@ fn carve_ntfs_file(
 pub fn carve_blob(path: &Path, out_dir: &Path, computer: &str, silent: bool) -> Result<CarveOutput, String> {
     let mut src = open_source(path)?;
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "blob".to_string());
-    Ok(carve_source(&mut *src, out_dir, &HashSet::new(), &HashSet::new(), Some(&name), computer, true, silent))
+    Ok(carve_source(&mut *src, out_dir, &HashSet::new(), &HashSet::new(), Some(&name), computer, true, false, silent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The loop over a block as it was before the one-word test: every full first test at
+    /// every position. What the word test lets through must be all of it.
+    fn old_first_tests(b: &[u8], linux: bool) -> bool {
+        let orphan = b[0] == 0x2a && b[1] == 0x2a && b[2] == 0 && b[3] == 0;
+        let usn = (b[4] == 2 || b[4] == 3) && b[5] == 0 && b[6] == 0 && b[7] == 0;
+        let pacct = b[1] & 0x7f == 3;
+        let utmp_le = b[1] == 0 && b[2] == 0 && b[3] == 0 && matches!(b[0], 2 | 6 | 7 | 8);
+        let utmp_be = b[0] == 0 && b[1] == 0 && b[2] == 0 && matches!(b[3], 2 | 6 | 7 | 8);
+        orphan || usn || (linux && (pacct || utmp_le || utmp_be))
+    }
+
+    #[test]
+    fn the_one_word_test_passes_exactly_what_the_first_tests_pass() {
+        // every value of each byte that a test reads, against a background that fails them all
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut checked = 0usize;
+        for linux in [false, true] {
+            for _ in 0..200_000 {
+                let mut b = next().to_le_bytes();
+                // push the bytes towards the values the tests look for
+                for byte in b.iter_mut() {
+                    if next() % 3 == 0 {
+                        *byte = [0, 2, 3, 6, 7, 8, 0x2a, 0x83][(next() % 8) as usize];
+                    }
+                }
+                assert_eq!(aligned_candidate(u64::from_le_bytes(b), linux), old_first_tests(&b, linux), "{b:02x?} linux {linux}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 400_000);
+        assert!(!aligned_candidate(0, true), "a run of zeros is passed over");
+    }
+
+    #[test]
+    fn the_summary_counts_the_text_structures() {
+        let mut out = CarveOutput::default();
+        out.stats.wer_reports = 2;
+        out.stats.mplog_lines = 31;
+        out.stats.pca_lines = 4;
+        out.stats.web_lines = 7;
+        let mut inside = CarveStats::default();
+        inside.wer_reports = 1;
+        inside.pca_lines = 1;
+        out.stats.add(&inside);
+        let s = out.summary();
+        assert!(s.contains("3 error report(s), 31 Defender log line(s), 5 PCA line(s);"), "{s}");
+        inside.text_compressed = 2;
+        out.stats.add(&inside);
+        let s = out.summary();
+        assert!(s.contains("4 error report(s), 31 Defender log line(s), 6 PCA line(s) (2 of them from compressed clusters)"), "{s}");
+        assert!(s.contains("7 web request(s)"), "{s}");
+        assert!(CarveOutput::default().summary().starts_with("nothing recovered"));
+    }
+
+    /// A source with a report, Defender lines and PCA lines left in unallocated bytes, and a
+    /// report in the clusters of a compressed file: one pass writes them where the parsers
+    /// read them, tagged carved with the first offset, and the folder is told the host.
+    #[test]
+    fn a_pass_carves_text_structures_into_the_layout_the_parsers_read() {
+        let enc = |t: &str| -> Vec<u8> { t.encode_utf16().flat_map(|u| u.to_le_bytes()).collect() };
+        let mut disk = vec![0u8; 3 << 20];
+        let mut put = |at: usize, bytes: &[u8]| disk[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0x10000, &enc("Version=1\r\nEventType=APPCRASH\r\nEventTime=134376925580654585\r\nSig[0].Name=Application Name\r\nSig[0].Value=evil.exe\r\nAppPath=C:\\Temp\\evil.exe\r\n"));
+        put(0x20000, &enc("2026-10-27T09:01:02.123Z ProcessImageName: evil.exe, Pid: 4242, TotalTime: 15, Count: 3, EstimatedImpact: 2%\r\n"));
+        put(0x30000, b"C:\\Tools\\procexp64.exe|2026-10-27 09:01:02.123\r\n");
+        // a report as NTFS keeps it in a compressed folder: one unit, in one cluster
+        put(0x50000, include_bytes!("testdata/report_unit.lznt1"));
+        // an access log line: a Linux structure, not looked for on this source
+        put(0x40000, b"10.0.0.9 - - [23/Sep/2026:15:54:00 +0200] \"POST /up.php HTTP/1.1\" 200 12\n");
+        let out_dir = std::env::temp_dir().join(format!("caarea_carve_pass_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let mut src = MemorySource::from_bytes(disk.clone(), "disk.img");
+        let out = carve_source(&mut src, &out_dir, &HashSet::new(), &HashSet::new(), None, "WS01", false, true, true);
+        assert_eq!((out.stats.wer_reports, out.stats.mplog_lines, out.stats.pca_lines, out.stats.web_lines, out.stats.text_compressed), (2, 1, 1, 0, 1), "{}", out.summary());
+        let tags: Vec<(String, String)> = out.dirs.iter().map(|(d, p)| (d.file_name().unwrap().to_string_lossy().to_string(), p.detail.clone())).collect();
+        assert_eq!(
+            tags,
+            vec![
+                ("wer_carved".to_string(), "@0x10000 1 report(s)".to_string()),
+                ("wer_lznt1_carved".to_string(), "@0x50000 1 report(s) from compressed clusters".to_string()),
+                ("mplog_carved".to_string(), "@0x20000 1 line(s)".to_string()),
+                ("pca_carved".to_string(), "@0x30000 1 line(s)".to_string()),
+            ]
+        );
+        // the normal family reads each folder, with the host of the disk
+        let mut rows = Vec::new();
+        for (dir, prov) in &out.dirs {
+            let mut found = crate::parsers::windows::process_windows_target(dir, true, None);
+            crate::tag_events(&mut found, prov);
+            rows.extend(found);
+        }
+        let seen: Vec<(&str, &str, &str)> = rows.iter().map(|e| (e.artifact.as_str(), e.computer.as_str(), e.processname.as_str())).collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("wer:carved [@0x10000 1 report(s)]", "WS01", "C:\\Temp\\evil.exe"),
+                ("wer:carved [@0x50000 1 report(s) from compressed clusters]", "WS01", "C:\\Temp\\evil.exe"),
+                ("defender:mplog:process:carved [@0x20000 1 line(s)]", "WS01", "evil.exe"),
+                ("pca:launch:carved [@0x30000 1 line(s)]", "WS01", "C:\\Tools\\procexp64.exe"),
+            ]
+        );
+
+        // the same bytes as a Linux source: the access log line is carved too
+        let out_linux = std::env::temp_dir().join(format!("caarea_carve_pass_linux_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_linux);
+        let mut src = MemorySource::from_bytes(disk, "disk.img");
+        let out = carve_source(&mut src, &out_linux, &HashSet::new(), &HashSet::new(), None, "web01", true, true, true);
+        assert_eq!(out.stats.web_lines, 1, "{}", out.summary());
+        let web = out.dirs.iter().find(|(d, _)| d.ends_with("web_carved")).expect("web_carved");
+        let rows = crate::parsers::linux::process_linux_target(&web.0, true).unwrap();
+        assert_eq!(rows.iter().map(|e| (e.artifact.as_str(), e.computer.as_str(), e.processname.as_str())).collect::<Vec<_>>(), vec![("linux:web:script_execution", "web01", "/up.php")]);
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_dir_all(&out_linux);
+    }
 }

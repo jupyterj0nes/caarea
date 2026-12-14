@@ -3,7 +3,6 @@ use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
-use std::fs;
 use std::path::Path;
 use chrono::Local;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -83,14 +82,46 @@ pub fn is_target_evtx(filename: &str) -> bool {
 
 /// Processes an EVTX target (file or directory) and returns extracted events
 pub fn process_evtx_target(target: &Path, silent: bool) -> Result<Vec<Event>, Box<dyn Error>> {
-    let mut all_events = vec![];
-
     if target.is_dir() {
+        return process_evtx_listing(&crate::parsers::scope::Listing::of(target, None), silent);
+    }
+    let mut all_events = vec![];
+    if target.is_file() {
+        log_message(silent, &format!("Processing EVTX file: {}", target.display()));
+        let mut evtx_events = parse_evtx(&target.to_string_lossy())?;
+        crate::utils::stamp_source_file(&mut evtx_events, &crate::utils::source_file_name(target, target));
+        evtx_events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+        print_evtx_statistics(target, &evtx_events, silent);
+        all_events.extend(evtx_events);
+    }
+    Ok(all_events)
+}
+
+/// The event logs of a folder already walked: by the `.evtx` name, or by their first bytes
+/// when the name says nothing (`Security.evtx.bak`, `Security_evtx`).
+pub fn evtx_files_in(listing: &crate::parsers::scope::Listing) -> Vec<String> {
+    listing
+        .files
+        .iter()
+        .filter(|f| has_evtx_extension(f) || listing.sniffed(f) == Some(crate::utils::Sniffed::Evtx))
+        .map(|f| f.to_string_lossy().to_string())
+        .collect()
+}
+
+fn has_evtx_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("evtx"))
+}
+
+/// [`process_evtx_target`] on a folder already walked.
+pub fn process_evtx_listing(listing: &crate::parsers::scope::Listing, silent: bool) -> Result<Vec<Event>, Box<dyn Error>> {
+    let target = listing.root.as_path();
+    let mut all_events = vec![];
+    {
         log_message(silent, &format!("Scanning directory: {}", target.display()));
 
         // Every .evtx is parsed: triage tools and sample corpora rename channel files, and the
         // provider/event-id classifier keeps the output clean. Well-known channels go first.
-        let mut evtx_files = find_evtx_files(target);
+        let mut evtx_files = evtx_files_in(listing);
         evtx_files.sort_by_key(|f| {
             let known = Path::new(f)
                 .file_name()
@@ -127,7 +158,9 @@ pub fn process_evtx_target(target: &Path, silent: bool) -> Result<Vec<Event>, Bo
             log_message(silent, &format!("Memory budget: {} EVTX files parsed in {} waves", evtx_files.len(), waves.len()));
         }
         for wave in waves {
-            let processed_events: Vec<Vec<Event>> = evtx_files[wave]
+            // on what the machine has idle as the wave starts (`threads::on_idle_cores`)
+            let files = &evtx_files[wave];
+            let processed_events: Vec<Vec<Event>> = crate::threads::on_idle_cores(|| files
                 .par_iter()
                 .filter_map(|file| {
                     let file_path = Path::new(file);
@@ -147,18 +180,11 @@ pub fn process_evtx_target(target: &Path, silent: bool) -> Result<Vec<Event>, Bo
                     pb.inc(1);
                     result
                 })
-                .collect();
+                .collect());
             all_events.extend(processed_events.into_iter().flatten());
         }
 
         pb.finish_and_clear();
-    } else if target.is_file() {
-        log_message(silent, &format!("Processing EVTX file: {}", target.display()));
-        let mut evtx_events = parse_evtx(&target.to_string_lossy())?;
-        crate::utils::stamp_source_file(&mut evtx_events, &crate::utils::source_file_name(target, target));
-        evtx_events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
-        print_evtx_statistics(target, &evtx_events, silent);
-        all_events.extend(evtx_events);
     }
 
     Ok(all_events)
@@ -210,35 +236,27 @@ pub fn count_evtx_files(target: &Path) -> usize {
     find_evtx_files(target).len()
 }
 
-/// Finds EVTX files in a directory recursively or processes a single file
+/// Finds the event logs of a folder, sorted, or says whether a single file is one. In a
+/// folder a log is known by its `.evtx` name or by its first bytes; links to folders are
+/// followed once each (`utils::walk_tree`).
 pub fn find_evtx_files(target: &Path) -> Vec<String> {
-    let mut evtx_files = vec![];
-
     if target.is_file() {
-        if let Some(ext) = target.extension() {
-            if ext.eq_ignore_ascii_case("evtx") {
-                evtx_files.push(target.to_string_lossy().to_string());
-            }
-        }
-    } else if target.is_dir() {
-        if let Ok(entries) = fs::read_dir(target) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                evtx_files.extend(find_evtx_files(&path));
-            }
-        }
+        return if has_evtx_extension(target) { vec![target.to_string_lossy().to_string()] } else { Vec::new() };
     }
-
-    evtx_files
+    if target.is_dir() {
+        return evtx_files_in(&crate::parsers::scope::Listing::of(target, None));
+    }
+    Vec::new()
 }
 
 /// Parses an EVTX file and extracts relevant events
 pub fn parse_evtx(file_path: &str) -> Result<Vec<Event>, Box<dyn Error>> {
-    // The crate parses one chunk at a time unless told otherwise (`num_threads` defaults to
-    // 0 and its chunk loop takes `max(num_threads, 1)`): let it use rayon's pool.
+    // The crate decodes as many chunks at once as it is told threads, on the pool this stage
+    // runs on: a thread for every four chunks, so a small log does not wake the pool for
+    // nothing (`threads::for_bytes`), and the pool's size at most.
     let timing = std::env::var_os("CAAREA_TIMING").is_some();
     let t0 = std::time::Instant::now();
-    let mut parser = EvtxParser::from_path(file_path)?.with_configuration(ParserSettings::default().num_threads(0));
+    let mut parser = EvtxParser::from_path(file_path)?.with_configuration(ParserSettings::default().num_threads(crate::threads::for_bytes(std::fs::metadata(file_path).map(|m| m.len()).unwrap_or(0))));
     let opened = t0.elapsed();
 
     // The crate parses and serialises its chunks on rayon's pool; consuming its iterator
@@ -264,6 +282,74 @@ pub fn parse_evtx(file_path: &str) -> Result<Vec<Event>, Box<dyn Error>> {
     }
 
     Ok(events)
+}
+
+/// The `Computer` of the newest records of an event log, each with the time of its record
+/// (microseconds since 1970): the records of its newest chunk, then of the chunks before it
+/// while fewer than `enough` were read, three chunks at most. Made to be cheap, for naming
+/// the host of a tree (`scope`): the header of each chunk says which is the newest (in a log
+/// that wrapped it can be anywhere) and only those chunks, 64 KB each, are parsed.
+/// Nothing for a file that is no event log, or has no record.
+pub fn newest_computers(path: &Path, enough: usize) -> Vec<(i64, String)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut found = Vec::new();
+    let Ok(mut file) = std::fs::File::open(path) else { return found };
+    let settings = std::sync::Arc::new(ParserSettings::default().num_threads(1));
+    for at in chunks_newest_first(&mut file).into_iter().take(3) {
+        let mut data = vec![0u8; EVTX_CHUNK as usize];
+        if file.seek(SeekFrom::Start(at)).is_err() || file.read_exact(&mut data).is_err() {
+            continue;
+        }
+        let Ok(mut chunk) = evtx::EvtxChunkData::new(data, false) else { continue };
+        let Ok(mut parsed) = chunk.parse(settings.clone()) else { continue };
+        for record in parsed.iter().flatten() {
+            let time = record.timestamp.timestamp_micros();
+            if let Ok(json) = record.into_json_value() {
+                if let Some(computer) = json.data["Event"]["System"]["Computer"].as_str() {
+                    found.push((time, computer.to_string()));
+                }
+            }
+        }
+        if found.len() >= enough {
+            break;
+        }
+    }
+    found
+}
+
+const EVTX_FILE_HEADER: u64 = 4096;
+const EVTX_CHUNK: u64 = 65536;
+
+/// Where the chunks of an event log that hold records start, the newest first: by the number
+/// of the last record each header gives. Nothing for a file that does not start as an event
+/// log does.
+fn chunks_newest_first<F: std::io::Read + std::io::Seek>(file: &mut F) -> Vec<u64> {
+    use std::io::SeekFrom;
+    // the chunk headers of the first 4 GB are looked at: more than any log of a host holds
+    const MOST_CHUNKS: u64 = 1 << 16;
+    let mut magic = [0u8; 8];
+    if file.seek(SeekFrom::Start(0)).is_err() || file.read_exact(&mut magic).is_err() || &magic != b"ElfFile\0" {
+        return Vec::new();
+    }
+    let size = file.seek(SeekFrom::End(0)).unwrap_or(0);
+    let chunks = (size.saturating_sub(EVTX_FILE_HEADER) / EVTX_CHUNK).min(MOST_CHUNKS);
+    // (number of its last record, where it starts)
+    let mut filled: Vec<(u64, u64)> = Vec::new();
+    let mut head = [0u8; 40];
+    for i in 0..chunks {
+        let at = EVTX_FILE_HEADER + i * EVTX_CHUNK;
+        if file.seek(SeekFrom::Start(at)).is_err() || file.read_exact(&mut head).is_err() || &head[..8] != b"ElfChnk\0" {
+            continue;
+        }
+        let first = u64::from_le_bytes(head[24..32].try_into().unwrap());
+        let last = u64::from_le_bytes(head[32..40].try_into().unwrap());
+        // a chunk never written to says its last record is before its first
+        if last != u64::MAX && last >= first {
+            filled.push((last, at));
+        }
+    }
+    filled.sort_by(|a, b| b.cmp(a));
+    filled.into_iter().map(|(_, at)| at).collect()
 }
 
 /// Backwards compatible name for [`extract_event`].
@@ -987,6 +1073,37 @@ fn token_elevation(code: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_newest_chunk_of_a_log_that_wrapped_is_found_by_its_record_numbers() {
+        // a log of four chunks that wrapped: the newest records are in the second chunk, and
+        // the last chunk was never written to
+        let chunk = |first: u64, last: u64| {
+            let mut c = vec![0u8; EVTX_CHUNK as usize];
+            c[..8].copy_from_slice(b"ElfChnk\0");
+            c[24..32].copy_from_slice(&first.to_le_bytes());
+            c[32..40].copy_from_slice(&last.to_le_bytes());
+            c
+        };
+        let mut log = vec![0u8; EVTX_FILE_HEADER as usize];
+        log[..8].copy_from_slice(b"ElfFile\0");
+        for (first, last) in [(301, 400), (401, 455), (101, 200), (1, u64::MAX)] {
+            log.extend(chunk(first, last));
+        }
+        // a piece of a chunk at the end, as a log cut while it was copied has
+        log.extend(&chunk(900, 999)[..1000]);
+        let at = |n: u64| EVTX_FILE_HEADER + n * EVTX_CHUNK;
+        assert_eq!(chunks_newest_first(&mut std::io::Cursor::new(&log)), vec![at(1), at(0), at(2)]);
+        // not an event log, or one with no chunk: nothing
+        assert!(chunks_newest_first(&mut std::io::Cursor::new(b"regf\0\0\0\0 and more".to_vec())).is_empty());
+        assert!(chunks_newest_first(&mut std::io::Cursor::new(&log[..EVTX_FILE_HEADER as usize])).is_empty());
+        // chunks that hold no record that can be read name no computer
+        let path = std::env::temp_dir().join(format!("caarea_newest_{}.evtx", std::process::id()));
+        std::fs::write(&path, &log).unwrap();
+        assert!(newest_computers(&path, 100).is_empty());
+        assert!(newest_computers(Path::new("/no/such/log.evtx"), 100).is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
     fn system(provider: &str, id: u64, extra: &str) -> String {
         format!(
             r##""System":{{"Provider":{{"#attributes":{{"Name":"{}"}}}},"EventID":{},"TimeCreated":{{"#attributes":{{"SystemTime":"2016-09-21T03:41:02.560546Z"}}}},"Computer":"IE10Win7","Execution":{{"#attributes":{{"ProcessID":5544,"ThreadID":1}}}}{}}}"##,
@@ -1214,5 +1331,26 @@ mod tests {
         assert_eq!(classify_event("Service Control Manager", 7036).as_deref(), Some("evtx:7036"));
         assert!(classify_event("Microsoft-Windows-Kernel-General", 1000).is_none());
         assert!(classify_event("Microsoft-Windows-Security-Auditing", 4624).is_none());
+    }
+    #[test]
+    fn an_event_log_is_found_by_its_first_bytes_when_its_name_says_nothing() {
+        let root = std::env::temp_dir().join(format!("caarea_evtx_find_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        for (name, bytes) in [
+            ("logs/Security.evtx", &b"ElfFile\0...."[..]),
+            ("logs/Security.evtx.bak", b"ElfFile\0...."),
+            ("logs/Security_evtx", b"ElfFile\0...."),
+            ("logs/System.EVTX", b"whatever: the name decides"),
+            ("logs/notes.txt", b"ElfFiles are logs"),
+            ("logs/chunk.bin", b"ElfChnk\0"),
+            ("logs/short", b"Elf"),
+        ] {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        let found: Vec<String> = find_evtx_files(&root).iter().map(|f| crate::utils::source_file_name(&root, Path::new(f))).collect();
+        assert_eq!(found, vec!["logs/Security.evtx", "logs/Security.evtx.bak", "logs/Security_evtx", "logs/System.EVTX"]);
+        assert_eq!(count_evtx_files(&root), 4);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

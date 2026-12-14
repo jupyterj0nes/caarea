@@ -16,7 +16,6 @@ use chrono::{DateTime, Duration, FixedOffset, LocalResult, NaiveDateTime, TimeZo
 use chrono_tz::Tz;
 use std::fs;
 use std::path::Path;
-use walkdir::WalkDir;
 
 /// Parsed TZif (RFC 8536) zone file: transition table + local time types.
 #[derive(Debug, Clone)]
@@ -286,17 +285,20 @@ impl HostTimezone {
 
     /// Discovers the host time zone from the evidence tree (see module docs for the order).
     pub fn detect(target: &Path) -> Self {
+        let files = crate::utils::walk_tree(target, 7).files;
+        Self::detect_among(files.iter().map(|p| p.as_path()))
+    }
+
+    /// [`HostTimezone::detect`] on files already listed (in sorted order, so the first of two
+    /// files of one kind is always the same one).
+    pub fn detect_among<'a>(files: impl Iterator<Item = &'a Path>) -> Self {
         let mut timezone_file = None;
         let mut localtime_link = None;
         let mut localtime_tzif = None;
         let mut timedatectl = None;
         let mut date_txt = None;
 
-        for entry in WalkDir::new(target).max_depth(7).into_iter().flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
+        for p in files {
             let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let parent = p
                 .parent()

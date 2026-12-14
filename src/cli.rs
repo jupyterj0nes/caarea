@@ -40,7 +40,13 @@ pub fn build_cli() -> Command {
                 .long("output")
                 .value_name("PATH")
                 .help("Destination CSV timeline path")
-                .required(true),
+                .required_unless_present("ui"),
+        )
+        .arg(
+            Arg::new("progress_json")
+                .long("progress-json")
+                .help("Print the run as JSON lines on stdout instead of the console's words: what was found under the evidence, each image, archive and target as it is read, the bytes carved, the hunt, the timeline written. It is what the window draws while a run goes on")
+                .action(ArgAction::SetTrue),
         )
         .arg(
             Arg::new("toi")
@@ -88,10 +94,170 @@ pub fn build_cli() -> Command {
                 .action(ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("hunt_from")
+                .long("hunt-from")
+                .value_name("TIMESTAMP")
+                .requires("hunt")
+                .help("The hunt reports only what happened from this moment on: the earliest the attacker could have been in. Every row stays in the timeline and what ran before still builds the process tree (default: --start-time, else everything)"),
+        )
+        .arg(
+            Arg::new("hunt_to")
+                .long("hunt-to")
+                .value_name("TIMESTAMP")
+                .requires("hunt")
+                .help("The hunt reports only what happened up to this moment; a bare date includes the whole day (default: --end-time, else everything)"),
+        )
+        .arg(
             Arg::new("hunt_output")
                 .long("hunt-output")
                 .value_name("PATH")
                 .help("Destination CSV for the hunt findings (default: the timeline path with .hunt before the extension)"),
+        )
+        .arg(
+            Arg::new("process_tree")
+                .long("process-tree")
+                .help("Also write the process table next to the timeline (<output>.procs.csv): for every process start, the row of the process that created it and when it exited. The window (--ui) draws the tree of processes from it")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("ui")
+                .long("ui")
+                .help("Open the window: timelines written before (--ui-timeline, or dropped on it), their rows, and the processes of each host as a tree with their lifetimes")
+                .help_heading("Window")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("ui_timeline")
+                .long("ui-timeline")
+                .value_name("CSV")
+                .requires("ui")
+                .help_heading("Window")
+                .help("A timeline to open in the window (repeatable)")
+                .action(ArgAction::Append),
+        )
+        .arg(
+            Arg::new("ui_view")
+                .long("ui-view")
+                .value_name("VIEW")
+                .requires("ui")
+                .help_heading("Window")
+                .value_parser(["timeline", "processes"])
+                .help("The view the window opens on"),
+        )
+        .arg(
+            Arg::new("ui_host")
+                .long("ui-host")
+                .value_name("HOST")
+                .requires("ui")
+                .help_heading("Window")
+                .help("The host the window opens on"),
+        )
+        .arg(
+            Arg::new("ui_still")
+                .long("ui-still")
+                .requires("ui")
+                .help_heading("Window")
+                .help("Open with motion off: nothing twinkles, drifts or runs")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("ui_renderer")
+                .long("ui-renderer")
+                .value_name("RENDERER")
+                .requires("ui")
+                .help_heading("Window")
+                .value_parser(["glow", "software"])
+                .help("What draws the window: glow (OpenGL) or software (the CPU: a remote desktop, a machine without a GPU). Default: decided from the machine"),
+        )
+        .arg(
+            Arg::new("ui_shot")
+                .long("ui-shot")
+                .value_name("PNG")
+                .requires("ui")
+                .help_heading("Window")
+                .help("Save a picture of the window to this file and close"),
+        )
+        .arg(
+            Arg::new("ui_case")
+                .long("ui-case")
+                .value_name("FILE")
+                .requires("ui")
+                .help_heading("Window")
+                .help("A case to open (<name>.caarea), or the file a new case is kept in when evidence is given with -d / -f"),
+        )
+        .arg(
+            Arg::new("ui_go")
+                .long("ui-go")
+                .requires("ui")
+                .help_heading("Window")
+                .help("Read the evidence given with -d / -f at once, without waiting for the button")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("ui_event")
+                .long("ui-event")
+                .value_name("ROW")
+                .requires("ui")
+                .help_heading("Window")
+                .help("Open on this row alone (repeatable): TIME,USER,ORIGIN,HOST,ARTIFACT,COMMAND, as agentc00pr names a row. An empty field is not asked about; the origin is the process or its parent; the command is everything after the fifth comma")
+                .action(ArgAction::Append),
+        )
+        .arg(
+            Arg::new("ui_events_file")
+                .long("ui-events-file")
+                .value_name("FILE")
+                .requires("ui")
+                .help_heading("Window")
+                .help("The rows to open on, one --ui-event a line"),
+        )
+        .arg(
+            Arg::new("ui_filter")
+                .long("ui-filter")
+                .value_name("FILTER")
+                .requires("ui")
+                .help_heading("Window")
+                .help("Narrow the rows (repeatable): contains=COLUMN:TEXT or not-contains=COLUMN:TEXT, what a right click on a cell does. Columns: time, host, artifact, found, user, process, parent, command, source, pid, hunt, why, verdict, notes; no column is any column")
+                .action(ArgAction::Append),
+        )
+        .arg(
+            Arg::new("ui_demo")
+                .long("ui-demo")
+                .value_name("PICTURE")
+                .requires("ui")
+                .help_heading("Window")
+                .value_parser(["read", "carve", "hunt", "found"])
+                .help("Show a picture of a run with no run going on"),
+        )
+        .arg(
+            Arg::new("ui_hunt")
+                .long("ui-hunt")
+                .requires("ui")
+                .help_heading("Window")
+                .help("Open on the dialog that asks the hunt from when the attacker could have been in")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("ui_agentc00pr")
+                .long("ui-agentc00pr")
+                .requires("ui")
+                .help_heading("Window")
+                .help("Open on the dialog that takes the timeline to a case of agentc00pr")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("ui_shot_after")
+                .long("ui-shot-after")
+                .value_name("SECONDS")
+                .requires("ui_shot")
+                .help_heading("Window")
+                .value_parser(clap::value_parser!(f64))
+                .help("Seconds to wait before the picture (default 2)"),
+        )
+        .arg(
+            Arg::new("follow_links")
+                .long("follow-links")
+                .action(ArgAction::SetTrue)
+                .help("Follow the links and junctions that lead out of a folder given with -d (a case folder made of links to folders elsewhere). Left out, such a link is not followed: in a mounted image it leads to the disk of this machine"),
         )
         .arg(
             Arg::new("stage_dir")

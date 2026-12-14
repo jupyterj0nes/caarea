@@ -18,9 +18,9 @@ caarea -f workstation.E01 -o workstation.csv --hunt
 ```
 
 <div align="center">
-  <img src="resources/demo-hunt.gif" alt="caarea --hunt over a Windows Server triage and an Ubuntu host: the sources are read, one timeline is saved, 34 rows are judged, and the console closes with the rows that deserve reading first and the reason for each in words"/>
+  <img src="resources/demo-hunt.gif" alt="caarea --hunt over a Windows Server triage and an Ubuntu host: the sources are read, one timeline is saved, 31 rows are judged, and the console closes with the rows that deserve reading first and the reason for each in words"/>
   <br>
-  <em>One run over two hosts of the lab: the triage of a Windows Server (event logs, scheduled tasks, Defender, Windows Error Reporting, PowerShell history) and an Ubuntu host (journal, syslog, cron, package logs). One timeline, 6,115 rows, and the hunt closes with the rows that deserve reading first, each with its reason in words: a beacon run from <code>Users\Public</code>, a service whose binary is <code>cmd.exe</code>, a cron job running from <code>/tmp</code>, and two pointers it says are only pointers.</em>
+  <em>One run over two hosts of the lab: the triage of a Windows Server (event logs, scheduled tasks, Defender, Windows Error Reporting, PowerShell history) and an Ubuntu host (journal, syslog, cron, package logs). One timeline, 6,129 rows, and the hunt closes with the rows that deserve reading first, each with its reason in words: a beacon run from <code>Users\Public</code>, a service whose binary is <code>cmd.exe</code>, a cron job running from <code>/tmp</code>, and two pointers it says are only pointers.</em>
 </div>
 
 ## What it does
@@ -99,6 +99,7 @@ The rules only state what a documented source states: the expected-parent and al
 | Process hunting: rules, process tree, how `hunt_score` is measured, the clean reference | [docs/hunting.md](docs/hunting.md) |
 | Carving: what is looked for in raw bytes and how a structure proves itself | [docs/carving.md](docs/carving.md) |
 | Time zones of Linux logs | [docs/time-zones.md](docs/time-zones.md) |
+| The window: a double click, evidence dropped on it, cases, filters by cell, the process tree, agentc00pr | [docs/window.md](docs/window.md) |
 | Every command-line option | [docs/cli.md](docs/cli.md) |
 | What is done and what is next | [ROADMAP.md](ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md) |
 

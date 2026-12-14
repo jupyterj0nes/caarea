@@ -23,18 +23,26 @@ pub struct TextCarve {
     seen: HashSet<u64>,
     pub first_audit: Option<u64>,
     pub first_history: Option<u64>,
+    /// The end of the block before, and where it ended: a line cut by the end of a block is
+    /// read whole in front of the next one.
+    tail: Vec<u8>,
+    tail_end: u64,
 }
+
+/// What is kept of the end of a block: the longest line, and a history stamp before it.
+const TAIL: usize = MAX_LINE + 64;
 
 fn is_text_byte(b: u8) -> bool {
     b >= 0x20 || b == b'\t'
 }
 
-/// The text line starting at `start`: up to a newline or the first binary byte.
+/// The text line starting at `start`: up to a newline or the first binary byte. A line the
+/// block ends before is not one: it is cut, and is read whole with the next block.
 fn line_at(block: &[u8], start: usize) -> Option<&[u8]> {
     let rest = &block[start..];
-    let end = rest.iter().take(MAX_LINE).position(|&b| !is_text_byte(b)).unwrap_or(rest.len().min(MAX_LINE));
+    let end = rest.iter().take(MAX_LINE).position(|&b| !is_text_byte(b))?;
     let line = &rest[..end];
-    if line.is_empty() || line.len() >= MAX_LINE {
+    if line.is_empty() {
         return None;
     }
     Some(line)
@@ -55,8 +63,22 @@ fn hash(bytes: &[u8]) -> u64 {
 }
 
 impl TextCarve {
-    /// Scans one block for audit lines and `#epoch` history pairs.
+    /// Scans one block for audit lines and `#epoch` history pairs. The end of the block
+    /// before, when this one follows it, is read again in front of the start of this one.
     pub fn scan_block(&mut self, base: u64, block: &[u8]) {
+        if !self.tail.is_empty() && self.tail_end == base {
+            let mut joined = std::mem::take(&mut self.tail);
+            let seam = base - joined.len() as u64;
+            joined.extend_from_slice(&block[..block.len().min(TAIL)]);
+            self.scan(seam, &joined);
+        }
+        self.scan(base, block);
+        self.tail.clear();
+        self.tail.extend_from_slice(&block[block.len().saturating_sub(TAIL)..]);
+        self.tail_end = base + block.len() as u64;
+    }
+
+    fn scan(&mut self, base: u64, block: &[u8]) {
         // audit: " msg=audit(" preceded on the same line by "type=<WORD>"
         for pos in memchr::memmem::find_iter(block, AUDIT_NEEDLE) {
             let line_start = run_start(block, pos, 64);
@@ -150,6 +172,30 @@ mod tests {
         t.scan_block(1000, block);
         assert_eq!(t.audit_lines.len(), 2);
         assert_eq!(t.history_lines.len(), 4);
+    }
+
+    #[test]
+    fn a_line_cut_by_the_end_of_a_block_is_read_whole() {
+        let text = b"\x00type=SYSCALL msg=audit(1710766331.243:24287): arch=c000003e syscall=59 comm=\"nc\" exe=\"/usr/bin/nc\"\n\x00#1710766400\nwhoami /all\n\x00";
+        let whole = {
+            let mut t = TextCarve::default();
+            t.scan_block(0, text);
+            (t.audit_lines, t.history_lines)
+        };
+        assert_eq!(whole.0.len(), 1);
+        assert_eq!(whole.1, vec!["#1710766400", "whoami /all"]);
+        // cut at every place: the same lines, never a part of one
+        for cut in 1..text.len() {
+            let mut t = TextCarve::default();
+            t.scan_block(500, &text[..cut]);
+            t.scan_block(500 + cut as u64, &text[cut..]);
+            assert_eq!((t.audit_lines, t.history_lines), whole, "cut at {}", cut);
+        }
+        // a block that does not follow the one before is read on its own
+        let mut t = TextCarve::default();
+        t.scan_block(0, &text[..40]);
+        t.scan_block(9000, &text[40..]);
+        assert!(t.audit_lines.is_empty());
     }
 
     #[test]

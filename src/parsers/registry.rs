@@ -18,11 +18,21 @@ fn log_message(silent: bool, message: &str) {
     }
 }
 
-/// Helper to infer a probable username from the hive path (e.g. "C:\Users\john\NTUSER.DAT" -> "john")
+/// The user a hive belongs to, from where it sits or how it was named:
+/// `Users\john\NTUSER.DAT` is john's, and so is `john_NTUSER.DAT`, the name a hive staged out
+/// of an image is given. Only the hive's own name is taken off, so a user called `svc_backup`,
+/// `anne-marie` or `c` keeps the whole name.
 fn infer_user_from_path(path: &Path) -> Option<String> {
     let filename = path.file_name()?.to_string_lossy().to_string();
     let lower_name = filename.to_lowercase();
+    let comps: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+    let n = comps.len();
+    let is_profiles = |c: &str| c.eq_ignore_ascii_case("Users") || c.eq_ignore_ascii_case("Documents and Settings");
 
+    // UsrClass.dat sits four folders down the profile: Users\<user>\AppData\Local\Microsoft\Windows
+    if lower_name == "usrclass.dat" && n >= 7 && is_profiles(&comps[n - 7]) && comps[n - 2].eq_ignore_ascii_case("Windows") && comps[n - 3].eq_ignore_ascii_case("Microsoft") {
+        return Some(comps[n - 6].clone());
+    }
     // Check parent directory if filename is standard NTUSER.DAT or UsrClass.dat
     if lower_name == "ntuser.dat" || lower_name == "usrclass.dat" {
         if let Some(parent) = path.parent() {
@@ -31,21 +41,24 @@ fn infer_user_from_path(path: &Path) -> Option<String> {
                 return Some(parent_name);
             }
         }
+        return None;
     }
 
-    // Check prefixes/suffixes in reconstructed hive names, e.g. "anita-NTUSER.DAT" or "E_anitkuma_NTUSER.DAT"
-    if lower_name.contains("ntuser") || lower_name.contains("usrclass") {
-        let clean = filename
-            .replace(".DAT", "")
-            .replace(".dat", "")
-            .replace(".hve", "")
-            .replace(".HVE", "");
-        let parts: Vec<&str> = clean.split(['-', '_']).collect();
-        for part in parts {
-            let part_lower = part.to_lowercase();
-            if part_lower != "ntuser" && part_lower != "usrclass" && part_lower != "e" && part_lower != "c" && !part_lower.is_empty() {
-                return Some(part.to_string());
-            }
+    // Names given to a hive taken out of its folder: `<user>_NTUSER.DAT`, `<user>-UsrClass.dat`
+    for hive in ["ntuser.dat", "usrclass.dat"] {
+        if lower_name.ends_with(hive) {
+            let user = &filename[..filename.len() - hive.len()];
+            let user = user.strip_suffix(['_', '-']).unwrap_or(user);
+            return Some(user.to_string()).filter(|u| !u.is_empty());
+        }
+    }
+    // ... or the other way round: `NTUSER_<user>.DAT`
+    for hive in ["ntuser", "usrclass"] {
+        if lower_name.starts_with(hive) {
+            let rest = filename[hive.len()..].strip_prefix(['_', '-'])?;
+            let lower_rest = rest.to_lowercase();
+            let user = [".dat", ".hve"].iter().find(|ext| lower_rest.ends_with(*ext)).map(|ext| &rest[..rest.len() - ext.len()]).unwrap_or(rest);
+            return Some(user.to_string()).filter(|u| !u.is_empty());
         }
     }
 
@@ -53,12 +66,46 @@ fn infer_user_from_path(path: &Path) -> Option<String> {
 }
 
 /// True for the SYSTEM hive (also in reconstructed names such as `HOST_SYSTEM`)
-fn is_system_hive_name(path: &Path) -> bool {
+pub fn is_system_hive_name(path: &Path) -> bool {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_uppercase())
         .unwrap_or_default();
     name == "SYSTEM" || name.ends_with("_SYSTEM") || name.ends_with("-SYSTEM")
+}
+
+/// A transaction log or a saved copy of a hive (`SYSTEM.LOG1`, `NTUSER.DAT.LOG2`, `.SAV`): it
+/// starts with `regf` as a hive does, and belongs with its hive, which replays it.
+pub fn is_transaction_log_name(name: &str) -> bool {
+    let n = name.to_uppercase();
+    n.contains(".LOG") || n.ends_with(".LOG1") || n.ends_with(".LOG2") || n.ends_with(".SAV")
+}
+
+/// The names a hive goes by: `SYSTEM`, `SOFTWARE`, `NTUSER.DAT`, anything `.HVE`.
+pub(crate) fn is_standard_hive_name(name: &str) -> bool {
+    let filename = name.to_uppercase();
+    // `ntuser.ini`, `ntuser.pol` and the transaction files of the kernel (`.blf`,
+    // `.regtrans-ms`) sit beside the hive and are not one
+    if [".INI", ".POL", ".BLF", ".REGTRANS-MS"].iter().any(|e| filename.ends_with(e)) {
+        return false;
+    }
+    filename == "SYSTEM"
+        || filename == "SOFTWARE"
+        || filename == "SAM"
+        || filename == "SECURITY"
+        || filename == "DEFAULT"
+        || filename.ends_with("NTUSER.DAT")
+        || filename.ends_with("USRCLASS.DAT")
+        || filename.ends_with("AMCACHE.HVE")
+        || filename.ends_with(".HVE")
+        || filename.contains("NTUSER")
+        || filename.contains("USRCLASS")
+}
+
+/// Is this name settled for the registry family without opening the file: a hive's name, or
+/// a transaction log's (never parsed on its own)?
+pub fn is_hive_or_log_name(name: &str) -> bool {
+    is_transaction_log_name(name) || is_standard_hive_name(name)
 }
 
 /// Reads the computer name stored in a SYSTEM hive, if any
@@ -844,69 +891,49 @@ pub fn parse_registry_file_with_defaults(
     Ok(events)
 }
 
-/// Recursively scans a directory for Windows Registry hive files
+/// Scans a directory for Windows Registry hive files, sorted. Links to folders are followed
+/// once each and cannot loop (`utils::walk_tree`).
 pub fn find_registry_files(target: &Path) -> Vec<String> {
-    let mut reg_files = vec![];
-
     if target.is_file() {
-        if is_likely_registry_file(target) {
-            reg_files.push(target.to_string_lossy().to_string());
-        }
-    } else if target.is_dir() {
-        if let Ok(entries) = fs::read_dir(target) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    reg_files.extend(find_registry_files(&path));
-                } else if is_likely_registry_file(&path) {
-                    reg_files.push(path.to_string_lossy().to_string());
-                }
-            }
-        }
+        return if is_likely_registry_file(target) { vec![target.to_string_lossy().to_string()] } else { Vec::new() };
     }
+    if target.is_dir() {
+        return registry_files_in(&crate::parsers::scope::Listing::of(target, None));
+    }
+    Vec::new()
+}
 
-    reg_files
+/// The hives of a folder already walked: by name, or by their first bytes when the name says
+/// nothing. Transaction logs are left to their hives.
+pub fn registry_files_in(listing: &crate::parsers::scope::Listing) -> Vec<String> {
+    listing
+        .files
+        .iter()
+        .filter(|f| {
+            let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            !is_transaction_log_name(&name) && (is_standard_hive_name(&name) || listing.sniffed(f) == Some(crate::utils::Sniffed::Hive))
+        })
+        .map(|f| f.to_string_lossy().to_string())
+        .collect()
 }
 
 /// Quick check if a file might be a Windows Registry hive by name or header signature
 fn is_likely_registry_file(path: &Path) -> bool {
     let filename = match path.file_name() {
-        Some(name) => name.to_string_lossy().to_uppercase(),
+        Some(name) => name.to_string_lossy().to_string(),
         None => return false,
     };
 
     // Ignore known transaction logs and backup files
-    if filename.contains(".LOG") || filename.ends_with(".LOG1") || filename.ends_with(".LOG2") || filename.ends_with(".SAV") {
+    if is_transaction_log_name(&filename) {
         return false;
     }
-
-    // Check standard registry hive names
-    let is_standard = filename == "SYSTEM"
-        || filename == "SOFTWARE"
-        || filename == "SAM"
-        || filename == "SECURITY"
-        || filename == "DEFAULT"
-        || filename.ends_with("NTUSER.DAT")
-        || filename.ends_with("USRCLASS.DAT")
-        || filename.ends_with("AMCACHE.HVE")
-        || filename.ends_with(".HVE")
-        || filename.contains("NTUSER")
-        || filename.contains("USRCLASS");
-
-    if is_standard {
+    if is_standard_hive_name(&filename) {
         return true;
     }
 
     // Fallback: Check magic bytes if file can be opened and read
-    if let Ok(mut file) = fs::File::open(path) {
-        use std::io::Read;
-        let mut header = [0u8; 4];
-        if file.read_exact(&mut header).is_ok() && &header == b"regf" {
-            return true;
-        }
-    }
-
-    false
+    crate::utils::sniff_file(path) == Some(crate::utils::Sniffed::Hive)
 }
 
 /// Processes a Registry target (single file or recursive directory) and returns extracted events
@@ -921,27 +948,40 @@ pub fn process_registry_target_with_hint(
     silent: bool,
     hint: Option<&str>,
 ) -> Result<Vec<Event>, Box<dyn Error>> {
-    let mut all_events = Vec::new();
-
     if target.is_dir() {
+        return process_registry_listing(&crate::parsers::scope::Listing::of(target, hint), silent);
+    }
+    let mut all_events = Vec::new();
+    if target.is_file() {
+        all_events = parse_registry_file_with_defaults(target, silent, hint)?;
+        crate::utils::stamp_source_file(&mut all_events, &crate::utils::source_file_name(target, target));
+    }
+    Ok(all_events)
+}
+
+/// [`process_registry_target_with_hint`] on a folder already walked.
+pub fn process_registry_listing(listing: &crate::parsers::scope::Listing, silent: bool) -> Result<Vec<Event>, Box<dyn Error>> {
+    let target = listing.root.as_path();
+    let mut all_events = Vec::new();
+    {
         log_message(silent, &format!("Scanning directory for Registry hives: {}", target.display()));
-        let reg_files = find_registry_files(target);
+        let reg_files = registry_files_in(listing);
         log_message(silent, &format!("Found {} Registry hive files", reg_files.len()));
 
         if reg_files.is_empty() {
             return Ok(all_events);
         }
 
-        // The SYSTEM hive is the only one that knows the computer name: resolve it first so the
-        // events of NTUSER.DAT / SOFTWARE / Amcache collected alongside are attributed to the host.
-        let default_computer = reg_files
-            .iter()
-            .filter(|f| is_system_hive_name(Path::new(f)))
-            .find_map(|f| detect_computer_name(Path::new(f)))
-            .or_else(|| hint.map(|h| h.to_string()));
-        if let Some(ref name) = default_computer {
-            log_message(silent, &format!("🖥️ Computer name for hives in this target: {}", name));
+        // The SYSTEM hive is the only one that knows the computer name: the events of
+        // NTUSER.DAT / SOFTWARE / Amcache take the name of the nearest SYSTEM hive above them
+        // in the tree (`scope`), so two hosts in one folder keep their own; the name learnt
+        // from the package is used when the tree holds no SYSTEM hive.
+        let hosts = listing.windows_hosts();
+        let has_name = hosts.summary() != "Unknown";
+        if has_name {
+            log_message(silent, &format!("🖥️ Computer name for hives in this target: {}", hosts.summary()));
         }
+        let default_for = |path: &Path| -> Option<&str> { hosts.named(path).or(listing.hint.as_deref()) };
 
         let pb = ProgressBar::new(reg_files.len() as u64);
         pb.set_style(
@@ -958,12 +998,13 @@ pub fn process_registry_target_with_hint(
             log_message(silent, &format!("Memory budget: {} hives parsed in {} waves", reg_files.len(), waves.len()));
         }
         for wave in waves {
-            let processed: Vec<Vec<Event>> = reg_files[wave]
+            let files = &reg_files[wave];
+            let processed: Vec<Vec<Event>> = crate::threads::on_idle_cores(|| files
                 .par_iter()
                 .filter_map(|file| {
                     let path = Path::new(file);
                     log_message(silent, &format!("Processing Registry hive: {}", path.display()));
-                    let res = match parse_registry_file_with_defaults(path, silent, default_computer.as_deref()) {
+                    let res = match parse_registry_file_with_defaults(path, silent, default_for(path)) {
                         Ok(mut events) => {
                             crate::utils::stamp_source_file(&mut events, &crate::utils::source_file_name(target, path));
                             Some(events)
@@ -976,14 +1017,11 @@ pub fn process_registry_target_with_hint(
                     pb.inc(1);
                     res
                 })
-                .collect();
+                .collect());
             all_events.extend(processed.into_iter().flatten());
         }
 
         pb.finish_and_clear();
-    } else if target.is_file() {
-        all_events = parse_registry_file_with_defaults(target, silent, hint)?;
-        crate::utils::stamp_source_file(&mut all_events, &crate::utils::source_file_name(target, target));
     }
 
     Ok(all_events)
@@ -1023,4 +1061,45 @@ fn print_registry_statistics(file_path: &Path, events: &[Event], silent: bool) {
         unique_users.len(),
         unique_artifacts
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_user_of_a_staged_hive_is_the_whole_name_before_the_hive_s() {
+        let user = |p: &str| infer_user_from_path(Path::new(p));
+        // as a hive staged out of an image is named: <user>_NTUSER.DAT
+        assert_eq!(user("/stage/live/svc_backup_NTUSER.DAT").as_deref(), Some("svc_backup"));
+        assert_eq!(user("/stage/live/anne-marie_NTUSER.DAT").as_deref(), Some("anne-marie"));
+        assert_eq!(user("/stage/live/c_NTUSER.DAT").as_deref(), Some("c"));
+        assert_eq!(user("/stage/live/e_UsrClass.dat").as_deref(), Some("e"));
+        assert_eq!(user("/stage/live/administrator.DEV-SRV01_UsrClass.dat").as_deref(), Some("administrator.DEV-SRV01"));
+        assert_eq!(user("/stage/live/john.doe_ntuser.dat").as_deref(), Some("john.doe"));
+        assert_eq!(user("/triage/anita-NTUSER.DAT").as_deref(), Some("anita"));
+        assert_eq!(user("/triage/NTUSER_bob.DAT").as_deref(), Some("bob"));
+        // in its own folder
+        assert_eq!(user(r"C:\Users\john\NTUSER.DAT").as_deref(), Some("john"));
+        assert_eq!(user("/x/C/Users/svc_sql/AppData/Local/Microsoft/Windows/UsrClass.dat").as_deref(), Some("svc_sql"));
+        assert_eq!(user("/x/Users/NTUSER.DAT"), None);
+        // not a user hive
+        assert_eq!(user("/x/config/SOFTWARE"), None);
+        assert_eq!(user("/x/_NTUSER.DAT"), None);
+    }
+
+    #[test]
+    fn hives_are_found_by_name_or_first_bytes_and_logs_are_left_to_their_hive() {
+        let root = std::env::temp_dir().join(format!("caarea_reg_find_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        for (name, bytes) in [("b/SOFTWARE", &b"regf...."[..]), ("b/SOFTWARE.LOG1", b"regf...."), ("b/NTUSER.DAT.LOG2", b"regf...."), ("a_hive_under_another_name.bin", b"regf\x01\0\0\0"), ("notes.txt", b"regular file"), ("empty", b"")] {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        let found: Vec<String> = find_registry_files(&root).iter().map(|f| crate::utils::source_file_name(&root, Path::new(f))).collect();
+        assert_eq!(found, vec!["a_hive_under_another_name.bin", "b/SOFTWARE"]);
+        assert!(is_transaction_log_name("SYSTEM.LOG1") && is_transaction_log_name("ntuser.dat.LOG2") && is_transaction_log_name("SAM.sav"));
+        assert!(!is_transaction_log_name("SYSTEM") && !is_transaction_log_name("NTUSER.DAT"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -72,36 +72,22 @@ pub fn is_script_request(uri: &str) -> bool {
     SCRIPT_EXTENSIONS.iter().any(|ext| path.ends_with(ext) || path.contains(&format!("{}/", ext)))
 }
 
-/// Parses web server access logs (Apache, Nginx, GlassFish/Tomcat) for dynamic script
-/// execution, command injection payloads and POST requests.
-pub fn parse_web_access_log(file_path: &Path, computer_name: &str, tz: &HostTimezone) -> Vec<Event> {
-    let mut events = Vec::new();
-    let file = match File::open(file_path) {
-        Ok(f) => f,
-        Err(_) => return events,
-    };
+/// One line of an access log in the Common or Combined Log Format, as a row or not:
+/// `10.240.240.86 - - [23/Sep/2026:15:51:56 +0000] "POST /rlif.jsp HTTP/1.1" 200 4096 "..." "..."`
+pub struct AccessLog {
+    re: Regex,
+}
 
-    // Common / Combined Log Format:
-    // 10.240.240.86 - - [23/Sep/2026:15:51:56 +0000] "POST /rlif.jsp HTTP/1.1" 200 4096 "..." "..."
-    let log_re = match Regex::new(
-        r#"^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"([A-Z]+)\s+([^ "]+)(?:\s+HTTP/[0-9.]+)?"\s+(\d{3})"#,
-    ) {
-        Ok(r) => r,
-        Err(_) => return events,
-    };
+impl AccessLog {
+    pub fn new() -> Option<AccessLog> {
+        Regex::new(r#"^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"([A-Z]+)\s+([^ "]+)(?:\s+HTTP/[0-9.]+)?"\s+(\d{3})"#).ok().map(|re| AccessLog { re })
+    }
 
-    let reader = BufReader::new(file);
-
-    for line_res in reader.lines() {
-        let line = match line_res {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-
-        let caps = match log_re.captures(&line) {
-            Some(c) => c,
-            None => continue,
-        };
+    /// The row a line gives: a request for a server-side script, one that carries a command,
+    /// or a POST. `None` for any other request and for a line that is not a request. A time
+    /// with a zone (`+0200`) is taken as written; one without is the host's wall clock (`tz`).
+    pub fn event(&self, line: &str, computer_name: &str, tz: &HostTimezone) -> Option<Event> {
+        let caps = self.re.captures(line)?;
         let client_ip = caps[1].to_string();
         let auth_user = &caps[2];
         let raw_date = &caps[3];
@@ -114,7 +100,7 @@ pub fn parse_web_access_log(file_path: &Path, computer_name: &str, tz: &HostTime
         let is_post = method == "POST";
 
         if !(is_script || has_payload || is_post) {
-            continue;
+            return None;
         }
 
         // "23/Sep/2026:15:51:56 +0000" (zone honoured) or without zone (host wall-clock time)
@@ -122,7 +108,7 @@ pub fn parse_web_access_log(file_path: &Path, computer_name: &str, tz: &HostTime
             Ok(dt) => iso_utc(&dt.with_timezone(&Utc)),
             Err(_) => match NaiveDateTime::parse_from_str(raw_date, "%d/%b/%Y:%H:%M:%S") {
                 Ok(ndt) => iso_utc(&tz.local_to_utc(ndt)),
-                Err(_) => continue,
+                Err(_) => return None,
             },
         };
 
@@ -135,7 +121,7 @@ pub fn parse_web_access_log(file_path: &Path, computer_name: &str, tz: &HostTime
             "linux:web:http_post"
         };
 
-        events.push(Event {
+        Some(Event {
             source_file: String::new(),
             timestamp: iso_ts,
             computer: computer_name.to_string(),
@@ -148,7 +134,28 @@ pub fn parse_web_access_log(file_path: &Path, computer_name: &str, tz: &HostTime
             commandline: Some(format!("{} {} (Status: {}, Client: {})", method, uri, status_code, client_ip)),
             parentprocessname: "httpd/nginx".to_string(),
             meta: None,
-        });
+        })
+    }
+}
+
+/// Parses web server access logs (Apache, Nginx, GlassFish/Tomcat) for dynamic script
+/// execution, command injection payloads and POST requests.
+pub fn parse_web_access_log(file_path: &Path, computer_name: &str, tz: &HostTimezone) -> Vec<Event> {
+    let mut events = Vec::new();
+    let file = match File::open(file_path) {
+        Ok(f) => f,
+        Err(_) => return events,
+    };
+    let Some(log) = AccessLog::new() else { return events };
+
+    let reader = BufReader::new(file);
+
+    for line_res in reader.lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => continue,
+        };
+        events.extend(log.event(&line, computer_name, tz));
     }
 
     events

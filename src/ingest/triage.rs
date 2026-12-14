@@ -64,7 +64,8 @@ fn is_velociraptor_path(path: &str) -> bool {
     lower.contains("/velociraptor/")
 }
 
-/// Tables the Cortex XDR online triage writes as `<name>/<file>.csv`. They
+/// Tables the Cortex XDR online triage writes as `<name>/<name>[_<os>].csv`
+/// (`netstat/netstat.csv`, `process_listing/process_listing_linux.csv`). They
 /// are what tells one of its packages from any other zip of folders when it
 /// brought no raw files along.
 const CORTEX_ONLINE_TABLES: &[&str] = &[
@@ -72,35 +73,52 @@ const CORTEX_ONLINE_TABLES: &[&str] = &[
     "auditd", "sudo_log", "syslog", "lastb", "known_hosts", "authorized_keys", "modinfo", "ufw", "etc", "config",
 ];
 
+/// The folder and the file of an entry that is a file directly inside a
+/// folder at the top of the archive, which is how the package lays everything.
+fn folder_and_file(entry: &str) -> Option<(String, String)> {
+    let norm = entry.replace('\\', "/");
+    let mut parts = norm.trim_start_matches("./").split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(dir), Some(file), None) if !dir.is_empty() && !file.is_empty() => Some((dir.to_string(), file.to_string())),
+        _ => None,
+    }
+}
+
 /// `<collector>/<collector>_<32 hex>_<32 hex>.zip`: the raw files one
 /// collector of the Cortex XDR online triage brought, with their manifest.
 pub fn is_cortex_online_collector_zip(entry: &str) -> bool {
-    let norm = entry.replace('\\', "/");
-    let mut parts = norm.trim_start_matches("./").split('/');
-    let (Some(dir), Some(file), None) = (parts.next(), parts.next(), parts.next()) else { return false };
-    let Some(rest) = file.strip_suffix(".zip").and_then(|f| f.strip_prefix(dir)) else { return false };
+    let Some((dir, file)) = folder_and_file(entry) else { return false };
+    let Some(rest) = file.strip_suffix(".zip").and_then(|f| f.strip_prefix(dir.as_str())) else { return false };
     let ids: Vec<&str> = rest.split('_').collect();
     // "", <investigation id>, <collection id>
     ids.len() == 3 && ids[0].is_empty() && ids[1..].iter().all(|i| i.len() == 32 && i.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// A table of the Cortex XDR online triage: a `.csv` named after the folder
+/// it is in, the folder being one of the collectors that write a table.
+pub fn is_cortex_online_table(entry: &str) -> bool {
+    let Some((dir, file)) = folder_and_file(entry) else { return false };
+    file.ends_with(".csv") && file.starts_with(dir.as_str()) && CORTEX_ONLINE_TABLES.contains(&dir.as_str())
+}
+
 /// The package Cortex XDR offers for download after an online triage: one
 /// folder per collector at the top, holding either a table (`.csv`) or the
 /// collector's raw files in a zip named after it.
+///
+/// Collectors are counted, not files: five spreadsheets in one `config/`
+/// folder are not five collectors. A zip named as a collector's (two 32-digit
+/// identifiers) is nearly proof by itself; tables alone say it only when five
+/// collectors wrote one and the archive is nothing but folders of files, as
+/// the package is.
 pub fn is_cortex_online_layout(entries: &[String]) -> bool {
-    let collectors = entries.iter().filter(|n| is_cortex_online_collector_zip(n)).count();
-    let tables = entries
-        .iter()
-        .filter(|n| {
-            let norm = n.replace('\\', "/");
-            let mut parts = norm.trim_start_matches("./").split('/');
-            match (parts.next(), parts.next(), parts.next()) {
-                (Some(dir), Some(file), None) => file.ends_with(".csv") && CORTEX_ONLINE_TABLES.contains(&dir),
-                _ => false,
-            }
-        })
-        .count();
-    collectors >= 2 || (collectors >= 1 && tables >= 2) || tables >= 5
+    use std::collections::HashSet;
+    let folder = |e: &String| folder_and_file(e).map(|(dir, _)| dir);
+    let collectors: HashSet<String> = entries.iter().filter(|n| is_cortex_online_collector_zip(n)).filter_map(folder).collect();
+    let tables: HashSet<String> = entries.iter().filter(|n| is_cortex_online_table(n)).filter_map(folder).collect();
+    if collectors.len() >= 2 || (!collectors.is_empty() && tables.len() >= 2) {
+        return true;
+    }
+    tables.len() >= 5 && entries.iter().filter(|e| !e.ends_with('/') && !e.ends_with('\\')).all(|e| folder_and_file(e).is_some())
 }
 
 /// Detects what kind of triage package an archive is, based on its entry names and path
@@ -236,19 +254,45 @@ pub fn extract_triage_hostname(archive_path: &str, kind: TriageType) -> Option<S
             }
             None
         }
-        TriageType::Kape | TriageType::CyLROrLive | TriageType::Generic => {
-            // Typical: <hostname>_<YYYYMMDD>_<HHMMSS>.zip
-            let (head, tail) = stem.split_once('_')?;
-            
-            
-            let tail_starts_with_digits = tail.chars().take(4).all(|c| c.is_ascii_digit());
-            if tail_starts_with_digits && !head.is_empty() {
-                Some(head.to_string())
-            } else {
-                None
+        TriageType::Kape | TriageType::CyLROrLive => {
+            // KAPE names its container `<YYYY-MM-DD>T<HHMMSS>_<base name>`, and the base
+            // name is the machine's when `%m` is asked for
+            if kind == TriageType::Kape {
+                let b = stem.as_bytes();
+                let stamped = b.len() > 18
+                    && b[4] == b'-'
+                    && b[7] == b'-'
+                    && b[10] == b'T'
+                    && b[17] == b'_'
+                    && b[..17].iter().enumerate().all(|(i, c)| matches!(i, 4 | 7 | 10) || c.is_ascii_digit());
+                if stamped {
+                    return Some(stem[18..].to_string()).filter(|h| looks_like_hostname(h));
+                }
             }
+            // the usual script around either tool: <hostname>_<YYYYMMDD>[_<HHMMSS>]
+            if let Some((head, tail)) = stem.split_once('_') {
+                let date = tail.len() >= 8 && tail.bytes().take(8).all(|c| c.is_ascii_digit()) && tail.as_bytes().get(8).is_none_or(|c| !c.is_ascii_alphanumeric());
+                return if date && looks_like_hostname(head) { Some(head.to_string()) } else { None };
+            }
+            // CyLR names its archive after the machine and nothing else
+            if kind == TriageType::CyLROrLive && looks_like_hostname(stem) {
+                return Some(stem.to_string());
+            }
+            None
         }
+        // an archive no triage tool is known in: its name was chosen by a person, and
+        // says nothing of a host (`triage_20260406.zip` is not the host "triage")
+        TriageType::Generic => None,
     }
+}
+
+/// A NetBIOS or DNS host name: letters, digits, dashes and dots, not all digits.
+fn looks_like_hostname(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.')
+        && s.bytes().any(|c| c.is_ascii_alphabetic())
+        && !s.starts_with(['-', '.'])
 }
 
 #[cfg(test)]
@@ -313,6 +357,20 @@ mod tests {
         assert!(!is_cortex_online_collector_zip(&format!("auth_logs/cron_files_{id}_{id}.zip")));
         assert!(!is_cortex_online_collector_zip("auth_logs/auth_logs_0123_4567.zip"));
         assert!(!is_cortex_online_collector_zip(&format!("a/auth_logs/auth_logs_{id}_{id}.zip")));
+        // five tables in one folder are one collector, not five; five folders of the
+        // known names holding other people's files are not tables; and a package is
+        // folders of files and nothing else
+        let one_folder: Vec<String> = (0..5).map(|i| format!("config/config_{i}.csv")).collect();
+        assert!(!is_cortex_online_layout(&one_folder));
+        assert_eq!(detect_triage_type("backup.zip", &one_folder), None);
+        let other_names: Vec<String> = ["config/app.csv", "etc/hosts.csv", "history/2025.csv", "env/prod.csv", "mount/a.csv"].iter().map(|s| s.to_string()).collect();
+        assert!(!is_cortex_online_layout(&other_names));
+        let five: Vec<String> = ["netstat/netstat.csv", "uname/uname.csv", "mount/mount.csv", "env/env.csv", "lsof/lsof_linux.csv"].iter().map(|s| s.to_string()).collect();
+        assert!(is_cortex_online_layout(&five));
+        let mut mixed = five.clone();
+        mixed.push("C/Windows/System32/config/SYSTEM".to_string());
+        assert!(!is_cortex_online_layout(&mixed), "tables beside a tree of files are somebody's archive");
+        assert!(is_cortex_online_table("process_listing/process_listing_linux.csv") && !is_cortex_online_table("config/app.csv") && !is_cortex_online_table("a/netstat/netstat.csv"));
         // a zip of somebody's spreadsheets is not one, nor one collector zip alone
         let other: Vec<String> = ["sales/2026.csv", "sales/2025.csv", "hr/people.csv", "it/assets.csv", "it/users.csv"].iter().map(|s| s.to_string()).collect();
         assert!(!is_cortex_online_layout(&other));
@@ -333,5 +391,22 @@ mod tests {
 
         let host = extract_triage_hostname("uac-ubuntuhost-linux-20260406120000.tar.gz", TriageType::Uac);
         assert_eq!(host, Some("ubuntuhost".to_string()));
+    }
+
+    #[test]
+    fn a_host_is_read_only_from_a_name_a_tool_writes() {
+        // an archive of no known tool: its name is a person's
+        for name in ["triage_20260406.zip", "evidence_2026.zip", "WS07_20260406_183000.zip", "case-12.zip"] {
+            assert_eq!(extract_triage_hostname(name, TriageType::Generic), None, "{}", name);
+        }
+        // KAPE's own stamp before the base name, and the script's date after the host
+        assert_eq!(extract_triage_hostname("2026-04-06T183000_WS07.zip", TriageType::Kape).as_deref(), Some("WS07"));
+        assert_eq!(extract_triage_hostname("WS07_20260406_183000.zip", TriageType::Kape).as_deref(), Some("WS07"));
+        assert_eq!(extract_triage_hostname("WS07_20260406.zip", TriageType::CyLROrLive).as_deref(), Some("WS07"));
+        assert_eq!(extract_triage_hostname("WS07.zip", TriageType::CyLROrLive).as_deref(), Some("WS07"));
+        // not a date, not a host
+        assert_eq!(extract_triage_hostname("kape_2026.zip", TriageType::Kape), None);
+        assert_eq!(extract_triage_hostname("my files_20260406.zip", TriageType::Kape), None);
+        assert_eq!(extract_triage_hostname("output.zip", TriageType::Kape), None);
     }
 }

@@ -11,7 +11,7 @@ Timestamps are UTC with a fixed width (`YYYY-MM-DDTHH:MM:SS.ffffffZ`), so sortin
 | # | masstin | caarea | Meaning |
 | ---: | :--- | :--- | :--- |
 | 1 | `time_created` | `timestamp` | When it happened, UTC |
-| 2 | `dst_computer` | `computer` | Host name (from the event, the SYSTEM hive, the UAC hostname file or the package name) |
+| 2 | `dst_computer` | `computer` | Host name (from the event, the SYSTEM hive, the event logs of a tree with no SYSTEM hive, the UAC hostname file or the package name) |
 | 3 | `event_type` | `artifact` | Where the row comes from: `evtx:4688`, `evtx:sysmon:1`, `registry:bam`, `prefetch`, `linux:audit:execve`, ... Rows that were not read from the live evidence carry an extra segment and the detail in brackets: `evtx:4688:vss [2026-09-04T08:12:53Z]` (only in that shadow copy), `registry:bam:deleted` (recovered from a freed hive cell), `evtx:4688:carved [@0x1c3f80000]` (carved from raw bytes at that offset) |
 | 4 | `event_id` | `event_id` | Windows event id, 0 otherwise |
 | 5 | `logon_type` | `state` | How the row was obtained, the segment of `artifact` on its own so it filters in one click: `live`, `vss`, `deleted` (a freed hive cell, an unused `$MFT` record), `txlog` (an old transaction-log entry), `carved`, `carved:deleted` |

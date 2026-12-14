@@ -20,6 +20,58 @@ pub fn create_timeline(mut events: Vec<Event>, mut registry: Vec<Event>) -> Vec<
     events
 }
 
+/// One host under two names is one host: a fully qualified name (`DEV-DC01.dev.corp.test`,
+/// as the event logs of a domain member write it) is folded into the short name
+/// (`DEV-DC01`, as the registry writes it) when both are in the run and the first label is
+/// the short name, whatever the case. The short name is written as the evidence writes it;
+/// of several casings, the one with most rows (then the first in order), and the rows of the
+/// other casings go under it too: `ws01` and `WS01` are one machine. Only the `computer` of
+/// a row changes.
+///
+/// Nothing else is folded: not a name that is only there in full (no short form to take), not
+/// an IP address, not two names that only look alike, not an earlier name of the machine.
+/// Gives what was folded, in order: the full name, the short one, the rows changed.
+pub fn fold_host_names(events: &mut [Event]) -> Vec<(String, String, usize)> {
+    use std::collections::BTreeMap;
+    let mut rows_of: BTreeMap<&str, usize> = BTreeMap::new();
+    for e in events.iter() {
+        *rows_of.entry(e.computer.as_str()).or_default() += 1;
+    }
+    // the short names of the run by their lower-case form: the casing with most rows
+    let mut short: BTreeMap<String, (&str, usize)> = BTreeMap::new();
+    for (&name, &rows) in rows_of.iter().filter(|(n, _)| !n.is_empty() && !n.contains('.')) {
+        let best = short.entry(name.to_lowercase()).or_insert((name, rows));
+        if rows > best.1 {
+            *best = (name, rows);
+        }
+    }
+    let mut folded: Vec<(String, String, usize)> = Vec::new();
+    for (&name, &rows) in rows_of.iter() {
+        let Some((label, _)) = name.split_once('.') else { continue };
+        if name.parse::<std::net::IpAddr>().is_ok() {
+            continue;
+        }
+        if let Some((to, _)) = short.get(&label.to_lowercase()) {
+            folded.push((name.to_string(), to.to_string(), rows));
+        }
+    }
+    // the short name written with other capitals: a host name does not tell them apart
+    for (&name, &rows) in rows_of.iter().filter(|(n, _)| !n.is_empty() && !n.contains('.')) {
+        if let Some((to, _)) = short.get(&name.to_lowercase()).filter(|(to, _)| *to != name) {
+            folded.push((name.to_string(), to.to_string(), rows));
+        }
+    }
+    if !folded.is_empty() {
+        let to: std::collections::HashMap<&str, &str> = folded.iter().map(|(from, to, _)| (from.as_str(), to.as_str())).collect();
+        for e in events.iter_mut() {
+            if let Some(short) = to.get(e.computer.as_str()) {
+                e.computer = short.to_string();
+            }
+        }
+    }
+    folded
+}
+
 /// Header of the timeline: fourteen event columns in the verticals of masstin's timeline
 /// (the same kind of value in the same position: time, host, event type, id, how the row was
 /// obtained, who it ran as, the image, its parent, who ran it, the process id, the command
@@ -71,8 +123,25 @@ pub fn event_csv(event: &Event) -> String {
 /// Exports the timeline to a CSV file: the fourteen event columns, then the tail of each row.
 /// `tails` lines up with `events`; where it is shorter (no hunt) the tail is empty.
 pub fn export_timeline(events: &[Event], tails: &[Tail], output_file: &str, silent: bool) -> std::io::Result<()> {
-    let file = File::create(output_file)?;
-    let mut writer = BufWriter::new(file);
+    // written beside it and put in its place when whole: a run that is stopped, or a disk
+    // that fills, leaves the timeline that was there as it was, never half of a new one
+    let writing = format!("{}.writing", output_file);
+    let done = (|| -> std::io::Result<()> {
+        let mut writer = BufWriter::new(File::create(&writing)?);
+        write_rows(&mut writer, events, tails)?;
+        writer.flush()?;
+        drop(writer);
+        std::fs::rename(&writing, output_file)
+    })();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&writing);
+    }
+    done?;
+    log_message(silent, &format!("✅ Timeline successfully saved to: {}", output_file));
+    Ok(())
+}
+
+fn write_rows(writer: &mut impl Write, events: &[Event], tails: &[Tail]) -> std::io::Result<()> {
 
     writeln!(writer, "{}", HEADER)?;
 
@@ -83,14 +152,76 @@ pub fn export_timeline(events: &[Event], tails: &[Tail], output_file: &str, sile
         writeln!(writer, "{}{}", event_csv(event), tail)?;
     }
 
-    log_message(silent, &format!("✅ Timeline successfully saved to: {}", output_file));
-
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn on(computer: &str) -> Event {
+        Event {
+            source_file: "export/logs/Security.evtx".to_string(),
+            timestamp: "2026-10-28T20:20:00.000000Z".to_string(),
+            computer: computer.to_string(),
+            artifact: "evtx:4688".to_string(),
+            event_id: 4688,
+            pid: 4321,
+            subject_username: "DEV-DC01.dev.leoncorp.test\\admin".to_string(),
+            target_username: "DEV\\svc".to_string(),
+            processname: "C:\\Windows\\System32\\cmd.exe".to_string(),
+            commandline: Some("cmd.exe /c ping DEV-DC01.dev.leoncorp.test".to_string()),
+            parentprocessname: "explorer.exe".to_string(),
+            meta: None,
+        }
+    }
+
+    #[test]
+    fn a_full_host_name_is_folded_into_the_short_one_when_both_are_there() {
+        let mut events: Vec<Event> = ["DEV-DC01", "DEV-DC01.dev.leoncorp.test", "DEV-DC01.dev.leoncorp.test", "dev-dc01.DEV.leoncorp.test", "DEV-SRV01.dev.leoncorp.test", "WIN-9NNLCJ81NUL"].into_iter().map(on).collect();
+        let before = events.clone();
+        let folded = fold_host_names(&mut events);
+        assert_eq!(folded, vec![("DEV-DC01.dev.leoncorp.test".to_string(), "DEV-DC01".to_string(), 2), ("dev-dc01.DEV.leoncorp.test".to_string(), "DEV-DC01".to_string(), 1)]);
+        let hosts: Vec<&str> = events.iter().map(|e| e.computer.as_str()).collect();
+        // the name that is only there in full keeps it, and so does the earlier name of the machine
+        assert_eq!(hosts, ["DEV-DC01", "DEV-DC01", "DEV-DC01", "DEV-DC01", "DEV-SRV01.dev.leoncorp.test", "WIN-9NNLCJ81NUL"]);
+        // the computer alone changes: no other column, though the full name is in two of them
+        for (was, is) in before.iter().zip(&events) {
+            assert_eq!(Event { computer: String::new(), ..was.clone() }, Event { computer: String::new(), ..is.clone() });
+        }
+        // nothing to fold: nothing said, nothing changed
+        let mut again = events.clone();
+        assert!(fold_host_names(&mut again).is_empty());
+        assert_eq!(again, events);
+    }
+
+    #[test]
+    fn names_that_only_look_alike_and_addresses_are_not_folded() {
+        let names = [
+            "WS1", "WS10.corp.test", "WS1-OLD.corp.test", "XWS1.corp.test", // alike, not the same label
+            "10", "10.0.0.5", "fe80::1", "192.168.1.20", // an address is not a name with a domain
+            "rf-1a182f1b960-dev-srv01", "DEV-SRV01.dev.leoncorp.test", // an earlier name of the machine
+            "web01.corp.test", "web01.corp", // two full names, no short one
+            "Unknown", "", ".corp.test",
+        ];
+        let mut events: Vec<Event> = names.into_iter().map(on).collect();
+        assert!(fold_host_names(&mut events).is_empty());
+        assert_eq!(events.iter().map(|e| e.computer.as_str()).collect::<Vec<_>>(), names);
+    }
+
+    #[test]
+    fn the_short_name_is_written_as_most_rows_write_it() {
+        let mut events: Vec<Event> = ["ws01", "WS01", "WS01", "Ws01.corp.test"].into_iter().map(on).collect();
+        assert_eq!(fold_host_names(&mut events), vec![("Ws01.corp.test".to_string(), "WS01".to_string(), 1), ("ws01".to_string(), "WS01".to_string(), 1)]);
+        // the other casing of the short name is the same machine
+        assert_eq!(events.iter().map(|e| e.computer.as_str()).collect::<Vec<_>>(), ["WS01", "WS01", "WS01", "WS01"]);
+        // with no full name in the run too
+        let mut two: Vec<Event> = ["srv", "SRV", "srv", "Unknown"].into_iter().map(on).collect();
+        assert_eq!(fold_host_names(&mut two), vec![("SRV".to_string(), "srv".to_string(), 1)]);
+        // as many rows each: the first in order, the same on every run
+        let mut tie: Vec<Event> = ["ws01", "WS01", "ws01.corp.test"].into_iter().map(on).collect();
+        assert_eq!(fold_host_names(&mut tie)[0].1, "WS01");
+    }
 
     #[test]
     fn test_header_and_row_have_nineteen_columns_in_masstins_verticals() {

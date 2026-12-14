@@ -9,8 +9,8 @@
 //! XFS has no equivalent of the ext4 journal recovery: its log holds operations, not block
 //! copies, so nothing deleted comes back from here (`--carve` still reads the raw bytes).
 
-use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
+use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -18,13 +18,13 @@ use fs_core::BlockRead;
 use fs_xfs::inode::Inode;
 use fs_xfs::Filesystem;
 
-use super::linux_image::{dest_for, wanted, write_file, EXACT_FILES, MAX_DEPTH, MAX_FILE_BYTES, WALK_DIRS};
+use super::linux_image::{forget_lifetime, set_mtime, write_file, Copied, EntryKind, ReadSeek, VolumeFs};
 
 /// Magic of an XFS superblock, at byte 0 of the volume.
 pub const XFS_MAGIC: &[u8; 4] = b"XFSB";
 
 /// Does an XFS superblock sit at `offset`?
-pub fn verify_xfs_superblock<R: Read + Seek>(reader: &mut R, offset: u64) -> bool {
+pub fn verify_xfs_superblock<R: Read + Seek + ?Sized>(reader: &mut R, offset: u64) -> bool {
     if reader.seek(SeekFrom::Start(offset)).is_err() {
         return false;
     }
@@ -33,21 +33,22 @@ pub fn verify_xfs_superblock<R: Read + Seek>(reader: &mut R, offset: u64) -> boo
 }
 
 /// Reader bridge: the driver owns an `Arc<dyn BlockRead>`, our reader is borrowed. The
-/// `Filesystem` never outlives the borrow (it is dropped inside `extract_partition`), and
+/// `Filesystem` never outlives the borrow ([`XfsVolume`] carries it in its type), and
 /// nothing else touches the reader meanwhile; the mutex serialises the driver's reads.
-struct BorrowedBlock<R: Read + Seek> {
-    reader: Mutex<*mut R>,
+struct BorrowedBlock {
+    reader: Mutex<*mut (dyn ReadSeek + 'static)>,
     offset: u64,
     size: u64,
 }
 
-unsafe impl<R: Read + Seek> Send for BorrowedBlock<R> {}
-unsafe impl<R: Read + Seek> Sync for BorrowedBlock<R> {}
+unsafe impl Send for BorrowedBlock {}
+unsafe impl Sync for BorrowedBlock {}
 
-impl<R: Read + Seek> BlockRead for BorrowedBlock<R> {
+impl BlockRead for BorrowedBlock {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_core::Result<()> {
-        let mut guard = self.reader.lock().map_err(|_| fs_core::Error::Io(std::io::Error::other("reader poisoned")))?;
-        let reader = unsafe { &mut **guard };
+        let guard = self.reader.lock().map_err(|_| fs_core::Error::Io(std::io::Error::other("reader poisoned")))?;
+        let ptr: *mut (dyn ReadSeek + 'static) = *guard;
+        let reader = unsafe { &mut *ptr };
         reader.seek(SeekFrom::Start(self.offset + offset)).map_err(fs_core::Error::Io)?;
         reader.read_exact(buf).map_err(fs_core::Error::Io)
     }
@@ -55,13 +56,6 @@ impl<R: Read + Seek> BlockRead for BorrowedBlock<R> {
     fn size_bytes(&self) -> u64 {
         self.size
     }
-}
-
-struct Copier<'a> {
-    fs: &'a Filesystem,
-    out: &'a Path,
-    count: usize,
-    seen: HashSet<String>,
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -88,9 +82,22 @@ fn resolve_link(dir: &str, target: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
-impl Copier<'_> {
+/// An XFS file system over a borrowed reader.
+pub(crate) struct XfsVolume<'a> {
+    fs: Filesystem,
+    _reader: PhantomData<&'a mut ()>,
+}
+
+impl<'a> XfsVolume<'a> {
+    pub(crate) fn open(reader: &'a mut dyn ReadSeek, offset: u64) -> Result<Self, String> {
+        let size = reader.seek(SeekFrom::End(0)).map(|end| end.saturating_sub(offset)).unwrap_or(u64::MAX);
+        let device: Arc<dyn BlockRead> = Arc::new(BorrowedBlock { reader: Mutex::new(forget_lifetime(reader)), offset, size });
+        let fs = Filesystem::mount(device).map_err(|e| format!("cannot mount XFS file system at {:#x}: {}", offset, e))?;
+        Ok(XfsVolume { fs, _reader: PhantomData })
+    }
+
     /// Inode of a path, with a symlink in the final component followed (bounded chain).
-    fn open(&self, path: &str, hops: usize) -> Option<(Inode, Vec<u8>)> {
+    fn open_path(&self, path: &str, hops: usize) -> Option<(Inode, Vec<u8>)> {
         if hops > 8 {
             return None;
         }
@@ -100,90 +107,72 @@ impl Copier<'_> {
             let target = self.fs.read_link(&inode, &raw).ok()?;
             let target = String::from_utf8_lossy(&target).to_string();
             let dir = path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/" } else { d }).unwrap_or("/");
-            return self.open(&resolve_link(dir, &target), hops + 1);
+            return self.open_path(&resolve_link(dir, &target), hops + 1);
         }
         Some((inode, raw))
     }
+}
 
-    fn copy_file(&mut self, linux_path: &str, max_bytes: u64) -> bool {
-        if !self.seen.insert(linux_path.to_string()) {
-            return false;
-        }
-        let Some((inode, raw)) = self.open(linux_path, 0) else { return false };
-        if !inode.is_regular_file() || inode.size > max_bytes {
-            return false;
-        }
-        let Ok(data) = self.fs.read_file(&inode, &raw) else { return false };
-        let dest = dest_for(self.out, linux_path);
-        if !write_file(&dest, &data) {
-            return false;
-        }
-        if let Some(t) = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(inode.mtime.sec.max(0) as u64)) {
-            let _ = std::fs::File::options().write(true).open(&dest).and_then(|f| f.set_modified(t));
-        }
-        self.count += 1;
-        true
-    }
-
-    fn walk(&mut self, dir: &str, depth: usize) {
-        if depth > MAX_DEPTH {
-            return;
-        }
-        let Some((inode, raw)) = self.open(dir, 0) else { return };
+impl VolumeFs for XfsVolume<'_> {
+    fn list(&mut self, path: &str) -> Option<Vec<(String, EntryKind)>> {
+        let (inode, raw) = self.open_path(path, 0)?;
         if !inode.is_dir() {
-            return;
+            return None;
         }
-        let Ok(entries) = self.fs.read_dir(&inode, &raw) else { return };
+        let entries = self.fs.read_dir(&inode, &raw).ok()?;
+        let mut out = Vec::new();
         for e in entries {
             let name = String::from_utf8_lossy(&e.name).to_string();
             if name == "." || name == ".." {
                 continue;
             }
-            let path = join(dir, &name);
-            // a symlinked directory is not followed (loops, usr-merge)
-            let is_link = self.fs.lookup_path(&path).map(|i| i.is_symlink()).unwrap_or(false);
-            let Some((child, _)) = self.open(&path, 0) else { continue };
-            if child.is_dir() {
-                if !is_link {
-                    self.walk(&path, depth + 1);
-                }
-            } else if child.is_regular_file() && wanted(&path, &name) {
-                let limit = if path.starts_with("/tmp") || path.starts_with("/var/tmp") || path.starts_with("/dev/shm") { 4 << 20 } else { MAX_FILE_BYTES };
-                self.copy_file(&path, limit);
-            }
+            let kind = match self.fs.lookup_path(&join(path, &name)) {
+                Ok(i) if i.is_symlink() => EntryKind::Link,
+                Ok(i) if i.is_dir() => EntryKind::Dir,
+                Ok(i) if i.is_regular_file() => EntryKind::File,
+                _ => EntryKind::Other,
+            };
+            out.push((name, kind));
         }
+        out.sort();
+        Some(out)
     }
-}
 
-/// Copies the Linux artifacts of the XFS file system at `offset` into `output_dir`: the same
-/// files, the same tree and the same `etc/localtime.symlink` sidecar as the ext path.
-pub fn extract_partition<R: Read + Seek + 'static>(reader: &mut R, offset: u64, output_dir: &Path) -> Result<usize, String> {
-    let size = reader.seek(SeekFrom::End(0)).map(|end| end.saturating_sub(offset)).unwrap_or(u64::MAX);
-    let device: Arc<dyn BlockRead> = Arc::new(BorrowedBlock { reader: Mutex::new(reader as *mut R), offset, size });
-    let fs = Filesystem::mount(device).map_err(|e| format!("cannot mount XFS file system at {:#x}: {}", offset, e))?;
-    let _ = std::fs::create_dir_all(output_dir);
-    let mut c = Copier { fs: &fs, out: output_dir, count: 0, seen: HashSet::new() };
-    for path in EXACT_FILES {
-        c.copy_file(path, MAX_FILE_BYTES);
-    }
-    if let Ok(inode) = fs.lookup_path("/etc/localtime") {
-        if inode.is_symlink() {
-            if let Ok((inode, raw)) = fs.read_inode_raw(inode.ino) {
-                if let Ok(target) = fs.read_link(&inode, &raw) {
-                    if write_file(&dest_for(output_dir, "/etc/localtime.symlink"), &target) {
-                        c.count += 1;
-                    }
-                }
-            }
+    fn copy(&mut self, path: &str, dest: &Path, max_bytes: u64) -> Copied {
+        let Some((inode, raw)) = self.open_path(path, 0) else { return Copied::Absent };
+        if !inode.is_regular_file() {
+            return Copied::Absent;
         }
+        if inode.size > max_bytes {
+            return Copied::TooBig;
+        }
+        let data = match self.fs.read_file(&inode, &raw) {
+            Ok(d) => d,
+            Err(e) => return Copied::Failed(e.to_string()),
+        };
+        if let Err(e) = write_file(dest, &data) {
+            return Copied::Failed(e.to_string());
+        }
+        set_mtime(dest, inode.mtime.sec, 0);
+        Copied::Done
     }
-    for dir in WALK_DIRS {
-        c.walk(dir, 0);
+
+    fn read_small(&mut self, path: &str, max_bytes: u64) -> Option<Vec<u8>> {
+        let (inode, raw) = self.open_path(path, 0)?;
+        if !inode.is_regular_file() || inode.size > max_bytes {
+            return None;
+        }
+        self.fs.read_file(&inode, &raw).ok()
     }
-    let count = c.count;
-    drop(c);
-    drop(fs);
-    Ok(count)
+
+    fn link_target(&mut self, path: &str) -> Option<String> {
+        let inode = self.fs.lookup_path(path).ok()?;
+        if !inode.is_symlink() {
+            return None;
+        }
+        let (inode, raw) = self.fs.read_inode_raw(inode.ino).ok()?;
+        self.fs.read_link(&inode, &raw).ok().map(|t| String::from_utf8_lossy(&t).to_string())
+    }
 }
 
 #[cfg(test)]
