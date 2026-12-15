@@ -433,6 +433,28 @@ pub struct Proc {
     pub start: f64,
     /// When it ended, where a record of the exit exists.
     pub end: Option<f64>,
+    /// Its creator, when no row starts it: the one of `Host::ghosts` its row names.
+    pub ghost: Option<usize>,
+}
+
+/// A creator no row starts: it ran before the logs begin, or its start was not logged. It is
+/// known by what the rows of the processes it started say of it, its image and its PID.
+#[derive(Debug, Clone, Default)]
+pub struct Ghost {
+    /// The image, as the rows give it.
+    pub image: String,
+    /// Its PID, 0 when the rows do not give it.
+    pub pid: u32,
+    /// The processes it started, in the order they did.
+    pub children: Vec<usize>,
+}
+
+impl Ghost {
+    /// The name of its image, without the folders.
+    pub fn name(&self) -> &str {
+        let p = self.image.trim().trim_matches('"');
+        p.rsplit(['\\', '/']).next().unwrap_or(p)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -442,6 +464,8 @@ pub struct Host {
     pub significant: usize,
     pub candidate: usize,
     pub procs: Vec<Proc>,
+    /// Creators that have no row of their own.
+    pub ghosts: Vec<Ghost>,
     /// The tree was guessed from names: no process table came with the timeline.
     pub guessed: bool,
 }
@@ -975,11 +999,17 @@ impl Timeline {
             mine.candidate += h.candidate;
             mine.guessed |= h.guessed;
             mine.procs.reserve_exact(h.procs.len());
+            let ghost_base = mine.ghosts.len();
             for mut p in h.procs {
                 p.row += base_row;
                 p.parent = p.parent.map(|x| x + base);
+                p.ghost = p.ghost.map(|g| g + ghost_base);
                 p.children.iter_mut().for_each(|c| *c += base);
                 mine.procs.push(p);
+            }
+            for mut g in h.ghosts {
+                g.children.iter_mut().for_each(|c| *c += base);
+                mine.ghosts.push(g);
             }
             host_map.push(ix);
             proc_base.push(base);
@@ -1019,19 +1049,24 @@ impl Timeline {
             if is_process_start(&self.rows[row].artifact) {
                 let h = self.rows[row].host_ix as usize;
                 let start = self.rows[row].secs;
-                self.hosts[h].procs.push(Proc { row, parent: None, parent_exited: false, children: Vec::new(), start, end: None });
+                self.hosts[h].procs.push(Proc { row, parent: None, parent_exited: false, children: Vec::new(), start, end: None, ghost: None });
                 self.proc_of.push((row as u32, h as u32, self.hosts[h].procs.len() as u32 - 1));
                 starts.push(row);
             }
         }
         self.proc_of.shrink_to_fit();
         let mut links: Vec<(usize, usize, bool)> = Vec::new();
+        // the PID of the creator of a row, where the process table gives it
+        let mut creator_pid: HashMap<usize, u32> = HashMap::new();
         match table {
             Some(text) => {
                 for line in text.lines().skip(1) {
                     let mut it = line.split(',');
-                    let (Some(row), Some(parent), Some(state), _ppid, exit) = (it.next(), it.next(), it.next(), it.next(), it.next()) else { continue };
+                    let (Some(row), Some(parent), Some(state), ppid, exit) = (it.next(), it.next(), it.next(), it.next(), it.next()) else { continue };
                     let Ok(row) = row.parse::<usize>() else { continue };
+                    if let Some(pid) = ppid.and_then(|p| p.parse::<u32>().ok()).filter(|&p| p > 0) {
+                        creator_pid.insert(row, pid);
+                    }
                     if let (Some(exit), Some((h, p))) = (exit.filter(|e| !e.is_empty()), self.proc_of(row)) {
                         let end = secs_of(exit);
                         if end.is_finite() {
@@ -1069,6 +1104,72 @@ impl Timeline {
             self.hosts[h].procs[c].parent_exited = exited;
             self.hosts[h].procs[p].children.push(c);
         }
+        // a process whose row names a creator no row starts: the creator stands in the tree
+        // all the same, with every process that names it by the same image and PID. Without
+        // a PID each process has its own: two of one name need not be one. A PID is handed
+        // out again after a boot, and after the process that had it ends: a boot of the host
+        // between two processes, or a row that starts another process with that PID, and
+        // they are not put under one creator.
+        const BOOT_GRACE: f64 = 120.0;
+        let mut boots: Vec<Vec<f64>> = vec![Vec::new(); self.hosts.len()];
+        let mut handed: HashMap<(u32, u32), Vec<f64>> = HashMap::new();
+        for r in self.rows.iter().filter(|r| r.secs.is_finite()) {
+            let base = crate::provenance::artifact_base(&r.artifact);
+            let start = is_process_start(base);
+            let name = if start { base_name(&r.process) } else { String::new() };
+            if matches!(base, "evtx:4608" | "evtx:12" | "linux:utmp:boot") || name == "wininit.exe" || (name == "smss.exe" && base_name(&r.parent) != "smss.exe") {
+                // (the first processes of a boot are started seconds before its marker is
+                // written: the boot is taken to begin that much before it)
+                boots[r.host_ix as usize].push(r.secs - BOOT_GRACE);
+            }
+            if start && r.pid > 0 {
+                handed.entry((r.host_ix, r.pid)).or_default().push(r.secs);
+            }
+        }
+        boots.iter_mut().chain(handed.values_mut()).for_each(|times| times.sort_by(f64::total_cmp));
+        let between = |times: &[f64], after: f64, until: f64| times.partition_point(|&t| t <= after) < times.partition_point(|&t| t <= until);
+        for (h, host) in self.hosts.iter_mut().enumerate() {
+            // (image, PID) -> the creator of that name still taken as running, and the time
+            // of the last process put under it
+            let mut known: HashMap<(String, u32), (usize, f64)> = HashMap::new();
+            // in the order they started, whatever the order of the rows
+            let mut order: Vec<usize> = (0..host.procs.len()).collect();
+            order.sort_by(|&a, &b| host.procs[a].start.total_cmp(&host.procs[b].start).then(a.cmp(&b)));
+            for c in order {
+                let row = host.procs[c].row;
+                let image = self.rows[row].parent.trim();
+                if host.procs[c].parent.is_some() || image.is_empty() {
+                    continue;
+                }
+                let pid = creator_pid.get(&row).copied().unwrap_or(0);
+                let at = host.procs[c].start;
+                let key = (image.to_lowercase(), pid);
+                let same = known.get(&key).copied().filter(|&(_, last)| {
+                    pid > 0 && at.is_finite() && at >= last && !between(&boots[h], last, at) && !handed.get(&(h as u32, pid)).is_some_and(|times| between(times, last, at))
+                });
+                let g = match same {
+                    Some((g, _)) => g,
+                    None => {
+                        host.ghosts.push(Ghost { image: image.to_string(), pid, children: Vec::new() });
+                        host.ghosts.len() - 1
+                    }
+                };
+                // (a process with no time says nothing of when its creator was running)
+                if at.is_finite() {
+                    known.insert(key, (g, at));
+                }
+                host.ghosts[g].children.push(c);
+                host.procs[c].ghost = Some(g);
+            }
+        }
+    }
+
+    /// The creator of the head of the line a process is on, when no row starts it.
+    pub fn ghost_above(&self, host: usize, proc_ix: usize, max: usize) -> Option<&Ghost> {
+        let top = self.ancestors(host, proc_ix, max).last().copied().unwrap_or(proc_ix);
+        let h = &self.hosts[host];
+        // a line cut at `max` has more above it than the ghost
+        h.procs[top].ghost.filter(|_| h.procs[top].parent.is_none()).map(|g| &h.ghosts[g])
     }
 
     /// Reads timelines into one, off the window's thread. A file that is not one is said,
@@ -1572,6 +1673,81 @@ mod tests {
         assert!(told.hosts[0].procs[2].parent_exited);
         assert_eq!(told.hosts[0].procs[1].end, Some(secs_of("2026-11-03T09:05:00.000000Z")));
         assert_eq!(told.hosts[0].procs[0].children, vec![1, 2]);
+        assert!(told.hosts[0].ghosts.is_empty(), "every creator named has a row");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_creator_no_row_starts_stands_in_the_tree_with_what_it_started() {
+        let dir = tmp("ghost");
+        let row = |ts: &str, name: &str, parent: &str, pid: u32| format!("\"{}\",\"WS\",\"evtx:4688\",4688,\"live\",\"\",\"\",\"{}\",\"{}\",\"u\",\"\",{},\"{}\",\"Security.evtx\",,,,,", ts, name, parent, pid, name);
+        let ps = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+        let body = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            HEADER,
+            // a shell that ran before the log begins starts two; one of them starts another
+            row("2026-11-03T09:00:00.000000Z", "C:\\Windows\\System32\\net.exe", ps, 8304),
+            row("2026-11-03T09:00:01.000000Z", "C:\\Windows\\System32\\net1.exe", "C:\\Windows\\System32\\net.exe", 8092),
+            row("2026-11-03T09:00:02.000000Z", "C:\\Windows\\System32\\net.exe", &ps.to_uppercase(), 8156),
+            // another shell of the same name, another PID; and a process that names no creator
+            row("2026-11-03T09:00:03.000000Z", "C:\\Windows\\System32\\whoami.exe", ps, 9000),
+            row("2026-11-03T09:00:04.000000Z", "C:\\Windows\\System32\\smss.exe", "", 300)
+        );
+        let p = write(&dir, "t.csv", &body);
+        write(&dir, "t.procs.csv", "row,parent_row,parent_state,ppid,exit\n0,,unknown,8344,\n1,0,found,8304,\n2,,unknown,8344,\n3,,unknown,7000,\n4,,unknown,0,\n");
+        let mut t = Timeline::default();
+        t.add_file(&p).unwrap();
+        let h = &t.hosts[0];
+        assert_eq!(h.ghosts.iter().map(|g| (g.name(), g.pid, g.children.clone())).collect::<Vec<_>>(), vec![("powershell.exe", 8344, vec![0, 2]), ("powershell.exe", 7000, vec![3])]);
+        assert_eq!(h.procs.iter().map(|p| p.ghost).collect::<Vec<_>>(), vec![Some(0), None, Some(0), Some(1), None]);
+        // from a process down the line, the creator of its head
+        assert_eq!(t.ghost_above(0, 1, 8).map(|g| g.pid), Some(8344));
+        assert!(t.ghost_above(0, 4, 8).is_none());
+
+        // a boot of the host, or a row that starts another process with the PID of the
+        // creator: the PID was handed out again, the processes after are not of the same one
+        let body = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            HEADER,
+            row("2026-11-03T09:00:00.000000Z", "C:\\a.exe", ps, 10),
+            row("2026-11-03T09:10:00.000000Z", "C:\\Windows\\System32\\wininit.exe", "", 500),
+            row("2026-11-03T09:20:00.000000Z", "C:\\b.exe", ps, 11),
+            row("2026-11-03T09:30:00.000000Z", "C:\\other.exe", "", 8344),
+            row("2026-11-03T09:40:00.000000Z", "C:\\c.exe", ps, 12)
+        );
+        let again = write(&dir, "again.csv", &body);
+        write(&dir, "again.procs.csv", "row,parent_row,parent_state,ppid,exit\n0,,unknown,8344,\n1,,unknown,0,\n2,,unknown,8344,\n3,,unknown,0,\n4,,unknown,8344,\n");
+        let mut t = Timeline::default();
+        t.add_file(&again).unwrap();
+        assert_eq!(t.hosts[0].ghosts.iter().map(|g| (g.pid, g.children.clone())).collect::<Vec<_>>(), vec![(8344, vec![0]), (8344, vec![2]), (8344, vec![4])]);
+
+        // a boot marker written seconds after the first processes of the boot; rows out of
+        // the order of time; and the table added to another one: the creators follow
+        let body = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            HEADER,
+            row("2026-11-03T09:00:05.000000Z", "C:\\b.exe", ps, 11),
+            row("2026-11-03T08:00:00.000000Z", "C:\\a.exe", ps, 10),
+            row("2026-11-03T09:05:00.000000Z", "C:\\c.exe", ps, 12),
+            "\"2026-11-03T09:00:10.000000Z\",\"WS\",\"evtx:4608\",4608,\"live\",\"\",\"\",\"\",\"\",\"\",\"\",,\"boot\",\"Security.evtx\",,,,,"
+        );
+        let late = write(&dir, "late.csv", &body);
+        write(&dir, "late.procs.csv", "row,parent_row,parent_state,ppid,exit\n0,,unknown,8344,\n1,,unknown,8344,\n2,,unknown,8344,\n");
+        let mut both = Timeline::default();
+        both.add_file(&p).unwrap();
+        both.add_file(&late).unwrap();
+        let h = &both.hosts[0];
+        assert_eq!(h.ghosts.iter().map(|g| (g.pid, g.children.clone())).collect::<Vec<_>>(), vec![(8344, vec![0, 2]), (7000, vec![3]), (8344, vec![6]), (8344, vec![5, 7])]);
+        for (c, proc) in h.procs.iter().enumerate() {
+            assert_eq!(proc.ghost.is_some(), h.ghosts.iter().any(|g| g.children.contains(&c)));
+            assert!(proc.ghost.is_none_or(|g| h.ghosts[g].children.contains(&c)), "process {}", c);
+        }
+
+        // with no process table the PID is not known: each process has a creator of its own
+        std::fs::remove_file(dir.join("t.procs.csv")).unwrap();
+        let mut guessed = Timeline::default();
+        guessed.add_file(&p).unwrap();
+        assert_eq!(guessed.hosts[0].ghosts.iter().map(|g| (g.pid, g.children.clone())).collect::<Vec<_>>(), vec![(0, vec![0]), (0, vec![2]), (0, vec![3])]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

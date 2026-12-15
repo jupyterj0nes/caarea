@@ -153,6 +153,14 @@ pub fn build_cli() -> Command {
                 .help("The host the window opens on"),
         )
         .arg(
+            Arg::new("ui_sources")
+                .long("ui-sources")
+                .requires("ui")
+                .help_heading("Window")
+                .help("Open the tracks of the timeline into every source of execution")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("ui_still")
                 .long("ui-still")
                 .requires("ui")

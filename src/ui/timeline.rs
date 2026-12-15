@@ -7,30 +7,75 @@ use super::data::{self, Clause, Timeline};
 use super::theme::{self, tint};
 use super::{fx, short, Action, App};
 
-pub const LANES: [&str; 7] = ["Process creation", "Shells and scripts", "Prefetch", "Registry", "Services and tasks", "NTFS", "Other"];
+/// The groups the sources of execution are gathered in: what the tracks draw when they are
+/// not opened into every source.
+pub const LANES: [&str; 8] = ["Process starts", "Commands and scripts", "Traces of a run", "Services, tasks, autoruns", "Security products", "Installs", "Files on disk", "Sessions, system, other"];
 const BINS: usize = 240;
+/// The flagged rows the tracks draw a mark for, at most.
+const MARKS: usize = 20_000;
 const ROW_H: f32 = 24.0;
 /// The room the bar of the table takes at its right.
 const BAR: f32 = 12.0;
 
-/// The lane an artifact is drawn on.
+/// The group an artifact is drawn in.
 pub fn lane_of(artifact: &str) -> usize {
     let a = crate::provenance::artifact_base(artifact);
-    if crate::hunt::tree::is_process_start(a) || crate::hunt::tree::is_process_exit(a) {
+    let has = |word: &str| a.contains(word);
+    if crate::hunt::tree::is_process_start(a) || crate::hunt::tree::is_process_exit(a) || a.starts_with("linux:process:") || matches!(a, "linux:journal:process" | "defender:mplog:process") {
         0
-    } else if a.contains("powershell") || a.contains("psreadline") || a.contains(":shell:") || a.contains(":repl:") || a.contains(":pager:") || matches!(a, "evtx:4103" | "evtx:4104" | "evtx:400" | "evtx:600" | "evtx:800") {
-        1
-    } else if a.starts_with("prefetch") || a.contains(":prefetch") {
-        2
-    } else if a.starts_with("registry:") {
-        3
-    } else if a.contains("task") || a.contains("service") || a.contains("cron") || a.contains("systemd") || matches!(a, "evtx:7045" | "evtx:4697" | "evtx:4698") {
+    } else if has("defender") || has("applocker") || has("xdr") || has("cortex") {
         4
+    } else if has("prefetch") {
+        2
     } else if a.starts_with("ntfs:") {
-        5
-    } else {
         6
+    } else if has(":msi:") || has("installed_program") || has(":package:") {
+        5
+    } else if a.starts_with("registry:persistence:") {
+        3
+    } else if a.starts_with("timeline:") || matches!(a, "evtx:sysmon:6" | "evtx:sysmon:7") {
+        2
+    } else if a == "evtx:sysmon:11" {
+        6
+    } else if has("powershell") || has("psreadline") || a.starts_with("linux:shell:") || has(":repl:") || has(":pager:") || has(":editor:") || has("sudo") || a.ends_with(":su") || has("pkexec") || has("user_cmd") || has("cloud_init") || has(":web:") || matches!(a, "evtx:4103" | "evtx:4104" | "evtx:400" | "evtx:600" | "evtx:800") {
+        1
+    } else if has("task") || has("service") || has("cron") || has("systemd") || has("wmi") || has("bits") || has("runkeys") || a.starts_with("evtx:shell:") || matches!(a, "registry:run" | "evtx:7045" | "evtx:7034" | "evtx:7036" | "evtx:4697" | "evtx:4698" | "evtx:4699" | "evtx:4700" | "evtx:4701" | "evtx:4702") {
+        3
+    } else if has("profile_log") || has(":utmp:") || has("session_") || has("container") || matches!(a, "evtx:4608" | "evtx:12" | "evtx:1102" | "evtx:104" | "evtx:orphan_record") {
+        7
+    } else if a.starts_with("registry:") || a.starts_with("srum:") || a.starts_with("pca") || a.starts_with("jumplist") || a.starts_with("wer") || has("crash") || has("abend") || has("recently_used") || matches!(a, "lnk" | "recentfilecache" | "evtx:1000" | "evtx:1001") {
+        2
+    } else {
+        7
     }
+}
+
+/// The slice of time of the tracks a moment falls in.
+fn slice_of(secs: f64, from: f64, width: f64) -> usize {
+    ((((secs - from) / width) * BINS as f64) as usize).min(BINS - 1)
+}
+
+/// One source of execution among the rows shown: an artifact, as the CSV names it.
+#[derive(Debug, Clone)]
+pub struct Kind {
+    pub name: String,
+    /// The group it is gathered in (index into [`LANES`]).
+    pub lane: usize,
+    pub rows: u32,
+    pub flagged: u32,
+    /// rows per slice of time
+    pub counts: [u32; BINS],
+}
+
+/// A row the hunt flagged, where the tracks draw it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Flag {
+    pub lane: usize,
+    /// Index into [`Tracks::kinds`].
+    pub kind: usize,
+    pub secs: f64,
+    pub row: usize,
+    pub significant: bool,
 }
 
 /// What the tracks draw, worked out once for the rows shown.
@@ -38,11 +83,15 @@ pub fn lane_of(artifact: &str) -> usize {
 pub struct Tracks {
     pub from: f64,
     pub to: f64,
-    /// lane -> rows per slice of time
+    /// group -> rows per slice of time
     pub counts: Vec<[u32; BINS]>,
+    /// group -> its rows, and those of them flagged
+    pub rows: Vec<(u32, u32)>,
     pub peak: u32,
-    /// (lane, time, significant) of the rows the hunt flagged
-    pub marks: Vec<(usize, f64, bool)>,
+    /// Every source among the rows shown, group by group, the busiest first in each.
+    pub kinds: Vec<Kind>,
+    /// The rows the hunt flagged
+    pub marks: Vec<Flag>,
 }
 
 impl Tracks {
@@ -56,7 +105,7 @@ impl Tracks {
                 to = to.max(s);
             }
         }
-        let mut tr = Tracks { from, to, counts: vec![[0; BINS]; LANES.len()], peak: 0, marks: Vec::new() };
+        let mut tr = Tracks { from, to, counts: vec![[0; BINS]; LANES.len()], rows: vec![(0, 0); LANES.len()], peak: 0, kinds: Vec::new(), marks: Vec::new() };
         if !from.is_finite() {
             return tr;
         }
@@ -64,19 +113,44 @@ impl Tracks {
             tr.to = from + 1.0;
         }
         let width = tr.to - tr.from;
+        // the sources are few and the rows many: a source is looked up by its name
+        let mut place: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for &i in shown {
             let r = &t.rows[i];
             if !r.secs.is_finite() {
                 continue;
             }
-            let lane = lane_of(&r.artifact);
-            let bin = (((r.secs - tr.from) / width) * (BINS as f64 - 1.0)) as usize;
-            let c = &mut tr.counts[lane][bin.min(BINS - 1)];
+            let base = crate::provenance::artifact_base(&r.artifact);
+            let k = *place.entry(base).or_insert_with(|| {
+                tr.kinds.push(Kind { name: base.to_string(), lane: lane_of(base), rows: 0, flagged: 0, counts: [0; BINS] });
+                tr.kinds.len() - 1
+            });
+            let lane = tr.kinds[k].lane;
+            let bin = slice_of(r.secs, tr.from, width);
+            let c = &mut tr.counts[lane][bin];
             *c += 1;
             tr.peak = tr.peak.max(*c);
-            if r.flagged() && tr.marks.len() < 4000 {
-                tr.marks.push((lane, r.secs, &*r.hunt == "significant"));
+            tr.kinds[k].counts[bin] += 1;
+            tr.kinds[k].rows += 1;
+            tr.rows[lane].0 += 1;
+            if r.flagged() {
+                tr.kinds[k].flagged += 1;
+                tr.rows[lane].1 += 1;
+                if tr.marks.len() < MARKS {
+                    tr.marks.push(Flag { lane, kind: k, secs: r.secs, row: i, significant: &*r.hunt == "significant" });
+                }
             }
+        }
+        // group by group, the busiest source first; the marks follow their sources
+        let mut order: Vec<usize> = (0..tr.kinds.len()).collect();
+        order.sort_by(|&a, &b| (tr.kinds[a].lane, std::cmp::Reverse(tr.kinds[a].rows), &tr.kinds[a].name).cmp(&(tr.kinds[b].lane, std::cmp::Reverse(tr.kinds[b].rows), &tr.kinds[b].name)));
+        let mut now_at = vec![0; order.len()];
+        for (new, &old) in order.iter().enumerate() {
+            now_at[old] = new;
+        }
+        tr.kinds = order.iter().map(|&old| tr.kinds[old].clone()).collect();
+        for m in &mut tr.marks {
+            m.kind = now_at[m.kind];
         }
         tr
     }
@@ -159,9 +233,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 fn dates(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         ui.colored_label(theme::FAINT, "FROM");
-        let from = ui.add(egui::TextEdit::singleline(&mut app.span_from).desired_width(156.0).font(theme::mono(12.0)).hint_text("2026-10-28 14:00"));
+        let from = ui.add(egui::TextEdit::singleline(&mut app.span_from).desired_width(156.0).font(theme::mono(12.0)).hint_text("the start"));
         ui.colored_label(theme::FAINT, "TO");
-        let to = ui.add(egui::TextEdit::singleline(&mut app.span_to).desired_width(156.0).font(theme::mono(12.0)).hint_text("2026-10-28 20:00"));
+        let to = ui.add(egui::TextEdit::singleline(&mut app.span_to).desired_width(156.0).font(theme::mono(12.0)).hint_text("the end"));
         let enter = (from.lost_focus() || to.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if ui.button("Keep this span").on_hover_text("Only the rows between the two moments, UTC: a date, or a date and time. An empty box is the start or the end of the timeline (Enter)").clicked() || enter {
             actions.push(Action::Span);
@@ -182,93 +256,284 @@ fn dates(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     });
 }
 
+/// A moment of the tracks in words: to the thousandth of a second when the span drawn is
+/// so short that the seconds alone would say the same of two places.
+fn moment(secs: f64, with_date: bool, span: f64) -> String {
+    if span >= 240.0 {
+        return data::clock(secs, with_date);
+    }
+    let whole = secs.floor();
+    format!("{}.{:03}", data::clock(whole, with_date), (((secs - whole) * 1000.0) as u32).min(999))
+}
+
+/// One line of the tracks: a group, or one source of a group.
+struct Line<'a> {
+    label: &'a str,
+    rows: u32,
+    flagged: u32,
+    counts: &'a [u32; BINS],
+    lane: usize,
+    /// The source, when the line is one (index into `Tracks::kinds`).
+    kind: Option<usize>,
+    top: f32,
+    height: f32,
+}
+
+/// The sources of execution over time. Closed, one line a group; opened, under each group
+/// one line for every source it gathers. A dot is the rows of a moment, a diamond a row the
+/// hunt flagged: pointed at it says what it is, clicked it is the row selected.
 fn tracks(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-    const LABEL: f32 = 136.0;
-    const LANE_H: f32 = 19.0;
-    let height = LANE_H * LANES.len() as f32 + 22.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
-    let p = ui.painter().with_clip_rect(rect);
-    let tr = &app.tracks;
-    let lanes = Rect::from_min_max(pos2(rect.left() + LABEL, rect.top()), pos2(rect.right(), rect.top() + LANE_H * LANES.len() as f32));
-    if tr.counts.len() < LANES.len() {
+    const LABEL: f32 = 252.0;
+    const GROUP_H: f32 = 21.0;
+    const KIND_H: f32 = 15.0;
+    if app.tracks.counts.len() < LANES.len() {
         // a table just opened: its rows are still being worked out
+        ui.allocate_space(vec2(ui.available_width(), GROUP_H * LANES.len() as f32 + 44.0));
         return;
     }
+    let wide = app.lanes_wide;
+    ui.horizontal(|ui| {
+        let tr = &app.tracks;
+        ui.colored_label(theme::FAINT, "WHAT RAN, BY SOURCE");
+        let flagged: u32 = tr.rows.iter().map(|r| r.1).sum();
+        ui.colored_label(theme::DIM, {
+            let (sources, groups) = (tr.kinds.len(), tr.rows.iter().filter(|r| r.0 > 0).count());
+            format!("{} source{} in {} group{}", sources, if sources == 1 { "" } else { "s" }, groups, if groups == 1 { "" } else { "s" })
+        });
+        if flagged > 0 {
+            let (dot, _) = ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
+            fx::diamond(ui.painter(), dot.center(), 3.5, theme::BROOM);
+            ui.colored_label(theme::BROOM, format!("{} flagged by the hunt", flagged));
+            if flagged as usize > tr.marks.len() {
+                ui.colored_label(theme::FAINT, format!("(a mark for the first {})", super::rites::thousands(tr.marks.len() as u64)));
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (text, tip) = if wide { ("Groups only", "Close the tracks: one line a group") } else { ("Every source", "Open the tracks: under each group, one line for every source of execution it gathers") };
+            if ui.small_button(text).on_hover_text(tip).clicked() {
+                app.lanes_wide = !wide;
+            }
+        });
+    });
+    let tr = &app.tracks;
     if !tr.from.is_finite() {
-        p.text(rect.left_center(), Align2::LEFT_CENTER, "No row with a time among those shown.", theme::sans(13.0), theme::DIM);
+        ui.colored_label(theme::DIM, "No row with a time among those shown.");
         return;
     }
-    let width = tr.to - tr.from;
-    let x_of = |s: f64| lanes.left() + ((s - tr.from) / width) as f32 * lanes.width();
-    let t_of = |x: f32| tr.from + ((x - lanes.left()) / lanes.width()).clamp(0.0, 1.0) as f64 * width;
-    let peak = (tr.peak.max(1) as f32).ln_1p();
+    // the lines, from the top
+    let mut lines: Vec<Line> = Vec::new();
+    let mut top = 0.0;
     for (lane, name) in LANES.iter().enumerate() {
-        let y = rect.top() + LANE_H * (lane as f32 + 1.0);
-        p.text(pos2(rect.left(), y - LANE_H * 0.5), Align2::LEFT_CENTER, *name, theme::sans(12.0), theme::DIM);
-        p.line_segment([pos2(lanes.left(), y - 1.0), pos2(lanes.right(), y - 1.0)], Stroke::new(1.0, theme::LINE));
+        if wide && tr.rows[lane].0 == 0 {
+            continue;
+        }
+        if wide && !lines.is_empty() {
+            top += 5.0;
+        }
+        lines.push(Line { label: name, rows: tr.rows[lane].0, flagged: tr.rows[lane].1, counts: &tr.counts[lane], lane, kind: None, top, height: GROUP_H });
+        top += GROUP_H;
+        if wide {
+            for (k, kind) in tr.kinds.iter().enumerate().filter(|(_, kind)| kind.lane == lane) {
+                lines.push(Line { label: &kind.name, rows: kind.rows, flagged: kind.flagged, counts: &kind.counts, lane, kind: Some(k), top, height: KIND_H });
+                top += KIND_H;
+            }
+        }
+    }
+    let total = top;
+    let room = if wide { (ui.available_height() * 0.6).max(GROUP_H * LANES.len() as f32) } else { total };
+    let width = tr.to - tr.from;
+    let mut span = (0.0, 0.0);
+    egui::ScrollArea::vertical().id_salt("tracks").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width() - if total > room { BAR } else { 0.0 }, total), Sense::click_and_drag());
+        let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        let lanes = Rect::from_min_max(pos2(rect.left() + LABEL, rect.top()), rect.right_bottom());
+        span = (lanes.left(), lanes.right());
+        let x_of = |s: f64| lanes.left() + ((s - tr.from) / width) as f32 * lanes.width();
+        let t_of = |x: f32| match ((x - lanes.left()) / lanes.width()).clamp(0.0, 1.0) {
+            f if f >= 1.0 => tr.to,
+            f => tr.from + f as f64 * width,
+        };
+        let bin_of = |x: f32| ((((x - lanes.left()) / lanes.width()).clamp(0.0, 1.0) * BINS as f32) as usize).min(BINS - 1);
+        let peak = (tr.peak.max(1) as f32).ln_1p();
         let bin_w = lanes.width() / BINS as f32;
-        for (b, &n) in tr.counts[lane].iter().enumerate() {
-            if n == 0 {
+        let pointer = resp.hover_pos().filter(|q| rect.contains(*q));
+        let under = pointer.and_then(|q| lines.iter().position(|l| q.y >= rect.top() + l.top && q.y < rect.top() + l.top + l.height));
+        for (ix, l) in lines.iter().enumerate() {
+            let (y0, y1) = (rect.top() + l.top, rect.top() + l.top + l.height);
+            if y1 < ui.clip_rect().top() || y0 > ui.clip_rect().bottom() {
                 continue;
             }
-            let h = 2.0 + (LANE_H - 7.0) * (n as f32).ln_1p() / peak;
-            let x = lanes.left() + b as f32 * bin_w;
-            p.rect_filled(Rect::from_min_max(pos2(x, y - 1.0 - h), pos2(x + bin_w.max(1.0), y - 1.0)), 0.0, theme::TRACE);
-        }
-    }
-    for &(lane, s, significant) in &tr.marks {
-        let y = rect.top() + LANE_H * (lane as f32 + 1.0) - 6.0;
-        let c = if significant { theme::HEATHER } else { theme::BROOM };
-        if significant && app.motion {
-            fx::glow_disc(&p, pos2(x_of(s), y), 9.0, tint(c, 0.35 * fx::pulse(app.time + s, 1.8)));
-        }
-        fx::diamond(&p, pos2(x_of(s), y), if significant { 4.5 } else { 3.5 }, c);
-    }
-    if app.motion {
-        fx::sweep(&p, lanes, app.time, 9.0, theme::TRAIL);
-    }
-    // the ends of what is shown, and the time under the pointer
-    let axis_y = lanes.bottom() + 11.0;
-    p.text(pos2(lanes.left(), axis_y), Align2::LEFT_CENTER, data::clock(tr.from, true), theme::mono(11.0), theme::DIM);
-    p.text(pos2(lanes.right(), axis_y), Align2::RIGHT_CENTER, data::clock(tr.to, true), theme::mono(11.0), theme::DIM);
-    p.text(pos2(lanes.center().x, axis_y), Align2::CENTER_CENTER, "drag over the lanes to keep a span of time · click to go to that moment", theme::sans(11.0), theme::FAINT);
-    if let Some(pos) = resp.hover_pos().filter(|pos| lanes.contains(*pos)) {
-        p.line_segment([pos2(pos.x, lanes.top()), pos2(pos.x, lanes.bottom())], Stroke::new(1.0, tint(theme::WOOL, 0.5)));
-        p.text(pos2(pos.x + 6.0, lanes.top() + 7.0), Align2::LEFT_CENTER, data::clock(t_of(pos.x), false), theme::mono(11.0), theme::WOOL);
-    }
-    // a drag keeps a span; a click goes to the first row from that moment on
-    let drag_id = ui.scope_id().with("tracks_drag");
-    if resp.drag_started() {
-        if let Some(pos) = resp.interact_pointer_pos() {
-            ui.data_mut(|d| d.insert_temp(drag_id, pos.x));
-        }
-    }
-    let from_x: Option<f32> = ui.data(|d| d.get_temp(drag_id));
-    if let (Some(x0), Some(pos)) = (from_x, resp.interact_pointer_pos()) {
-        if resp.dragged() {
-            let band = Rect::from_x_y_ranges(x0.min(pos.x)..=x0.max(pos.x), lanes.y_range());
-            p.rect_filled(band, 0.0, tint(theme::TRAIL, 0.18));
-            p.rect_stroke(band, 0.0, Stroke::new(1.0, theme::TRAIL), egui::StrokeKind::Inside);
-        }
-    }
-    if resp.drag_stopped() {
-        if let (Some(x0), Some(pos)) = (from_x, resp.interact_pointer_pos().or(resp.hover_pos())) {
-            if (pos.x - x0).abs() > 4.0 {
-                let (a, b) = (t_of(x0.min(pos.x)), t_of(x0.max(pos.x)));
-                actions.push(Action::Window(Some((a, b))));
+            let group = l.kind.is_none();
+            let lit = under == Some(ix);
+            if lit {
+                p.rect_filled(Rect::from_min_max(pos2(rect.left(), y0), pos2(rect.right(), y1)), 2.0, tint(theme::TRACE, 0.13));
+            }
+            let mid = (y0 + y1) * 0.5;
+            let ink = if l.rows == 0 { theme::LINE } else if lit || group { theme::WOOL } else { theme::DIM };
+            if group {
+                p.text(pos2(rect.left(), mid), Align2::LEFT_CENTER, l.label, theme::sans(12.5), ink);
+            } else {
+                p.text(pos2(rect.left() + 12.0, mid), Align2::LEFT_CENTER, short(l.label, 28), theme::mono(10.5), ink);
+            }
+            if l.rows > 0 {
+                let count = p.text(pos2(lanes.left() - 10.0, mid), Align2::RIGHT_CENTER, super::rites::thousands(l.rows as u64), theme::mono(10.5), if group { theme::DIM } else { theme::FAINT });
+                if l.flagged > 0 {
+                    fx::diamond(&p, pos2(count.left() - 8.0, mid), 3.0, theme::BROOM);
+                }
+            }
+            let base = y1 - 3.0;
+            p.line_segment([pos2(lanes.left(), base + 1.5), pos2(lanes.right(), base + 1.5)], Stroke::new(1.0, if group { theme::LINE_SOFT } else { tint(theme::LINE_SOFT, 0.5) }));
+            for (b, &n) in l.counts.iter().enumerate() {
+                if n == 0 {
+                    continue;
+                }
+                let much = ((n as f32).ln_1p() / peak).clamp(0.0, 1.0);
+                let x = lanes.left() + (b as f32 + 0.5) * bin_w;
+                if group {
+                    // a small column of dots: the more rows at that moment, the taller
+                    let dots = 1 + (much * 3.6) as usize;
+                    for d in 0..dots.min(4) {
+                        let c = if d + 1 == dots.min(4) && dots > 1 { theme::DUSK } else { theme::TRACE };
+                        p.circle_filled(pos2(x, base - 1.5 - d as f32 * 4.2), 1.7, tint(c, 0.7 + 0.3 * much));
+                    }
+                } else {
+                    p.circle_filled(pos2(x, mid), 1.5 + 1.8 * much, tint(theme::DUSK, 0.6 + 0.4 * much));
+                }
             }
         }
-        ui.data_mut(|d| d.remove::<f32>(drag_id));
-    } else if resp.clicked() {
-        if let Some(pos) = resp.interact_pointer_pos().filter(|pos| lanes.contains(*pos)) {
-            let at = t_of(pos.x);
-            // the earliest row from there on (two timelines open are not one order of time)
-            if let Some(&row) = app.shown.iter().filter(|&&r| app.t.rows[r].secs >= at).min_by(|&&a, &&b| app.t.rows[a].secs.total_cmp(&app.t.rows[b].secs)) {
-                actions.push(Action::Select(row));
-                actions.push(Action::ScrollTo(row));
+        // what the hunt flagged, on the line of its source (of its group, when closed)
+        let line_y = |m: &Flag| lines.iter().find(|l| if wide { l.kind == Some(m.kind) } else { l.lane == m.lane }).map(|l| rect.top() + l.top + l.height * if l.kind.is_some() { 0.5 } else { 0.42 });
+        let mut pointed: Option<(f32, Flag, egui::Pos2)> = None;
+        #[cfg(test)]
+        let mut drawn: Vec<(egui::Pos2, usize)> = Vec::new();
+        for m in &tr.marks {
+            let Some(y) = line_y(m) else { continue };
+            let at = pos2(x_of(m.secs), y);
+            let c = if m.significant { theme::HEATHER } else { theme::BROOM };
+            if m.significant && app.motion {
+                fx::glow_disc(&p, at, 9.0, tint(c, 0.35 * fx::pulse(app.time + m.secs, 1.8)));
+            }
+            fx::diamond(&p, at, if m.significant { 4.5 } else { 3.5 }, c);
+            if app.selected == Some(m.row) {
+                p.circle_stroke(at, 7.5, Stroke::new(1.5, theme::TRAIL));
+            }
+            #[cfg(test)]
+            drawn.push((at, m.row));
+            if let Some(q) = pointer {
+                let far = (q.x - at.x).abs() + (q.y - at.y).abs() * 0.8 - if m.significant { 1.0 } else { 0.0 };
+                if (q.x - at.x).abs() <= 6.0 && (q.y - at.y).abs() <= 8.0 && pointed.is_none_or(|(best, _, _)| far < best) {
+                    pointed = Some((far, *m, at));
+                }
             }
         }
+        #[cfg(test)]
+        {
+            app.track_marks = drawn;
+        }
+        // where the selected row is in time
+        if let Some(r) = app.selected.and_then(|i| app.t.rows.get(i)).filter(|r| r.secs >= tr.from && r.secs <= tr.to) {
+            let x = x_of(r.secs);
+            p.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, tint(theme::TRAIL, 0.55)));
+        }
+        if app.motion {
+            fx::sweep(&p, lanes, app.time, 9.0, theme::TRAIL);
+        }
+        let dragging = resp.dragged();
+        if let (Some((_, m, at)), false) = (pointed, dragging) {
+            // a flagged row under the pointer: what it is
+            p.circle_stroke(at, 8.0, Stroke::new(1.5, theme::WOOL));
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let r = &app.t.rows[m.row];
+            resp.clone().on_hover_ui_at_pointer(|ui| {
+                ui.set_max_width(520.0);
+                ui.label(egui::RichText::new(r.name()).font(theme::mono(13.0)).color(if m.significant { theme::HEATHER } else { theme::BROOM }));
+                let score = r.score.map(|s| format!(" \u{b7} score {}", s)).unwrap_or_default();
+                ui.colored_label(theme::DIM, format!("{}{} \u{b7} {} \u{b7} {}", &*r.hunt, score, data::clock(r.secs, true), &*r.host));
+                ui.colored_label(theme::FAINT, &*r.artifact);
+                if !r.cmd.trim().is_empty() {
+                    ui.label(egui::RichText::new(short(r.cmd.trim(), 220)).font(theme::mono(11.5)).color(theme::WOOL));
+                }
+                if !r.why.trim().is_empty() {
+                    ui.colored_label(theme::DIM, short(r.why.trim(), 260));
+                }
+                ui.colored_label(theme::FAINT, "click to open its row");
+            });
+        } else if let (Some(q), Some(ix)) = (pointer.filter(|q| lanes.contains(*q)), under) {
+            // the moment under the pointer, and how much of that line is there
+            let l = &lines[ix];
+            p.line_segment([pos2(q.x, lanes.top()), pos2(q.x, lanes.bottom())], Stroke::new(1.0, tint(theme::WOOL, 0.5)));
+            let n = l.counts[bin_of(q.x)];
+            let text = if n == 0 { moment(t_of(q.x), false, width) } else { format!("{}  \u{b7}  {} of {}", moment(t_of(q.x), false, width), if n == 1 { "1 row".to_string() } else { format!("{} rows", super::rites::thousands(n as u64)) }, l.label) };
+            let right = q.x < lanes.center().x;
+            let at = pos2(if right { q.x + 8.0 } else { q.x - 8.0 }, (rect.top() + l.top - 8.0).max(rect.top().max(ui.clip_rect().top()) + 8.0));
+            let galley = p.layout_no_wrap(text, theme::mono(11.0), theme::WOOL);
+            let place = Rect::from_min_size(pos2(if right { at.x } else { at.x - galley.size().x }, at.y - galley.size().y * 0.5), galley.size());
+            p.rect_filled(place.expand2(vec2(5.0, 2.0)), 3.0, tint(theme::INK_DEEP, 0.92));
+            p.galley(place.min, galley, theme::WOOL);
+        }
+        // a drag keeps a span; a click goes to the flagged row, or to the first row of that
+        // line from that moment on
+        let drag_id = resp.id.with("drag");
+        if resp.drag_started() {
+            // (a drag over the names of the lines is not a span of time)
+            if let Some(pos) = resp.interact_pointer_pos().filter(|pos| lanes.contains(*pos)) {
+                ui.data_mut(|d| d.insert_temp(drag_id, pos.x));
+            }
+        }
+        let from_x: Option<f32> = ui.data(|d| d.get_temp(drag_id));
+        if let (Some(x0), Some(pos)) = (from_x, resp.interact_pointer_pos()) {
+            if dragging {
+                let band = Rect::from_x_y_ranges(x0.min(pos.x)..=x0.max(pos.x), lanes.y_range());
+                p.rect_filled(band, 0.0, tint(theme::TRAIL, 0.18));
+                p.rect_stroke(band, 0.0, Stroke::new(1.0, theme::TRAIL), egui::StrokeKind::Inside);
+            }
+        }
+        if resp.drag_stopped() {
+            if let (Some(x0), Some(pos)) = (from_x, resp.interact_pointer_pos().or(resp.hover_pos())) {
+                if (pos.x - x0).abs() > 4.0 {
+                    let (a, b) = (t_of(x0.min(pos.x)), t_of(x0.max(pos.x)));
+                    actions.push(Action::Window(Some((a, b))));
+                }
+            }
+            ui.data_mut(|d| d.remove::<f32>(drag_id));
+        } else if resp.clicked() {
+            if let Some((_, m, _)) = pointed {
+                actions.push(Action::Select(m.row));
+                actions.push(Action::ScrollTo(m.row));
+            } else if let (Some(pos), Some(ix)) = (resp.interact_pointer_pos().filter(|pos| lanes.contains(*pos)), under) {
+                // the moment the dot under the pointer stands for, so a click on a dot is a row of it
+                let l = &lines[ix];
+                let slice = bin_of(pos.x);
+                let of_line = |r: &data::Row| match l.kind {
+                    Some(k) => crate::provenance::artifact_base(&r.artifact) == tr.kinds[k].name,
+                    None => lane_of(&r.artifact) == l.lane,
+                };
+                // the earliest row from there on (two timelines open are not one order of time)
+                let first = |only: bool| app.shown.iter().filter(|&&r| app.t.rows[r].secs.is_finite() && (if only { slice_of(app.t.rows[r].secs, tr.from, width) == slice && of_line(&app.t.rows[r]) } else { slice_of(app.t.rows[r].secs, tr.from, width) >= slice })).min_by(|&&a, &&b| app.t.rows[a].secs.total_cmp(&app.t.rows[b].secs)).copied();
+                if let Some(row) = first(true).or_else(|| first(false)) {
+                    actions.push(Action::Select(row));
+                    actions.push(Action::ScrollTo(row));
+                }
+            }
+        }
+    });
+    // the ends of what is shown and the moments between
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    let p = ui.painter().with_clip_rect(rect);
+    let (left, right) = span;
+    let long = width >= 86_400.0;
+    for i in 0..=4 {
+        let f = i as f32 / 4.0;
+        let x = left + (right - left) * f;
+        p.line_segment([pos2(x, rect.top()), pos2(x, rect.top() + 4.0)], Stroke::new(1.0, theme::LINE));
+        let align = match i {
+            0 => Align2::LEFT_CENTER,
+            4 => Align2::RIGHT_CENTER,
+            _ => Align2::CENTER_CENTER,
+        };
+        p.text(pos2(x, rect.top() + 12.0), align, moment(tr.from + width * f as f64, long || i == 0 || i == 4, width), theme::mono(10.5), if i == 0 || i == 4 { theme::DIM } else { theme::FAINT });
     }
+    p.text(pos2(rect.left(), rect.top() + 12.0), Align2::LEFT_CENTER, "drag to keep a span \u{b7} click a dot or a mark", theme::sans(11.0), theme::FAINT);
 }
 
 /// The columns of the table: what the header says, the name a filter asks them by, and
@@ -366,6 +631,10 @@ fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 
     // the rows: only the ones in sight are drawn, each at a whole row from the first
     let (view, ground) = ui.allocate_exact_size(vec2(full + BAR, ui.available_height().max(ROW_H)), Sense::hover());
+    #[cfg(test)]
+    {
+        app.table_top = view.top();
+    }
     let height = view.height();
     let total = app.shown.len();
     let mut scroll = app.table;
@@ -567,15 +836,60 @@ mod tests {
 
     #[test]
     fn artifacts_fall_on_their_lanes() {
-        assert_eq!(LANES[lane_of("evtx:4688")], "Process creation");
-        assert_eq!(LANES[lane_of("evtx:sysmon:1:carved [@0x10]")], "Process creation");
-        assert_eq!(LANES[lane_of("evtx:4104")], "Shells and scripts");
-        assert_eq!(LANES[lane_of("linux:shell:bash_history")], "Shells and scripts");
-        assert_eq!(LANES[lane_of("registry:bam:vss [2026-09-04T08:12:53Z]")], "Registry");
-        assert_eq!(LANES[lane_of("evtx:7045")], "Services and tasks");
-        assert_eq!(LANES[lane_of("ntfs:usn")], "NTFS");
-        assert_eq!(LANES[lane_of("linux:web:access")], "Other");
-        assert_eq!(data_name(r"C:\Windows\explorer.exe (PID: 4120)"), "explorer.exe");
+        for (artifact, lane) in [
+            ("evtx:4688", "Process starts"),
+            ("evtx:sysmon:1:carved [@0x10]", "Process starts"),
+            ("linux:journal:process", "Process starts"),
+            ("defender:mplog:process", "Process starts"),
+            ("evtx:4104", "Commands and scripts"),
+            ("linux:shell:bash_history", "Commands and scripts"),
+            ("linux:journal:sudo", "Commands and scripts"),
+            ("prefetch", "Traces of a run"),
+            ("ntfs:usn:prefetch_created", "Traces of a run"),
+            ("registry:bam:vss [2026-09-04T08:12:53Z]", "Traces of a run"),
+            ("registry:shimcache", "Traces of a run"),
+            ("srum:app_resource", "Traces of a run"),
+            ("wer", "Traces of a run"),
+            ("evtx:7045", "Services, tasks, autoruns"),
+            ("registry:services", "Services, tasks, autoruns"),
+            ("registry:runkeys", "Services, tasks, autoruns"),
+            ("task:xml", "Services, tasks, autoruns"),
+            ("linux:journal:cron", "Services, tasks, autoruns"),
+            ("evtx:wmi:5861", "Services, tasks, autoruns"),
+            ("defender:mplog:bm", "Security products"),
+            ("evtx:applocker:8002", "Security products"),
+            ("evtx:msi:1033", "Installs"),
+            ("linux:package:dpkg", "Installs"),
+            ("registry:installed_program", "Installs"),
+            ("ntfs:usn:file_create", "Files on disk"),
+            ("registry:persistence:winlogon_shell", "Services, tasks, autoruns"),
+            ("registry:persistence:ifeo_debugger", "Services, tasks, autoruns"),
+            ("timeline:activity", "Traces of a run"),
+            ("evtx:sysmon:11", "Files on disk"),
+            ("evtx:sysmon:7", "Traces of a run"),
+            ("registry:profile_logon", "Sessions, system, other"),
+            ("linux:audit:session_start", "Sessions, system, other"),
+            ("evtx:1102", "Sessions, system, other"),
+        ] {
+            assert_eq!(LANES[lane_of(artifact)], lane, "{}", artifact);
+        }
+    }
+
+    #[test]
+    fn every_source_has_its_line_under_its_group_and_a_flagged_row_its_mark() {
+        let row = |secs: f64, artifact: &str, hunt: &str| data::Row { artifact: artifact.into(), hunt: hunt.into(), secs, ..data::Row::default() };
+        let mut t = Timeline::default();
+        t.rows = vec![row(0.0, "evtx:4688", ""), row(10.0, "registry:bam", ""), row(20.0, "prefetch", "candidate"), row(30.0, "prefetch:carved [@0x200]", ""), row(40.0, "evtx:sysmon:1", "significant"), row(f64::NAN, "evtx:4688", "")];
+        let tr = Tracks::of(&t, &[0, 1, 2, 3, 4, 5]);
+        // group by group, the busiest source first; a carved row is of its source
+        assert_eq!(tr.kinds.iter().map(|k| (k.name.as_str(), k.lane, k.rows, k.flagged)).collect::<Vec<_>>(), [("evtx:4688", 0, 1, 0), ("evtx:sysmon:1", 0, 1, 1), ("prefetch", 2, 2, 1), ("registry:bam", 2, 1, 0)]);
+        assert_eq!(tr.rows[0], (2, 1));
+        assert_eq!(tr.rows[2], (3, 1));
+        assert_eq!(tr.marks, [Flag { lane: 2, kind: 2, secs: 20.0, row: 2, significant: false }, Flag { lane: 0, kind: 1, secs: 40.0, row: 4, significant: true }]);
+        for (k, kind) in tr.kinds.iter().enumerate() {
+            assert_eq!(kind.counts.iter().sum::<u32>(), kind.rows, "{}", k);
+        }
+        assert_eq!(tr.counts.iter().flatten().sum::<u32>(), 5);
     }
 
     #[test]

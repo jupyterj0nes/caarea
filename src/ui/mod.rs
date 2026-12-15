@@ -54,6 +54,8 @@ pub struct StartOptions {
     pub hunt: bool,
     /// Motion off.
     pub still: bool,
+    /// The tracks opened into every source of execution (`--ui-sources`).
+    pub sources: bool,
     /// `glow` or `software`; decided from the machine when empty.
     pub renderer: Option<String>,
     /// Save a picture of the window here and close.
@@ -214,6 +216,14 @@ pub struct App {
     pub scroll_to: Option<usize>,
     pub note: String,
     pub tracks: timeline::Tracks,
+    /// The tracks are opened into every source of execution.
+    pub lanes_wide: bool,
+    /// Where the marks of the tracks were drawn in the last frame, and their rows.
+    #[cfg(test)]
+    pub track_marks: Vec<(egui::Pos2, usize)>,
+    /// Where the rows of the table began in the last frame.
+    #[cfg(test)]
+    pub table_top: f32,
     pub procs: procs::State,
     pub case: Option<Case>,
     /// A case that will be made when its first evidence is read.
@@ -304,6 +314,11 @@ impl App {
             scroll_to: None,
             note: String::new(),
             tracks: timeline::Tracks::default(),
+            lanes_wide: start.sources,
+            #[cfg(test)]
+            track_marks: Vec::new(),
+            #[cfg(test)]
+            table_top: 0.0,
             procs: procs::State::default(),
             case: None,
             case_to_be: None,
@@ -1007,7 +1022,7 @@ impl App {
                             }
                             data::Hides::Flagged => {
                                 self.flagged_only = false;
-                                said.push("Flagged".to_string());
+                                said.push("Only flagged".to_string());
                             }
                             data::Hides::Window => {
                                 self.window = None;
@@ -1670,7 +1685,11 @@ impl App {
                         self.find_due = Some(self.time + FIND_WAIT);
                         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(FIND_WAIT));
                     }
-                    if ui.toggle_value(&mut self.flagged_only, "Flagged").on_hover_text("Only the rows the hunt marked significant or candidate").changed() {
+                    // a button like the others, lit while it narrows the rows
+                    let on = self.flagged_only;
+                    let only = egui::Button::new(egui::RichText::new("Only flagged").color(if on { theme::INK } else { theme::WOOL })).fill(if on { theme::BROOM } else { theme::PANEL }).stroke(egui::Stroke::new(1.0, if on { theme::BROOM } else { theme::LINE }));
+                    if ui.add(only).on_hover_text("Only the rows the hunt marked significant or candidate. Again: every row").clicked() {
+                        self.flagged_only = !on;
                         actions.push(Action::Refilter);
                     }
                     self.hunt_button(ui, actions);
@@ -1793,8 +1812,12 @@ impl App {
     fn status(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("status").exact_size(26.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(16, 4))).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                let files = self.t.files.len();
-                ui.colored_label(theme::DIM, format!("{} timeline{} · {} hosts · {} of {} rows · all times UTC", files, if files == 1 { "" } else { "s" }, self.t.hosts.len(), rites::thousands(self.shown.len() as u64), rites::thousands(self.t.rows.len() as u64)));
+                let (files, hosts) = (self.t.files.len(), self.t.hosts.len());
+                if files == 0 {
+                    ui.colored_label(theme::DIM, "No timeline open: drop evidence, a case or a timeline on the window");
+                } else {
+                    ui.colored_label(theme::DIM, format!("{} timeline{} · {} host{} · {} of {} rows · all times UTC", files, if files == 1 { "" } else { "s" }, hosts, if hosts == 1 { "" } else { "s" }, rites::thousands(self.shown.len() as u64), rites::thousands(self.t.rows.len() as u64)));
+                }
                 if self.filter.pending() {
                     // the rows of before stay in sight while the new ones are worked out
                     ui.colored_label(theme::BROOM, "narrowing...");
@@ -1806,7 +1829,7 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.message.as_ref().is_none_or(|(_, at, bad)| !*bad && self.time - at >= 8.0) {
-                        ui.colored_label(theme::FAINT, format!("drawn by {} · 1 timeline · 2 processes · N next flagged · Esc clears", self.renderer));
+                        ui.colored_label(theme::FAINT, format!("keys: 1 timeline · 2 processes · N next flagged · Esc clears   ·   drawn by {}", self.renderer));
                     }
                 });
             });
@@ -1837,7 +1860,7 @@ impl App {
             p.image(self.logo.id(), logo, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
             // where evidence is dropped: a border that walks when things move
             let zone = Rect::from_center_size(c + vec2(0.0, -40.0), vec2(620.0, 190.0));
-            p.rect_filled(zone, 10.0, tint(theme::INK_DEEP, 0.55));
+            p.rect_filled(zone, 10.0, tint(theme::INK_DEEP, 0.8));
             fx::marching_border(&p, zone, self.time, self.motion, theme::TRAIL);
             let c = c + vec2(0.0, -30.0);
             p.text(c + vec2(0.0, -64.0), Align2::CENTER_CENTER, "Drop evidence here", theme::sans(19.0), theme::WOOL);
@@ -2168,7 +2191,33 @@ impl App {
                     field(ui, "LIVED", &lived, theme::WOOL);
                     let mut chain: Vec<&str> = t.ancestors(h, p, 6).iter().rev().map(|&a| t.rows[t.hosts[h].procs[a].row].name()).collect();
                     chain.push(r.name());
+                    let above = t.ghost_above(h, p, 6).map(|g| format!("({})", g.name()));
+                    if let Some(above) = &above {
+                        chain.insert(0, above);
+                    }
                     field(ui, "LINEAGE", &chain.join(" > "), theme::TRAIL);
+                    // the way to its creator: a row to go to, or the word that there is none
+                    match (proc_.parent, proc_.ghost) {
+                        (Some(creator), _) => {
+                            let creator_row = t.hosts[h].procs[creator].row;
+                            let label = format!("Go to its creator: {}", short(t.rows[creator_row].name(), 24));
+                            if ui.button(label).on_hover_text("The row that starts the process this one was started by").clicked() {
+                                if self.view == View::Timeline {
+                                    actions.push(Action::ShowInTimeline(creator_row));
+                                } else {
+                                    actions.push(Action::Focus(h, creator));
+                                }
+                            }
+                        }
+                        (None, Some(g)) => {
+                            let ghost = &t.hosts[h].ghosts[g];
+                            let pid = if ghost.pid > 0 { format!(" (PID {})", ghost.pid) } else { String::new() };
+                            let others = ghost.children.len() - 1;
+                            let also = if others > 0 { format!(" It started {} more here: they stand beside this one in the processes.", others) } else { String::new() };
+                            ui.add(egui::Label::new(egui::RichText::new(format!("No row starts its creator {}{}: it was running before the logs begin, or its start was not logged.{}", ghost.name(), pid, also)).color(theme::DIM)).wrap());
+                        }
+                        _ => {}
+                    }
                     if proc_.parent_exited {
                         ui.colored_label(theme::BROOM, "Its creator had already exited when it started.");
                     }
@@ -2466,7 +2515,7 @@ mod tests {
         /// The first row under `x` between two heights that a click selects, and where.
         fn row_at(&mut self, x: f32) -> (f32, usize) {
             self.app.selected = None;
-            for y in (400..900).step_by(8) {
+            for y in (self.app.table_top as usize + 4..900).step_by(8) {
                 self.click(pos2(x, y as f32));
                 if let Some(row) = self.app.selected {
                     return (y as f32, row);
@@ -2649,7 +2698,7 @@ mod tests {
         // table stands on, and the row gone to is four rows under it
         w.app.selected = None;
         let mut hit = None;
-        for y in (400..900).step_by(8) {
+        for y in (w.app.table_top as usize + 4..900).step_by(8) {
             w.click(pos2(300.0, y as f32));
             if let Some(row) = w.app.selected {
                 hit = Some((y, row));
@@ -2660,6 +2709,97 @@ mod tests {
         assert_eq!(row, 1992);
         w.click(pos2(300.0, y as f32 + 4.0 * 24.0));
         assert_eq!(w.app.selected, Some(2000));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_click_on_a_flagged_mark_of_the_tracks_opens_its_row_closed_and_opened() {
+        let d = dir("trackmark");
+        let row = |sec: u32, artifact: &str, hunt: &str| format!("\"2026-11-03T09:{:02}:00.000000Z\",\"WS\",\"{}\",1,\"live\",\"\",\"\",\"C:\\Windows\\p{}.exe\",\"\",\"u\",\"\",{},\"p{}.exe\",\"x\",{},{},,,\n", sec, artifact, sec, sec, sec, hunt, if hunt.is_empty() { "" } else { "40" });
+        let mut body = format!("{}\n", HEADER);
+        for (i, (artifact, hunt)) in [("evtx:4688", ""), ("prefetch", ""), ("registry:bam", "candidate"), ("evtx:7045", ""), ("evtx:4688", "significant"), ("prefetch", "")].iter().enumerate() {
+            body.push_str(&row(i as u32 * 10, artifact, hunt));
+        }
+        let file = d.join("t.csv");
+        std::fs::write(&file, body).unwrap();
+        for sources in [false, true] {
+            let mut w = Win::open(StartOptions { timelines: vec![file.clone()], sources, ..Default::default() });
+            w.settle();
+            w.frame();
+            assert_eq!(w.app.tracks.kinds.len(), 4);
+            assert_eq!(w.app.track_marks.iter().map(|m| m.1).collect::<Vec<_>>(), [2, 4], "opened: {}", sources);
+            for (at, row) in w.app.track_marks.clone() {
+                w.click(at);
+                assert_eq!(w.app.selected, Some(row), "a click on the mark of row {} (opened: {})", row, sources);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_click_on_a_process_of_the_tree_stands_on_it() {
+        let d = dir("procclick");
+        let row = |sec: u32, name: &str, parent: &str, pid: u32| format!("\"2026-11-03T09:00:{:02}.000000Z\",\"WS\",\"evtx:4688\",4688,\"live\",\"\",\"\",\"C:\\Windows\\{}\",\"{}\",\"u\",\"\",{},\"{}\",\"Security.evtx\",,,,,\n", sec, name, parent, pid, name);
+        // a shell with no row started three; the first of them started one
+        let body = format!("{}\n{}{}{}{}", HEADER, row(0, "a.exe", "C:\\ps.exe", 10), row(1, "kid.exe", "C:\\Windows\\a.exe", 11), row(2, "b.exe", "C:\\ps.exe", 12), row(3, "c.exe", "C:\\ps.exe", 13));
+        let file = d.join("t.csv");
+        std::fs::write(&file, body).unwrap();
+        std::fs::write(d.join("t.procs.csv"), "row,parent_row,parent_state,ppid,exit\n0,,unknown,99,\n1,0,found,10,\n2,,unknown,99,\n3,,unknown,99,\n").unwrap();
+        let mut w = Win::open(StartOptions { timelines: vec![file], view: Some("processes".to_string()), ..Default::default() });
+        w.settle();
+        for _ in 0..30 {
+            w.frame();
+        }
+        assert_eq!(w.app.procs.focus, Some(0));
+        let at = |w: &Win, p: usize| w.app.procs.boxes.iter().find(|b| b.1 == p).unwrap_or_else(|| panic!("process {} is not drawn: {:?}", p, w.app.procs.boxes)).0.center();
+        // a brother, what a process started, and back
+        for p in [2, 3, 0, 1, 0] {
+            let c = at(&w, p);
+            // the pointer rests on the box first, as a hand does: the tip comes up
+            w.events.push(egui::Event::PointerMoved(c));
+            for _ in 0..40 {
+                w.frame();
+            }
+            w.click(c);
+            for _ in 0..30 {
+                w.frame();
+            }
+            assert_eq!(w.app.procs.focus, Some(p), "a click on the box of process {} at {:?}", p, c);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+
+        // a shell that started thirty: six are drawn, a click on `+ 24 more` draws them all,
+        // and a click on one of those stands on it
+        let d = dir("procmore");
+        let mut body = format!("{}\n", HEADER);
+        let mut table = String::from("row,parent_row,parent_state,ppid,exit\n");
+        for i in 0..30 {
+            body.push_str(&row(i, &format!("p{}.exe", i), "C:\\ps.exe", 100 + i));
+            table.push_str(&format!("{},,unknown,99,\n", i));
+        }
+        let file = d.join("t.csv");
+        std::fs::write(&file, body).unwrap();
+        std::fs::write(d.join("t.procs.csv"), table).unwrap();
+        let mut w = Win::open(StartOptions { timelines: vec![file], view: Some("processes".to_string()), ..Default::default() });
+        w.settle();
+        for _ in 0..30 {
+            w.frame();
+        }
+        assert_eq!(w.app.procs.boxes.len(), 6);
+        // a step down the row, so the box for the rest comes into sight
+        let third = w.app.procs.boxes[2].0.center();
+        w.click(third);
+        for _ in 0..30 {
+            w.frame();
+        }
+        assert_eq!(w.app.procs.focus, Some(2));
+        let more = w.app.procs.more_at.expect("a box for the rest");
+        w.click(more);
+        for _ in 0..30 {
+            w.frame();
+        }
+        assert!(w.app.procs.wide);
+        assert_eq!(w.app.procs.vis.iter().filter(|v| v.proc_ix.is_some()).count(), 30);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -311,14 +311,14 @@ pub fn marching_border(painter: &Painter, rect: Rect, time: f64, alive: bool, co
     }
 }
 
-/// The icon of the window: the hound of the logo.
+/// The icon of the window: the head of the hound on a dark plate, in lines thick enough for
+/// the size a taskbar scales it to (`resources/caarea_icon.png`, drawn from the logo).
 pub fn window_icon() -> egui::IconData {
-    match image::load_from_memory(include_bytes!("../../resources/caarea_logo.png")) {
+    match image::load_from_memory(include_bytes!("../../resources/caarea_icon.png")) {
         Ok(img) => {
-            let side = img.width().min(img.height());
-            let square = img.crop_imm((img.width() - side) / 2, (img.height() - side) / 2, side, side);
-            let small = square.resize_exact(256, 256, image::imageops::FilterType::Triangle).to_rgba8();
-            egui::IconData { rgba: small.into_raw(), width: 256, height: 256 }
+            let rgba = img.to_rgba8();
+            let (width, height) = (rgba.width(), rgba.height());
+            egui::IconData { rgba: rgba.into_raw(), width, height }
         }
         Err(_) => egui::IconData::default(),
     }

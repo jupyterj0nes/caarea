@@ -30,6 +30,13 @@ fn main() {
         }
         return;
     }
+    // The window asked for by a shortcut or by another program (`--ui` and no shell behind):
+    // the console Windows made for this process is its own, and is let go as well. From a
+    // shell the console is the shell's and stays, with what the run says.
+    #[cfg(all(feature = "ui", windows))]
+    if std::env::args_os().any(|a| a == "--ui") {
+        own_console();
+    }
     if let Err(e) = run() {
         caarea::progress::emit("error", serde_json::json!({"message": e.to_string()}));
         eprintln!("Error: {}", e);

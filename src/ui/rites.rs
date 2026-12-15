@@ -286,7 +286,7 @@ impl RunState {
                 r.absorb(&v, at);
             }
         };
-        feed(&mut r, r#"{"event":"start","version":"0.4.3","threads":12}"#, now - 42.0);
+        feed(&mut r, &format!(r#"{{"event":"start","version":"{}","threads":12}}"#, env!("CARGO_PKG_VERSION")), now - 42.0);
         feed(&mut r, r#"{"event":"inventory","images":["D:\\evidence\\SRV-WEB01.E01","D:\\evidence\\WS-FIN-07.vmdk"],"archives":["D:\\evidence\\WS-HR-12-kape.zip"],"blobs":[]}"#, now - 41.0);
         feed(&mut r, r#"{"event":"image_start","image":"D:\\evidence\\SRV-WEB01.E01"}"#, now - 40.0);
         feed(&mut r, r#"{"event":"image_done","image":"D:\\evidence\\SRV-WEB01.E01","host":"SRV-WEB01","shadow_copies":2}"#, now - 30.0);

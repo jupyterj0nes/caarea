@@ -78,7 +78,7 @@ None of this changes the output: files are listed and sorted first, parsed in th
 
 ## The window
 
-`--process-tree` writes `<output>.procs.csv` next to the timeline: which row started which. `--ui` opens the window, and so does a double click on the binary: evidence is dropped on it (or given with `-d` / `-f`), a case (`--ui-case <name>.caarea`) keeps it with the options of the run, and the timeline is read there (`--ui-timeline`, `--ui-view`, `--ui-host`, `--ui-filter contains=COLUMN:TEXT`, `--ui-event` for rows named by agentc00pr, `--ui-still`, `--ui-renderer`, `--ui-shot`). `-o` is not required with it. `--progress-json` prints the run as one JSON object a line, for a program that drives caarea. A build with `--no-default-features` has no window. [The window →](window.md)
+`--process-tree` writes `<output>.procs.csv` next to the timeline: which row started which. `--ui` opens the window, and so does a double click on the binary: evidence is dropped on it (or given with `-d` / `-f`), a case (`--ui-case <name>.caarea`) keeps it with the options of the run, and the timeline is read there (`--ui-timeline`, `--ui-view`, `--ui-host`, `--ui-filter contains=COLUMN:TEXT`, `--ui-event` for rows named by agentc00pr, `--ui-sources`, `--ui-still`, `--ui-renderer`, `--ui-shot`). `-o` is not required with it. `--progress-json` prints the run as one JSON object a line, for a program that drives caarea. A build with `--no-default-features` has no window. [The window →](window.md)
 
 ## What comes back
 

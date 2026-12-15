@@ -15,14 +15,19 @@ const SLOT: f32 = 60.0;
 /// Children of a process drawn before the rest become one "more" box.
 const MAX_CHILDREN: usize = 9;
 const MAX_SIBLINGS: usize = 5;
+/// What `+ N more` opens up to, for the brothers and for what a process started.
+const MAX_WIDE: usize = 60;
 const DEPTH_BELOW: usize = 3;
 const MAX_ANCESTORS: usize = 5;
 
 /// A box of the tree as drawn.
 #[derive(Debug, Clone)]
 pub struct Vis {
-    /// The process, or `None` for a box that stands for `more` processes not drawn.
+    /// The process, or `None` for a box that stands for `more` processes not drawn, or for
+    /// a creator no row starts (`ghost`).
     pub proc_ix: Option<usize>,
+    /// The creator no row starts that this box stands for.
+    pub ghost: Option<usize>,
     pub more: usize,
     pub depth: usize,
     /// Where it stands, in slots from the top.
@@ -45,7 +50,15 @@ pub struct State {
     starts_host: Option<usize>,
     pub pan: Vec2,
     cam: Vec2,
-    laid_for: Option<(usize, usize, usize)>,
+    /// `+ N more` was clicked: the boxes it stood for are drawn, until the focus moves.
+    pub wide: bool,
+    laid_for: Option<(usize, usize, usize, bool)>,
+    /// Where the boxes of the processes were drawn in the last frame.
+    #[cfg(test)]
+    pub boxes: Vec<(Rect, usize)>,
+    /// Where a `+ N more` box was drawn in the last frame.
+    #[cfg(test)]
+    pub more_at: Option<Pos2>,
 }
 
 impl State {
@@ -55,12 +68,19 @@ impl State {
             self.focus = Some(proc_ix);
             self.since = time;
             self.pan = Vec2::ZERO;
+            self.wide = false;
         }
     }
 }
 
 /// The boxes to draw around a focus: the line above it, its brothers, and what it started.
 pub fn layout(host: &Host, rows: &[Row], focus: usize) -> Vec<Vis> {
+    layout_as(host, rows, focus, false)
+}
+
+/// [`layout`], with the boxes a `+ N more` stands for drawn too when `wide`.
+pub fn layout_as(host: &Host, rows: &[Row], focus: usize, wide: bool) -> Vec<Vis> {
+    let (max_children, max_siblings) = if wide { (MAX_WIDE, MAX_WIDE) } else { (MAX_CHILDREN, MAX_SIBLINGS) };
     let procs = &host.procs;
     let mut chain = Vec::new();
     let mut cur = focus;
@@ -75,54 +95,67 @@ pub fn layout(host: &Host, rows: &[Row], focus: usize) -> Vec<Vis> {
     }
     chain.reverse();
     let mut vis: Vec<Vis> = Vec::new();
-    for (d, &a) in chain.iter().enumerate() {
-        vis.push(Vis { proc_ix: Some(a), more: 0, depth: d, y: 0.0, parent: d.checked_sub(1), on_trail: true, beside: false });
+    // the head of the line was started by a process no row starts: it stands first
+    let head = chain.first().copied().unwrap_or(focus);
+    let ghost = procs[head].ghost.filter(|_| procs[head].parent.is_none());
+    if ghost.is_some() {
+        vis.push(Vis { proc_ix: None, ghost, more: 0, depth: 0, y: 0.0, parent: None, on_trail: true, beside: false });
     }
-    let focus_depth = chain.len();
+    let base = vis.len();
+    for (d, &a) in chain.iter().enumerate() {
+        vis.push(Vis { proc_ix: Some(a), ghost: None, more: 0, depth: d + base, y: 0.0, parent: (d + base).checked_sub(1), on_trail: true, beside: false });
+    }
+    let focus_depth = chain.len() + base;
     let parent_vis = focus_depth.checked_sub(1);
     // the flagged first, then in the order they started
     let ordered = |list: &[usize]| {
         let mut v: Vec<usize> = list.to_vec();
         v.sort_by(|&a, &b| {
             let (ra, rb) = (&rows[procs[a].row], &rows[procs[b].row]);
-            rb.flagged().cmp(&ra.flagged()).then(procs[a].start.partial_cmp(&procs[b].start).unwrap_or(std::cmp::Ordering::Equal)).then(a.cmp(&b))
+            rb.flagged().cmp(&ra.flagged()).then(procs[a].start.total_cmp(&procs[b].start)).then(a.cmp(&b))
         });
         v
     };
-    // brothers of the focus above it, the focus, the rest of the brothers below
-    let brothers: Vec<usize> = match procs[focus].parent {
-        Some(p) => ordered(&procs[p].children).into_iter().filter(|&c| c != focus).collect(),
-        None => Vec::new(),
+    // the brothers of the focus in their order, the focus at its place among them: the ones
+    // around it are drawn, so a step to the next brother moves along the row of them
+    let family: Vec<usize> = match (procs[focus].parent, procs[focus].ghost) {
+        (Some(p), _) => ordered(&procs[p].children),
+        (None, Some(g)) => ordered(&host.ghosts[g].children),
+        _ => vec![focus],
     };
-    let shown_brothers = brothers.len().min(MAX_SIBLINGS);
-    let above = shown_brothers / 2;
-    for &b in &brothers[..above] {
-        vis.push(Vis { proc_ix: Some(b), more: 0, depth: focus_depth, y: 0.0, parent: parent_vis, on_trail: false, beside: true });
+    let at = family.iter().position(|&c| c == focus).unwrap_or(0);
+    let last = (at.saturating_sub(max_siblings / 2) + max_siblings + 1).min(family.len());
+    let first = last.saturating_sub(max_siblings + 1);
+    let (before, after) = (&family[first..at], &family[(at + 1).min(last)..last]);
+    let left_out = family.len() - (last - first);
+    for &b in before {
+        vis.push(Vis { proc_ix: Some(b), ghost: None, more: 0, depth: focus_depth, y: 0.0, parent: parent_vis, on_trail: false, beside: true });
     }
     let focus_vis = vis.len();
-    vis.push(Vis { proc_ix: Some(focus), more: 0, depth: focus_depth, y: 0.0, parent: parent_vis, on_trail: true, beside: false });
-    fn grow(vis: &mut Vec<Vis>, host: &Host, at: usize, left: usize, ordered: &dyn Fn(&[usize]) -> Vec<usize>) {
+    vis.push(Vis { proc_ix: Some(focus), ghost: None, more: 0, depth: focus_depth, y: 0.0, parent: parent_vis, on_trail: true, beside: false });
+    fn grow(vis: &mut Vec<Vis>, host: &Host, at: usize, left: usize, most: usize, ordered: &dyn Fn(&[usize]) -> Vec<usize>) {
         if left == 0 {
             return;
         }
         let Some(p) = vis[at].proc_ix else { return };
         let kids = ordered(&host.procs[p].children);
         let depth = vis[at].depth + 1;
-        for &k in kids.iter().take(MAX_CHILDREN) {
-            vis.push(Vis { proc_ix: Some(k), more: 0, depth, y: 0.0, parent: Some(at), on_trail: false, beside: false });
+        for &k in kids.iter().take(most) {
+            vis.push(Vis { proc_ix: Some(k), ghost: None, more: 0, depth, y: 0.0, parent: Some(at), on_trail: false, beside: false });
             let ix = vis.len() - 1;
-            grow(vis, host, ix, left - 1, ordered);
+            // only what the focus itself started opens wide
+            grow(vis, host, ix, left - 1, MAX_CHILDREN, ordered);
         }
-        if kids.len() > MAX_CHILDREN {
-            vis.push(Vis { proc_ix: None, more: kids.len() - MAX_CHILDREN, depth, y: 0.0, parent: Some(at), on_trail: false, beside: false });
+        if kids.len() > most {
+            vis.push(Vis { proc_ix: None, ghost: None, more: kids.len() - most, depth, y: 0.0, parent: Some(at), on_trail: false, beside: false });
         }
     }
-    grow(&mut vis, host, focus_vis, DEPTH_BELOW, &ordered);
-    for &b in &brothers[above..shown_brothers] {
-        vis.push(Vis { proc_ix: Some(b), more: 0, depth: focus_depth, y: 0.0, parent: parent_vis, on_trail: false, beside: true });
+    grow(&mut vis, host, focus_vis, DEPTH_BELOW, max_children, &ordered);
+    for &b in after {
+        vis.push(Vis { proc_ix: Some(b), ghost: None, more: 0, depth: focus_depth, y: 0.0, parent: parent_vis, on_trail: false, beside: true });
     }
-    if brothers.len() > shown_brothers {
-        vis.push(Vis { proc_ix: None, more: brothers.len() - shown_brothers, depth: focus_depth, y: 0.0, parent: parent_vis, on_trail: false, beside: true });
+    if left_out > 0 {
+        vis.push(Vis { proc_ix: None, ghost: None, more: left_out, depth: focus_depth, y: 0.0, parent: parent_vis, on_trail: false, beside: true });
     }
     // a box with nothing under it takes the next slot; one with boxes under it stands at
     // the middle of them. The boxes were added parent first, so the pass runs backwards.
@@ -159,7 +192,7 @@ fn starts_of(host: &Host, rows: &[Row]) -> Vec<usize> {
     let mut flagged: Vec<usize> = (0..host.procs.len()).filter(|&p| rows[host.procs[p].row].flagged()).collect();
     flagged.sort_by(|&a, &b| {
         let (ra, rb) = (&rows[host.procs[a].row], &rows[host.procs[b].row]);
-        rb.score.cmp(&ra.score).then(host.procs[a].start.partial_cmp(&host.procs[b].start).unwrap_or(std::cmp::Ordering::Equal))
+        rb.score.cmp(&ra.score).then(host.procs[a].start.total_cmp(&host.procs[b].start))
     });
     flagged.truncate(400);
     let mut heads: Vec<usize> = (0..host.procs.len()).filter(|&p| host.procs[p].parent.is_none() && !host.procs[p].children.is_empty()).collect();
@@ -192,9 +225,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         }
     }
     if let Some(focus) = app.procs.focus.filter(|_| host_has) {
-        let key = (host_ix, focus, app.t.hosts[host_ix].procs.len());
+        let key = (host_ix, focus, app.t.hosts[host_ix].procs.len(), app.procs.wide);
         if app.procs.laid_for != Some(key) {
-            app.procs.vis = layout(&app.t.hosts[host_ix], &app.t.rows, focus);
+            app.procs.vis = layout_as(&app.t.hosts[host_ix], &app.t.rows, focus, app.procs.wide);
             app.procs.laid_for = Some(key);
         }
     }
@@ -271,7 +304,14 @@ fn tree(app: &mut App, ui: &mut egui::Ui, rect: Rect, host_ix: usize, actions: &
     let vis = &app.procs.vis;
     let Some(focus_vis) = vis.iter().position(|v| v.proc_ix == Some(focus) && v.on_trail) else { return };
     // the focus stands a third of the way in, at mid height; the view glides to it
-    let focus_at = vec2(vis[focus_vis].depth as f32 * COL, vis[focus_vis].y * SLOT) + NODE * 0.5;
+    // (at the height of the middle of the row of its brothers, so the row is all in sight;
+    // a row opened wide is longer than the view, and the focus is what is kept in it)
+    let row = vis.iter().filter(|v| v.depth == vis[focus_vis].depth && (v.beside || v.on_trail));
+    let (top, bottom) = row.fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v.y), hi.max(v.y)));
+    // (never so far from the focus that it leaves the view: what it started may be tall)
+    let at = vis[focus_vis].y;
+    let mid = if app.procs.wide { at } else { ((top + bottom) * 0.5).clamp(at - 2.5, at + 2.5) };
+    let focus_at = vec2(vis[focus_vis].depth as f32 * COL, mid * SLOT) + NODE * 0.5;
     let target = vec2(rect.width() * 0.5, rect.height() * 0.46) - focus_at + app.procs.pan;
     let dt = ui.input(|i| i.stable_dt).min(0.1);
     if app.motion && app.time - app.procs.since > 0.02 {
@@ -330,17 +370,52 @@ fn tree(app: &mut App, ui: &mut egui::Ui, rect: Rect, host_ix: usize, actions: &
     // the boxes
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let mut hovered: Option<usize> = None;
+    let mut more_hovered = false;
+    #[cfg(test)]
+    let mut drawn: Vec<(Rect, usize)> = Vec::new();
+    #[cfg(test)]
+    let mut more_at: Option<Pos2> = None;
     for (i, v) in vis.iter().enumerate() {
         let r = box_rect(origin, v);
         if !rect.intersects(r.expand(20.0)) {
             continue;
         }
+        if let Some(g) = v.ghost {
+            // known by what the processes it started say of it: drawn, fainter, not to stand on
+            let ghost = &host.ghosts[g];
+            let hot = pointer.is_some_and(|q| r.contains(q) && rect.contains(q));
+            p.rect_filled(r, 5.0, tint(theme::PANEL, 0.55));
+            p.rect_stroke(r, 5.0, Stroke::new(1.0, tint(theme::TRAIL, 0.45)), egui::StrokeKind::Inside);
+            let clip = p.with_clip_rect(r.shrink2(vec2(8.0, 0.0)).intersect(rect));
+            clip.text(r.left_top() + vec2(10.0, 13.0), Align2::LEFT_CENTER, short(ghost.name(), 22), theme::mono(12.5), theme::DIM);
+            let sub = if ghost.pid > 0 { format!("PID {} · no row of its own", ghost.pid) } else { "no row of its own".to_string() };
+            clip.text(r.left_top() + vec2(10.0, 31.0), Align2::LEFT_CENTER, sub, theme::sans(11.0), theme::FAINT);
+            if hot {
+                ground.clone().on_hover_text_at_pointer(format!("{}\nNo row starts this process: it was running before the logs begin, or its start was not logged. It is known by the {} process(es) that name it as their creator.", ghost.image, ghost.children.len()));
+            }
+            continue;
+        }
         let Some(p_ix) = v.proc_ix else {
-            p.rect_stroke(r.shrink2(vec2(30.0, 8.0)), 5.0, Stroke::new(1.0, tint(theme::TRACE, 0.8)), egui::StrokeKind::Inside);
-            p.text(r.center(), Align2::CENTER_CENTER, format!("+ {} more", v.more), theme::sans(12.0), theme::DIM);
+            // the processes not drawn: a click draws them
+            let small = r.shrink2(vec2(30.0, 8.0));
+            // (the brothers of the focus and what the focus started open; the rest is opened
+            // by standing on its process)
+            let opens = !app.procs.wide && (v.beside || v.parent == Some(focus_vis));
+            let hot = opens && pointer.is_some_and(|q| small.contains(q) && rect.contains(q));
+            if hot {
+                more_hovered = true;
+            }
+            p.rect_stroke(small, 5.0, Stroke::new(1.0, tint(if hot { theme::TRAIL } else { theme::TRACE }, 0.8)), egui::StrokeKind::Inside);
+            p.text(r.center(), Align2::CENTER_CENTER, format!("+ {} more", v.more), theme::sans(12.0), if hot { theme::WOOL } else { theme::DIM });
+            #[cfg(test)]
+            {
+                more_at = Some(small.center());
+            }
             continue;
         };
         let row = &t.rows[host.procs[p_ix].row];
+        #[cfg(test)]
+        drawn.push((r, p_ix));
         let is_focus = p_ix == focus && v.on_trail;
         let hot = pointer.is_some_and(|q| r.contains(q) && rect.contains(q));
         if hot {
@@ -385,8 +460,24 @@ fn tree(app: &mut App, ui: &mut egui::Ui, rect: Rect, host_ix: usize, actions: &
     // the line that led here, in words
     let mut chain: Vec<&str> = t.ancestors(host_ix, focus, MAX_ANCESTORS).iter().rev().map(|&a| t.rows[host.procs[a].row].name()).collect();
     chain.push(t.rows[host.procs[focus].row].name());
+    let above = t.ghost_above(host_ix, focus, MAX_ANCESTORS).map(|g| format!("({})", g.name()));
+    if let Some(above) = &above {
+        chain.insert(0, above);
+    }
     p.text(rect.left_top() + vec2(16.0, 16.0), Align2::LEFT_CENTER, "THE TRAIL", theme::sans(11.0), theme::DIM);
     p.text(rect.left_top() + vec2(16.0, 34.0), Align2::LEFT_CENTER, chain.join("  >  "), theme::mono(13.0), theme::TRAIL);
+    if more_hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ground.clone().on_hover_text_at_pointer("Draw the processes this box stands for");
+        if ground.clicked() {
+            app.procs.wide = true;
+        }
+    }
+    #[cfg(test)]
+    {
+        app.procs.boxes = drawn;
+        app.procs.more_at = more_at;
+    }
     p.text(rect.right_top() + vec2(-16.0, 16.0), Align2::RIGHT_CENTER, "click a process to stand on it · drag to move · double click to come back", theme::sans(11.0), theme::DIM);
 }
 
@@ -499,7 +590,7 @@ mod tests {
         let mut h = Host::default();
         let mut rows = Vec::new();
         for (i, p) in parents.iter().enumerate() {
-            h.procs.push(Proc { row: i, parent: *p, parent_exited: false, children: Vec::new(), start: i as f64, end: None });
+            h.procs.push(Proc { row: i, parent: *p, parent_exited: false, children: Vec::new(), start: i as f64, end: None, ghost: None });
             rows.push(Row { process: format!("p{}.exe", i).into(), ..Default::default() });
         }
         for (i, p) in parents.iter().enumerate() {
@@ -527,6 +618,48 @@ mod tests {
         }
         // a parent stands at the middle of what it started
         assert_eq!(at(2).y, (at(3).y + at(4).y) / 2.0);
+    }
+
+    #[test]
+    fn a_creator_no_row_starts_stands_at_the_head_with_the_others_it_started() {
+        // a creator with no row started 0 and 2; 0 started 1
+        let (mut h, rows) = host(&[None, Some(0), None]);
+        h.ghosts.push(data::Ghost { image: "C:\\x\\powershell.exe".into(), pid: 8344, children: vec![0, 2] });
+        h.procs[0].ghost = Some(0);
+        h.procs[2].ghost = Some(0);
+        let vis = layout(&h, &rows, 0);
+        // the creator first, then the focus and its brother under it, then what the focus started
+        assert_eq!((vis[0].ghost, vis[0].proc_ix, vis[0].depth, vis[0].parent), (Some(0), None, 0, None));
+        let at = |p: usize| vis.iter().find(|v| v.proc_ix == Some(p)).unwrap();
+        assert_eq!((at(0).depth, at(0).parent, at(0).on_trail), (1, Some(0), true));
+        assert_eq!((at(2).depth, at(2).parent, at(2).beside), (1, Some(0), true));
+        assert_eq!(at(1).depth, 2);
+        // from the process down the line, the creator still heads it
+        let vis = layout(&h, &rows, 1);
+        assert_eq!(vis.iter().map(|v| (v.ghost, v.proc_ix, v.depth)).collect::<Vec<_>>(), vec![(Some(0), None, 0), (None, Some(0), 1), (None, Some(1), 2)]);
+        // a process with a row for its creator has no such box
+        let (h, rows) = host(&[None, Some(0)]);
+        assert!(layout(&h, &rows, 1).iter().all(|v| v.ghost.is_none()));
+    }
+
+    #[test]
+    fn a_step_to_the_next_brother_moves_along_the_row_of_them() {
+        // one process started twenty
+        let mut parents = vec![None];
+        parents.extend(std::iter::repeat(Some(0)).take(20));
+        let (h, rows) = host(&parents);
+        let beside = |focus: usize, wide: bool| -> (Vec<usize>, usize) {
+            let vis = layout_as(&h, &rows, focus, wide);
+            (vis.iter().filter(|v| v.depth == 1).filter_map(|v| v.proc_ix).collect(), vis.iter().filter(|v| v.depth == 1 && v.proc_ix.is_none()).map(|v| v.more).sum())
+        };
+        // the first: itself and the five after it; in the middle: two before, three after
+        assert_eq!(beside(1, false), (vec![1, 2, 3, 4, 5, 6], 14));
+        assert_eq!(beside(10, false), (vec![8, 9, 10, 11, 12, 13], 14));
+        assert_eq!(beside(11, false), (vec![9, 10, 11, 12, 13, 14], 14));
+        // the last: the five before it
+        assert_eq!(beside(20, false), (vec![15, 16, 17, 18, 19, 20], 14));
+        // opened wide, all of them, in their order
+        assert_eq!(beside(10, true), ((1..=20).collect(), 0));
     }
 
     #[test]
