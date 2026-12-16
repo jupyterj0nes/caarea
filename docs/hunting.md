@@ -78,6 +78,14 @@ Before the rules run, CAAREA rebuilds the process tree of every host from the cr
 
 The tree also completes the timeline where the parser could only give a number: auditd and `pacct` rows show `/usr/bin/sudo (PID: 12493)` instead of `PID: 12493`, and Security 4688 from Windows 7 / 2008 R2 / 2012, which has no `ParentProcessName`, gets the creator's name the same way. A resolved name always keeps its `(PID: n)` so it can be told from one the log wrote. Rows outside a `--toi` window still feed the tree; they just report nothing.
 
+`--process-tree` writes that tree next to the timeline as `<output>.procs.csv`, a line for every row that starts a process: `row`, `parent_row`, `parent_state`, `ppid`, `exit` and `session`, the logon session the process ran in (the logon ID of Security 4688, the target's when the event names one, and of Sysmon 1; the `ses` of auditd). The window draws its tree and its logon sessions from it.
+
+## Rules of your own, in the window
+
+The rules above are compiled in and run while the evidence is read. The window has a second kind, the analyst's, in its `Hunt` view: twenty-eight to start from, each a sentence over the columns of the timeline, to read, change, switch off and fire over the open table. The parent and child ones are this page's genealogy, written so they can be edited; `WINDOWS-FAMILY-TREE` holds the whole table of who starts what (`EXPECTED_PARENTS`, `ALLOWED_CHILDREN` and the programs that never start a shell) as lines to read and change. A fire writes nothing into the CSV: `hunt`, `hunt_score` and `hunt_why` stay the engine's. They see only what the timeline holds, so the integrity level of a process or a parent that had exited stay out of their reach. [The hunt of your own](window.md#the-hunt-of-your-own).
+
+The window also gathers what the engine flagged into chapters, the flagged rows of a host less than ten minutes apart, so a burst of activity is read whole and in order. [The timeline](window.md#the-timeline).
+
 ## How `hunt_score` is measured
 
 A rule's points are not chosen: they are how often its pattern fires on stock, clean hosts, on masstin's scale (one hit in 128 reference rows is 21 points, one in a thousand 30; a pattern that never fired gets the bound the corpus gives, `-10 · log10(1 / (rows + 1))`, 39 points on the 8,671 rows of the reference). `scripts/measure_rarity.ps1` runs `caarea --hunt` over the reference evidence, leaves out the rows the lab scripts planted, counts the hits of every pattern (a rule with several, `PATH-SCRATCH` per folder family, `NAM-RANDOM` per shape, is measured per pattern) and rewrites the table in `src/hunt/rarity.rs`, which records the corpus with it.

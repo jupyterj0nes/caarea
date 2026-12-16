@@ -99,7 +99,7 @@ The rules only state what a documented source states: the expected-parent and al
 | Process hunting: rules, process tree, how `hunt_score` is measured, the clean reference | [docs/hunting.md](docs/hunting.md) |
 | Carving: what is looked for in raw bytes and how a structure proves itself | [docs/carving.md](docs/carving.md) |
 | Time zones of Linux logs | [docs/time-zones.md](docs/time-zones.md) |
-| The window: a double click, evidence dropped on it, cases, filters by cell, the process tree, agentc00pr | [docs/window.md](docs/window.md) |
+| The window: a double click, evidence dropped on it, cases, the story the hunt tells in chapters, filters by cell, the process tree and what each logon session ran, rules of your own to fire, agentc00pr | [docs/window.md](docs/window.md) |
 | Every command-line option | [docs/cli.md](docs/cli.md) |
 | What is done and what is next | [ROADMAP.md](ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md) |
 

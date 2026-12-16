@@ -449,6 +449,31 @@ arXiv 2008.04676) for the local-prevalence idea of H4.
 - **H6 (optional)**: Sigma `process_creation` subset (`Image`, `CommandLine`,
   `ParentImage`, `User`, `contains|startswith|endswith|all|re`).
 
+### The window (v0.5.0, branch `ui-window`)
+
+Done: evidence in, the case, the run drawn, the timeline (hosts, tracks by source, dates,
+filters by cell), the process tree with creators that have no row, **logon sessions** (the
+sixth column of `<output>.procs.csv`), **rules of the analyst** (`src/ui/rules.rs`,
+`src/ui/lab.rs`: twenty-eight starters, `WINDOWS-FAMILY-TREE` built from the consts of
+`hunt::genealogy`, kept in `rules.json`, fired over the open table), **the story in
+chapters** (`src/ui/story.rs`: flagged rows of a host less than ten minutes apart), the
+process in focus said as a sentence, what each source proves (`src/ui/lore.rs`).
+
+Open:
+
+- The session of Sysmon 1 is read but was checked only on the lab's Security 4688 and
+  auditd rows: check it on a Sysmon log.
+- The editor of rules, the table box, the list of sessions and the strip of chapters are
+  covered by events fed to the window in tests; a pass by hand with a mouse is owed.
+- A rules file written before `WINDOWS-FAMILY-TREE` had its last lines keeps the table it
+  has (and `SVCHOST-WRONG-PARENT` / `LSASS-WRONG-PARENT`, since dropped from the
+  starters): `Bring back the rules the window comes with` replaces them. Retired starters
+  could be taken out on open when the analyst never changed them.
+- The rules of the window as Sigma in and out (with H6).
+- The processes view has the sentence and the sessions; a bolder way to read a tree (a
+  replay of a session in time, for one) is still an idea.
+- v0.5.0 is not tagged nor merged to `main`.
+
 ## Open decisions
 
 - Provenance vocabulary change renames today's `[vss:…]` suffix. Agreed in
