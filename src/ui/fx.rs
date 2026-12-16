@@ -108,6 +108,24 @@ pub fn diamond(painter: &Painter, c: Pos2, r: f32, color: Color32) {
 
 /// The outline of a ridge, left to right: peaks and saddles that are the same for the same
 /// `seed`, between `base` (the foot, lower on screen) and `base - height`.
+/// Which way a chevron points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Way {
+    Up,
+    Down,
+    Right,
+}
+
+/// A chevron: two strokes that meet at a point, `size` from its middle.
+pub fn chevron(painter: &Painter, c: Pos2, size: f32, way: Way, stroke: egui::Stroke) {
+    let (a, tip, b) = match way {
+        Way::Down => (pos2(c.x - size, c.y - size * 0.5), pos2(c.x, c.y + size * 0.5), pos2(c.x + size, c.y - size * 0.5)),
+        Way::Up => (pos2(c.x - size, c.y + size * 0.5), pos2(c.x, c.y - size * 0.5), pos2(c.x + size, c.y + size * 0.5)),
+        Way::Right => (pos2(c.x - size * 0.5, c.y - size), pos2(c.x + size * 0.5, c.y), pos2(c.x - size * 0.5, c.y + size)),
+    };
+    painter.add(egui::Shape::line(vec![a, tip, b], stroke));
+}
+
 fn ridge(rect: Rect, seed: u32, base: f32, height: f32, peaks: u32) -> Vec<Pos2> {
     let mut pts = Vec::with_capacity(peaks as usize * 2 + 2);
     let step = rect.width() / peaks as f32;

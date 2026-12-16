@@ -314,8 +314,18 @@ pub struct Ask {
     pub window: Option<(f64, f64)>,
     pub clauses: Vec<Clause>,
     pub named: Vec<Named>,
+    /// Rows chosen by something their columns do not say.
+    pub only: Option<Only>,
     /// The text of the Find box, lower case, no spaces at its ends.
     pub search: String,
+}
+
+/// Rows chosen by something their columns do not say: the processes of a logon session,
+/// what a rule fired on. In row order, with what they are in words.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Only {
+    pub said: String,
+    pub rows: Arc<Vec<usize>>,
 }
 
 /// One of the things that hide a row.
@@ -327,6 +337,7 @@ pub enum Hides {
     /// The clause at this index.
     Clause(usize),
     Named,
+    Only,
     Search,
 }
 
@@ -337,7 +348,7 @@ impl Ask {
     }
 
     /// What hides this row; nothing when it is shown.
-    pub fn hides(&self, r: &Row, mark: &Mark) -> Vec<Hides> {
+    pub fn hides(&self, row: usize, r: &Row, mark: &Mark) -> Vec<Hides> {
         let mut out = Vec::new();
         if self.host.is_some_and(|h| r.host_ix as usize != h) {
             out.push(Hides::Host);
@@ -351,6 +362,9 @@ impl Ask {
         out.extend(self.clauses.iter().enumerate().filter(|(_, c)| !c.passes(r, mark)).map(|(i, _)| Hides::Clause(i)));
         if !self.named.is_empty() && !self.named.iter().any(|n| n.matches(r)) {
             out.push(Hides::Named);
+        }
+        if self.only.as_ref().is_some_and(|o| o.rows.binary_search(&row).is_err()) {
+            out.push(Hides::Only);
         }
         if !self.search.is_empty() && !r.holds(&self.search, mark) {
             out.push(Hides::Search);
@@ -379,6 +393,9 @@ impl Ask {
             .filter(|&i| {
                 // looked at every few thousand rows: a stale question costs little
                 if i & 0xfff == 0 && stale() {
+                    return false;
+                }
+                if self.only.as_ref().is_some_and(|o| o.rows.binary_search(&i).is_err()) {
                     return false;
                 }
                 let r = &rows[i];
@@ -435,6 +452,38 @@ pub struct Proc {
     pub end: Option<f64>,
     /// Its creator, when no row starts it: the one of `Host::ghosts` its row names.
     pub ghost: Option<usize>,
+    /// The logon session it ran in, where the source names one (index into `Host::sessions`).
+    pub session: Option<usize>,
+}
+
+/// A logon session of a host: what one logon of one account ran, from the first process
+/// that names it to the last. A session is known by the id the source gives it (a Windows
+/// logon id, the `ses` of auditd); the ids start again at every boot, so the same id on two
+/// sides of a boot is two sessions.
+#[derive(Debug, Clone, Default)]
+pub struct Session {
+    /// As the source names it: `0x3e7`, `905467`.
+    pub id: String,
+    /// The account most of its processes name.
+    pub user: String,
+    /// Its processes, in the order they started.
+    pub procs: Vec<usize>,
+    pub first: f64,
+    pub last: f64,
+    /// How many of its processes the hunt flagged.
+    pub flagged: usize,
+}
+
+impl Session {
+    /// The sessions Windows always has, by the id it always gives them.
+    pub fn well_known(&self) -> Option<&'static str> {
+        match self.id.as_str() {
+            "0x3e7" => Some("the system itself (SYSTEM)"),
+            "0x3e4" => Some("NETWORK SERVICE"),
+            "0x3e5" => Some("LOCAL SERVICE"),
+            _ => None,
+        }
+    }
 }
 
 /// A creator no row starts: it ran before the logs begin, or its start was not logged. It is
@@ -466,6 +515,11 @@ pub struct Host {
     pub procs: Vec<Proc>,
     /// Creators that have no row of their own.
     pub ghosts: Vec<Ghost>,
+    /// The logon sessions its processes ran in, in the order they began.
+    pub sessions: Vec<Session>,
+    /// The process table says which session each process ran in (one written before
+    /// sessions were kept does not).
+    pub sessions_known: bool,
     /// The tree was guessed from names: no process table came with the timeline.
     pub guessed: bool,
 }
@@ -998,12 +1052,19 @@ impl Timeline {
             mine.significant += h.significant;
             mine.candidate += h.candidate;
             mine.guessed |= h.guessed;
+            mine.sessions_known |= h.sessions_known;
             mine.procs.reserve_exact(h.procs.len());
             let ghost_base = mine.ghosts.len();
+            let session_base = mine.sessions.len();
+            for mut session in h.sessions {
+                session.procs.iter_mut().for_each(|c| *c += base);
+                mine.sessions.push(session);
+            }
             for mut p in h.procs {
                 p.row += base_row;
                 p.parent = p.parent.map(|x| x + base);
                 p.ghost = p.ghost.map(|g| g + ghost_base);
+                p.session = p.session.map(|x| x + session_base);
                 p.children.iter_mut().for_each(|c| *c += base);
                 mine.procs.push(p);
             }
@@ -1049,7 +1110,7 @@ impl Timeline {
             if is_process_start(&self.rows[row].artifact) {
                 let h = self.rows[row].host_ix as usize;
                 let start = self.rows[row].secs;
-                self.hosts[h].procs.push(Proc { row, parent: None, parent_exited: false, children: Vec::new(), start, end: None, ghost: None });
+                self.hosts[h].procs.push(Proc { row, parent: None, parent_exited: false, children: Vec::new(), start, end: None, ghost: None, session: None });
                 self.proc_of.push((row as u32, h as u32, self.hosts[h].procs.len() as u32 - 1));
                 starts.push(row);
             }
@@ -1058,12 +1119,23 @@ impl Timeline {
         let mut links: Vec<(usize, usize, bool)> = Vec::new();
         // the PID of the creator of a row, where the process table gives it
         let mut creator_pid: HashMap<usize, u32> = HashMap::new();
+        // the session of a row, where the process table gives it
+        let mut session_of: HashMap<usize, String> = HashMap::new();
         match table {
             Some(text) => {
+                let with_sessions = text.lines().next().is_some_and(|head| head.split(',').any(|c| c.trim() == "session"));
+                if with_sessions {
+                    for &row in &starts {
+                        self.hosts[self.rows[row].host_ix as usize].sessions_known = true;
+                    }
+                }
                 for line in text.lines().skip(1) {
                     let mut it = line.split(',');
                     let (Some(row), Some(parent), Some(state), ppid, exit) = (it.next(), it.next(), it.next(), it.next(), it.next()) else { continue };
                     let Ok(row) = row.parse::<usize>() else { continue };
+                    if let Some(id) = it.next().map(str::trim).filter(|id| !id.is_empty() && with_sessions) {
+                        session_of.insert(row, id.to_string());
+                    }
                     if let Some(pid) = ppid.and_then(|p| p.parse::<u32>().ok()).filter(|&p| p > 0) {
                         creator_pid.insert(row, pid);
                     }
@@ -1161,7 +1233,54 @@ impl Timeline {
                 host.ghosts[g].children.push(c);
                 host.procs[c].ghost = Some(g);
             }
+            // the sessions: the processes that name one id, until a boot hands the ids out again
+            let mut open: HashMap<&str, (usize, f64)> = HashMap::new();
+            let mut order: Vec<usize> = (0..host.procs.len()).collect();
+            order.sort_by(|&a, &b| host.procs[a].start.total_cmp(&host.procs[b].start).then(a.cmp(&b)));
+            for c in order {
+                let Some(id) = session_of.get(&host.procs[c].row) else { continue };
+                let at = host.procs[c].start;
+                let same = open.get(id.as_str()).copied().filter(|&(_, last)| !(at.is_finite() && last.is_finite() && between(&boots[h], last, at)));
+                let s = match same {
+                    Some((s, _)) => s,
+                    None => {
+                        host.sessions.push(Session { id: id.clone(), first: at, last: at, ..Default::default() });
+                        host.sessions.len() - 1
+                    }
+                };
+                if at.is_finite() || same.is_none() {
+                    open.insert(id.as_str(), (s, if at.is_finite() { at } else { same.map_or(f64::NAN, |(_, last)| last) }));
+                }
+                let session = &mut host.sessions[s];
+                session.procs.push(c);
+                if at.is_finite() {
+                    session.first = if session.first.is_finite() { session.first.min(at) } else { at };
+                    session.last = if session.last.is_finite() { session.last.max(at) } else { at };
+                }
+                session.flagged += self.rows[host.procs[c].row].flagged() as usize;
+                host.procs[c].session = Some(s);
+            }
+            // whose it is: the account most of its processes name
+            for session in &mut host.sessions {
+                let mut votes: HashMap<&str, usize> = HashMap::new();
+                for &c in &session.procs {
+                    let user = self.rows[host.procs[c].row].user.trim();
+                    if !user.is_empty() {
+                        *votes.entry(user).or_default() += 1;
+                    }
+                }
+                session.user = votes.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0))).map(|(user, _)| user.to_string()).unwrap_or_default();
+            }
         }
+    }
+
+    /// The rows of the processes of some sessions of a host, in row order.
+    pub fn session_rows(&self, host: usize, sessions: &[usize]) -> Vec<usize> {
+        let h = &self.hosts[host];
+        let mut rows: Vec<usize> = sessions.iter().filter_map(|&s| h.sessions.get(s)).flat_map(|s| s.procs.iter().map(|&p| h.procs[p].row)).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
     }
 
     /// The creator of the head of the line a process is on, when no row starts it.
@@ -1631,9 +1750,9 @@ mod tests {
         // a question that went stale says nothing
         assert_eq!(all.rows(&t, &|| true), None);
         // what hides a row is named, so it can be let go
-        let narrow = Ask { host: Some(1), flagged: true, window: Some((0.0, 1.0)), clauses: vec![Clause::new(Some("process"), "explorer", false), Clause::new(Some("process"), "cmd", false)], named: Vec::new(), search: "zzz".into() };
-        assert_eq!(narrow.hides(&t.rows[0], &t.mark(0)), vec![Hides::Host, Hides::Flagged, Hides::Window, Hides::Clause(1), Hides::Search]);
-        assert!(all.hides(&t.rows[0], &t.mark(0)).is_empty());
+        let narrow = Ask { host: Some(1), flagged: true, window: Some((0.0, 1.0)), clauses: vec![Clause::new(Some("process"), "explorer", false), Clause::new(Some("process"), "cmd", false)], named: Vec::new(), only: None, search: "zzz".into() };
+        assert_eq!(narrow.hides(0, &t.rows[0], &t.mark(0)), vec![Hides::Host, Hides::Flagged, Hides::Window, Hides::Clause(1), Hides::Search]);
+        assert!(all.hides(0, &t.rows[0], &t.mark(0)).is_empty());
     }
 
     #[test]
@@ -1674,6 +1793,58 @@ mod tests {
         assert_eq!(told.hosts[0].procs[1].end, Some(secs_of("2026-11-03T09:05:00.000000Z")));
         assert_eq!(told.hosts[0].procs[0].children, vec![1, 2]);
         assert!(told.hosts[0].ghosts.is_empty(), "every creator named has a row");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_processes_of_a_logon_session_are_one_session_until_a_boot() {
+        let dir = tmp("sessions");
+        let row = |ts: &str, artifact: &str, name: &str, user: &str| format!("\"{}\",\"WS\",\"{}\",1,\"live\",\"\",\"\",\"{}\",\"\",\"{}\",\"\",7,\"{}\",\"Security.evtx\",,,,,", ts, artifact, name, user, name);
+        let body = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            HEADER,
+            row("2026-11-03T09:00:00.000000Z", "evtx:4688", "C:\\Windows\\System32\\cmd.exe", "LAB\\bob"),
+            row("2026-11-03T09:00:01.000000Z", "evtx:4688", "C:\\Windows\\System32\\whoami.exe", "LAB\\bob"),
+            row("2026-11-03T09:00:02.000000Z", "evtx:4688", "C:\\Windows\\System32\\svc.exe", "NT AUTHORITY\\SYSTEM"),
+            // one process of the session names another account: the session is of the one most name
+            row("2026-11-03T09:00:03.000000Z", "evtx:4688", "C:\\Windows\\System32\\net.exe", "LAB\\alice"),
+            // the host boots: the ids are handed out again
+            row("2026-11-03T09:10:00.000000Z", "evtx:4608", "", ""),
+            row("2026-11-03T09:11:00.000000Z", "evtx:4688", "C:\\Windows\\System32\\cmd.exe", "LAB\\eve"),
+            row("2026-11-03T09:12:00.000000Z", "evtx:4688", "C:\\Windows\\System32\\x.exe", "LAB\\eve")
+        );
+        let p = write(&dir, "t.csv", &body);
+        write(&dir, "t.procs.csv", "row,parent_row,parent_state,ppid,exit,session\n0,,unknown,0,,0x1a\n1,0,found,10,,0x1a\n2,,unknown,0,,0x3e7\n3,,unknown,0,,0x1a\n5,,unknown,0,,0x1a\n6,,unknown,0,,\n");
+        let mut t = Timeline::default();
+        t.add_file(&p).unwrap();
+        let h = &t.hosts[0];
+        assert!(h.sessions_known);
+        assert_eq!(h.sessions.iter().map(|s| (s.id.as_str(), s.user.as_str(), s.procs.clone())).collect::<Vec<_>>(), vec![("0x1a", "LAB\\bob", vec![0, 1, 3]), ("0x3e7", "NT AUTHORITY\\SYSTEM", vec![2]), ("0x1a", "LAB\\eve", vec![4])]);
+        assert_eq!(h.procs.iter().map(|p| p.session).collect::<Vec<_>>(), vec![Some(0), Some(0), Some(1), Some(0), Some(2), None]);
+        assert_eq!((h.sessions[0].first, h.sessions[0].last), (secs_of("2026-11-03T09:00:00.000000Z"), secs_of("2026-11-03T09:00:03.000000Z")));
+        assert!(h.sessions[1].well_known().is_some() && h.sessions[0].well_known().is_none());
+        // the rows of a session, and of two, in row order
+        assert_eq!(t.session_rows(0, &[0]), [0, 1, 3]);
+        assert_eq!(t.session_rows(0, &[2, 0]), [0, 1, 3, 5]);
+        // only those rows pass, with everything else as it was
+        let only = Ask { only: Some(Only { said: "session 0x1a".into(), rows: Arc::new(t.session_rows(0, &[0])) }), ..Ask::default() };
+        assert_eq!(only.rows(&t, &|| false), Some(vec![0, 1, 3]));
+        assert_eq!(only.hides(2, &t.rows[2], &t.mark(2)), vec![Hides::Only]);
+        assert!(only.hides(3, &t.rows[3], &t.mark(3)).is_empty());
+        // a second file of the same host: its sessions come after these, with its processes
+        let p2 = write(&dir, "more.csv", &format!("{}\n{}\n", HEADER, row("2026-11-03T10:00:00.000000Z", "evtx:4688", "C:\\Windows\\System32\\late.exe", "LAB\\zoe")));
+        write(&dir, "more.procs.csv", "row,parent_row,parent_state,ppid,exit,session\n0,,unknown,0,,0x77\n");
+        let (both, errors) = Timeline::load(&[p.clone(), p2]);
+        assert!(errors.is_empty(), "{:?}", errors);
+        let h = &both.hosts[0];
+        assert_eq!(h.sessions.len(), 4);
+        assert_eq!((h.sessions[3].id.as_str(), h.sessions[3].procs.clone(), h.procs[6].session), ("0x77", vec![6], Some(3)));
+        assert_eq!(both.session_rows(0, &[3]), [7]);
+        // a table written before sessions were kept has none, and says so
+        write(&dir, "t.procs.csv", "row,parent_row,parent_state,ppid,exit\n0,,unknown,0,\n1,0,found,10,\n");
+        let mut old = Timeline::default();
+        old.add_file(&p).unwrap();
+        assert!(old.hosts[0].sessions.is_empty() && !old.hosts[0].sessions_known);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -53,6 +53,20 @@ pub struct State {
     /// `+ N more` was clicked: the boxes it stood for are drawn, until the focus moves.
     pub wide: bool,
     laid_for: Option<(usize, usize, usize, bool)>,
+    /// The list at the side is the sessions of the host, not what stands out.
+    pub by_session: bool,
+    /// The accounts of the host, each with its sessions.
+    pub users: Vec<(String, Vec<usize>)>,
+    /// The accounts whose sessions are in sight in the list.
+    pub users_open: std::collections::HashSet<usize>,
+    /// The sessions being looked at (of `Host::sessions`): none, one, or all those of an account.
+    pub open: Vec<usize>,
+    /// Their processes, in the order they started, and the same as a set.
+    pub open_list: Vec<usize>,
+    pub in_open: std::collections::HashSet<usize>,
+    /// Where the lines of the list of sessions were drawn in the last frame.
+    #[cfg(test)]
+    pub session_lines: Vec<(Pos2, Item)>,
     /// Where the boxes of the processes were drawn in the last frame.
     #[cfg(test)]
     pub boxes: Vec<(Rect, usize)>,
@@ -62,6 +76,42 @@ pub struct State {
 }
 
 impl State {
+    /// Looks at these sessions of a host: their processes are the list at the side and are
+    /// told apart in the tree.
+    pub fn open_sessions(&mut self, host: &Host, sessions: Vec<usize>) {
+        let mut list: Vec<usize> = sessions.iter().filter_map(|&s| host.sessions.get(s)).flat_map(|s| s.procs.iter().copied()).collect();
+        list.sort_by(|&a, &b| host.procs[a].start.total_cmp(&host.procs[b].start).then(a.cmp(&b)));
+        list.dedup();
+        self.in_open = list.iter().copied().collect();
+        self.open_list = list;
+        self.open = sessions;
+        self.by_session = true;
+    }
+
+    /// The lists at the side of a host: where to start, and its accounts with their
+    /// sessions. Made once for a host; those of another host are let go.
+    pub fn sessions_of(&mut self, host_ix: usize, host: &Host, rows: &[Row]) {
+        if self.starts_host == Some(host_ix) {
+            return;
+        }
+        self.starts = starts_of(host, rows);
+        self.starts_host = Some(host_ix);
+        self.close_sessions();
+        self.users = users_of(host);
+        self.users_open = self.users.iter().enumerate().filter(|(_, (_, sessions))| sessions.len() <= 6).map(|(u, _)| u).collect();
+    }
+
+    /// The lists at the side are made again the next time they are drawn.
+    pub fn forget_lists(&mut self) {
+        self.starts_host = None;
+    }
+
+    pub fn close_sessions(&mut self) {
+        self.open.clear();
+        self.open_list.clear();
+        self.in_open.clear();
+    }
+
     pub fn set_focus(&mut self, host: usize, proc_ix: usize, time: f64) {
         if self.host != host || self.focus != Some(proc_ix) {
             self.host = host;
@@ -212,9 +262,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let Some(host_ix) = app.process_host() else { return };
     let host_has = !app.t.hosts[host_ix].procs.is_empty();
     // what the view stands on: the starts of this host, a focus, and its boxes
-    if app.procs.starts_host != Some(host_ix) {
-        app.procs.starts = starts_of(&app.t.hosts[host_ix], &app.t.rows);
-        app.procs.starts_host = Some(host_ix);
+    {
+        let t = app.t.clone();
+        app.procs.sessions_of(host_ix, &t.hosts[host_ix], &t.rows);
     }
     if host_has && (app.procs.host != host_ix || app.procs.focus.is_none()) {
         let first = app.procs.starts.first().copied().unwrap_or(0);
@@ -247,44 +297,261 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     });
 }
 
+/// One line of the list of sessions: an account, or one of its sessions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Item {
+    /// The account at this place of `State::users`.
+    User(usize),
+    Session(usize),
+}
+
+/// The sessions of a host by the account they are of: the busiest account first, the
+/// sessions Windows itself always has last.
+fn users_of(host: &Host) -> Vec<(String, Vec<usize>)> {
+    let mut users: Vec<(String, Vec<usize>)> = Vec::new();
+    for (s, session) in host.sessions.iter().enumerate() {
+        let name = if session.user.is_empty() { "(no account named)".to_string() } else { session.user.clone() };
+        match users.iter_mut().find(|(u, _)| u.eq_ignore_ascii_case(&name)) {
+            Some(u) => u.1.push(s),
+            None => users.push((name, vec![s])),
+        }
+    }
+    let weight = |sessions: &[usize]| (sessions.iter().all(|&s| host.sessions[s].well_known().is_some()), std::cmp::Reverse(sessions.iter().map(|&s| host.sessions[s].procs.len()).sum::<usize>()));
+    users.sort_by(|a, b| weight(&a.1).cmp(&weight(&b.1)).then(a.0.cmp(&b.0)));
+    users
+}
+
+/// A switch of two or three words: the one in use is lit. The one clicked.
+fn switch(ui: &mut egui::Ui, words: &[&str], on: usize) -> Option<usize> {
+    let full = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(full, 30.0), Sense::hover());
+    ui.painter().rect_filled(rect, 8.0, theme::INK_DEEP);
+    ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0, theme::LINE_SOFT), egui::StrokeKind::Inside);
+    let w = (rect.width() - 6.0) / words.len() as f32;
+    let mut clicked = None;
+    for (i, word) in words.iter().enumerate() {
+        let part = Rect::from_min_size(pos2(rect.left() + 3.0 + i as f32 * w, rect.top() + 3.0), vec2(w, rect.height() - 6.0));
+        let resp = ui.interact(part, ui.scope_id().with(("switch", *word)), Sense::click());
+        let p = ui.painter();
+        if i == on {
+            p.rect_filled(part, 6.0, theme::TRAIL_DEEP);
+            p.rect_stroke(part, 6.0, Stroke::new(1.0, tint(theme::TRAIL, 0.7)), egui::StrokeKind::Inside);
+        } else if resp.hovered() {
+            p.rect_filled(part, 6.0, theme::CARD);
+        }
+        p.text(part.center(), Align2::CENTER_CENTER, *word, theme::strong(12.0), if i == on { theme::TRAIL } else if resp.hovered() { theme::WOOL } else { theme::DIM });
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    clicked
+}
+
+/// One process of a list at the side: its name, when it started, what the hunt said.
+fn proc_line(ui: &mut egui::Ui, row: &Row, sub: String, on: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    let p = ui.painter();
+    if on {
+        p.rect_filled(rect, 4.0, theme::TRAIL_DEEP);
+    } else if resp.hovered() {
+        p.rect_filled(rect, 4.0, theme::CARD);
+    }
+    let c = theme::hunt_color(&row.hunt);
+    let mut x = rect.left() + 8.0;
+    if let Some(c) = c {
+        fx::diamond(p, pos2(x + 4.0, rect.top() + 11.0), 4.0, c);
+        x += 14.0;
+    }
+    let clip = p.with_clip_rect(rect.shrink2(vec2(4.0, 0.0)));
+    clip.text(pos2(x, rect.top() + 11.0), Align2::LEFT_CENTER, short(row.name(), 28), theme::mono(12.5), c.unwrap_or(theme::WOOL));
+    clip.text(pos2(rect.left() + 8.0, rect.top() + 25.0), Align2::LEFT_CENTER, sub, theme::sans(11.0), theme::DIM);
+    resp.clicked()
+}
+
+/// When a session ran, as short as it can be said: the day once when it began and ended on it.
+fn session_span(first: f64, last: f64) -> String {
+    let (a, b) = (data::clock(first, true), data::clock(last, true));
+    if a.len() < 19 || b.len() < 19 {
+        return "no time".to_string();
+    }
+    if a[..10] == b[..10] {
+        format!("{} {} to {}", &a[5..10], &a[11..16], &b[11..16])
+    } else {
+        format!("{} {} to {} {}", &a[5..10], &a[11..16], &b[5..10], &b[11..16])
+    }
+}
+
 fn starts_panel(app: &mut App, ui: &mut egui::Ui, host_ix: usize, actions: &mut Vec<Action>) {
-    egui::Panel::left("proc_starts").exact_size(250.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin { left: 14, right: 8, top: 12, bottom: 8 })).show(ui, |ui| {
-        ui.colored_label(theme::FAINT, "WHERE TO START");
-        let host = &app.t.hosts[host_ix];
+    egui::Panel::left("proc_starts").exact_size(286.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin { left: 14, right: 8, top: 12, bottom: 8 })).show(ui, |ui| {
+        ui.label(super::caption("WHERE TO START"));
+        let t = app.t.clone();
+        let host = &t.hosts[host_ix];
+        let rows = &t.rows;
         if host.guessed {
             ui.colored_label(theme::BROOM, "Tree guessed from names: this timeline has no process table (run caarea with --process-tree).");
         }
-        let starts = &app.procs.starts;
-        let rows = &app.t.rows;
+        ui.add_space(2.0);
+        let sessions_said = if host.sessions.is_empty() { "Sessions".to_string() } else { format!("Sessions \u{b7} {}", host.sessions.len()) };
+        if let Some(i) = switch(ui, &["What stands out", &sessions_said], app.procs.by_session as usize) {
+            app.procs.by_session = i == 1;
+        }
+        ui.add_space(6.0);
         let focus = app.procs.focus;
-        let full = ui.available_width();
+        if !app.procs.by_session {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let starts = app.procs.starts.clone();
+            egui::ScrollArea::vertical().id_salt("proc_starts_rows").auto_shrink([false, false]).show_rows(ui, 34.0, starts.len(), |ui, range| {
+                for i in range {
+                    let p_ix = starts[i];
+                    let row = &rows[host.procs[p_ix].row];
+                    let sub = match row.score {
+                        Some(s) if row.flagged() => format!("{} \u{b7} score {}", data::clock(row.secs, true), s),
+                        _ => format!("{} \u{b7} started {} more", data::clock(row.secs, true), host.procs[p_ix].children.len()),
+                    };
+                    if proc_line(ui, row, sub, focus == Some(p_ix)) {
+                        actions.push(Action::Focus(host_ix, p_ix));
+                    }
+                }
+            });
+            return;
+        }
+        if host.sessions.is_empty() {
+            // why there is nothing here, and what brings it
+            let why = if host.guessed {
+                "Sessions come with the process table: read the evidence with --process-tree (the window always does)."
+            } else if !host.sessions_known {
+                "This timeline was read before caarea kept the logon session of each process. Read the evidence again (Evidence... in the header) and the sessions will be here."
+            } else {
+                "No process of this host names a logon session: Security 4688, Sysmon 1 and auditd do; Prefetch, registry and file traces do not."
+            };
+            ui.add(egui::Label::new(egui::RichText::new(why).color(theme::DIM)).wrap());
+            return;
+        }
+        if app.procs.open.is_empty() {
+            // every account, with its sessions under it
+            ui.add(egui::Label::new(egui::RichText::new("One logon of one account is a session. Click an account for everything it ran, or one of its sessions.").font(theme::sans(11.5)).color(theme::FAINT)).wrap());
+            ui.add_space(4.0);
+            let mut items: Vec<Item> = Vec::new();
+            for (u, (_, sessions)) in app.procs.users.iter().enumerate() {
+                items.push(Item::User(u));
+                if app.procs.users_open.contains(&u) {
+                    items.extend(sessions.iter().map(|&s| Item::Session(s)));
+                }
+            }
+            #[cfg(test)]
+            let mut drawn: Vec<(Pos2, Item)> = Vec::new();
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut open: Option<Vec<usize>> = None;
+            let mut unfold: Option<usize> = None;
+            egui::ScrollArea::vertical().id_salt("proc_sessions").auto_shrink([false, false]).show_rows(ui, 36.0, items.len(), |ui, range| {
+                for i in range {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                    let p = ui.painter().with_clip_rect(rect);
+                    if resp.hovered() {
+                        p.rect_filled(rect, 4.0, theme::CARD);
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    #[cfg(test)]
+                    drawn.push((pos2(rect.left() + 60.0, rect.center().y), items[i]));
+                    match items[i] {
+                        Item::User(u) => {
+                            let (name, sessions) = &app.procs.users[u];
+                            let unfolded = app.procs.users_open.contains(&u);
+                            fx::chevron(&p, pos2(rect.left() + 9.0, rect.top() + 12.0), 3.5, if unfolded { fx::Way::Down } else { fx::Way::Right }, Stroke::new(1.6, theme::FAINT));
+                            p.text(pos2(rect.left() + 22.0, rect.top() + 12.0), Align2::LEFT_CENTER, short(name, 30), theme::strong(12.5), theme::WOOL);
+                            let procs: usize = sessions.iter().map(|&s| host.sessions[s].procs.len()).sum();
+                            let flagged: usize = sessions.iter().map(|&s| host.sessions[s].flagged).sum();
+                            let g = p.text(pos2(rect.left() + 22.0, rect.top() + 26.0), Align2::LEFT_CENTER, format!("{} session{} \u{b7} {} process{}", sessions.len(), if sessions.len() == 1 { "" } else { "s" }, super::rites::thousands(procs as u64), if procs == 1 { "" } else { "es" }), theme::sans(11.0), theme::DIM);
+                            if flagged > 0 {
+                                fx::diamond(&p, pos2(g.right() + 12.0, rect.top() + 26.0), 3.5, theme::BROOM);
+                                p.text(pos2(g.right() + 19.0, rect.top() + 26.0), Align2::LEFT_CENTER, flagged.to_string(), theme::strong(11.0), theme::BROOM);
+                            }
+                            if resp.clicked() {
+                                // the chevron unfolds; the name is everything the account ran
+                                if resp.interact_pointer_pos().is_some_and(|q| q.x < rect.left() + 18.0) {
+                                    unfold = Some(u);
+                                } else {
+                                    open = Some(sessions.clone());
+                                }
+                            }
+                        }
+                        Item::Session(s) => {
+                            let session = &host.sessions[s];
+                            let x = rect.left() + 22.0;
+                            p.line_segment([pos2(rect.left() + 9.0, rect.top()), pos2(rect.left() + 9.0, rect.bottom())], Stroke::new(1.0, theme::LINE));
+                            let g = p.text(pos2(x, rect.top() + 12.0), Align2::LEFT_CENTER, &session.id, theme::mono(12.0), theme::EMBER);
+                            if let Some(known) = session.well_known() {
+                                p.text(pos2(g.right() + 8.0, rect.top() + 12.0), Align2::LEFT_CENTER, known, theme::sans(11.0), theme::FAINT);
+                            }
+                            let g = p.text(pos2(x, rect.top() + 26.0), Align2::LEFT_CENTER, format!("{} \u{b7} {} process{}", session_span(session.first, session.last), super::rites::thousands(session.procs.len() as u64), if session.procs.len() == 1 { "" } else { "es" }), theme::sans(11.0), theme::DIM);
+                            if session.flagged > 0 {
+                                fx::diamond(&p, pos2(g.right() + 12.0, rect.top() + 26.0), 3.5, theme::BROOM);
+                                p.text(pos2(g.right() + 19.0, rect.top() + 26.0), Align2::LEFT_CENTER, session.flagged.to_string(), theme::strong(11.0), theme::BROOM);
+                            }
+                            if resp.clicked() {
+                                open = Some(vec![s]);
+                            }
+                        }
+                    }
+                }
+            });
+            #[cfg(test)]
+            {
+                app.procs.session_lines = drawn;
+            }
+            if let Some(u) = unfold {
+                if !app.procs.users_open.remove(&u) {
+                    app.procs.users_open.insert(u);
+                }
+            }
+            if let Some(sessions) = open {
+                actions.push(Action::Session(host_ix, sessions));
+            }
+            return;
+        }
+        // one session, or all those of an account: what it is, and what it ran in order
+        let open = app.procs.open.clone();
+        let back = ui.add(egui::Button::new(egui::RichText::new("\u{2039}  Every session").font(theme::strong(12.0)).color(theme::TRAIL)).frame(false)).on_hover_text("Back to the accounts and their sessions");
+        if back.clicked() {
+            app.procs.close_sessions();
+            return;
+        }
+        let first = &host.sessions[open[0]];
+        let user = if first.user.is_empty() { "(no account named)" } else { &first.user };
+        ui.add(egui::Label::new(egui::RichText::new(user).font(theme::strong(15.0)).color(theme::WOOL)).wrap());
+        let (from, to) = open.iter().map(|&s| &host.sessions[s]).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), s| (a.min(s.first), b.max(s.last)));
+        let procs = app.procs.open_list.len();
+        let flagged: usize = open.iter().map(|&s| host.sessions[s].flagged).sum();
+        let what = if open.len() == 1 { format!("session {}{}", first.id, first.well_known().map(|k| format!(", {}", k)).unwrap_or_default()) } else { format!("its {} sessions", open.len()) };
+        ui.label(egui::RichText::new(what).font(theme::mono(11.5)).color(theme::EMBER));
+        ui.add_space(2.0);
+        let mut said = format!("{} process{} started, {}", super::rites::thousands(procs as u64), if procs == 1 { "" } else { "es" }, session_span(from, to));
+        if to > from {
+            said.push_str(&format!(" ({})", data::span(to - from)));
+        }
+        said.push('.');
+        if flagged > 0 {
+            said.push_str(&format!(" The hunt flagged {} of them.", flagged));
+        }
+        ui.add(egui::Label::new(egui::RichText::new(said).color(theme::DIM)).wrap());
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(egui::RichText::new("In the tree its processes carry an amber dot; the rest fade.").font(theme::sans(11.5)).color(theme::FAINT)).wrap());
+        ui.add_space(4.0);
+        if ui.button("Its rows in the timeline").on_hover_text("The timeline, narrowed to the rows that start the processes of this session").clicked() {
+            actions.push(Action::Only(Some(data::Only { said: format!("{} of {}", if open.len() == 1 { format!("session {}", first.id) } else { format!("{} sessions", open.len()) }, user), rows: std::sync::Arc::new(t.session_rows(host_ix, &open)) })));
+            actions.push(Action::Host(Some(host_ix)));
+            actions.push(Action::View(super::View::Timeline));
+        }
+        ui.add_space(6.0);
+        ui.label(super::caption("WHAT IT RAN, IN ORDER"));
         ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::vertical().id_salt("proc_starts_rows").auto_shrink([false, false]).show_rows(ui, 34.0, starts.len(), |ui, range| {
+        let list = app.procs.open_list.clone();
+        egui::ScrollArea::vertical().id_salt("proc_session_rows").auto_shrink([false, false]).show_rows(ui, 34.0, list.len(), |ui, range| {
             for i in range {
-                let p_ix = starts[i];
+                let p_ix = list[i];
                 let row = &rows[host.procs[p_ix].row];
-                let (rect, resp) = ui.allocate_exact_size(vec2(full, 34.0), Sense::click());
-                let p = ui.painter();
-                let on = focus == Some(p_ix);
-                if on {
-                    p.rect_filled(rect, 4.0, theme::TRAIL_DEEP);
-                } else if resp.hovered() {
-                    p.rect_filled(rect, 4.0, theme::CARD);
-                }
-                let c = theme::hunt_color(&row.hunt);
-                let mut x = rect.left() + 8.0;
-                if let Some(c) = c {
-                    fx::diamond(p, pos2(x + 4.0, rect.top() + 11.0), 4.0, c);
-                    x += 14.0;
-                }
-                let clip = p.with_clip_rect(rect.shrink2(vec2(4.0, 0.0)));
-                clip.text(pos2(x, rect.top() + 11.0), Align2::LEFT_CENTER, short(row.name(), 26), theme::mono(12.5), c.unwrap_or(theme::WOOL));
-                let sub = match row.score {
-                    Some(s) if c.is_some() => format!("{} · score {}", data::clock(row.secs, true), s),
-                    _ => format!("{} · started {} more", data::clock(row.secs, true), host.procs[p_ix].children.len()),
-                };
-                clip.text(pos2(rect.left() + 8.0, rect.top() + 25.0), Align2::LEFT_CENTER, sub, theme::sans(11.0), theme::DIM);
-                if resp.clicked() {
+                let sub = if row.pid > 0 { format!("{} \u{b7} PID {}", data::clock(row.secs, true), row.pid) } else { data::clock(row.secs, true) };
+                if proc_line(ui, row, sub, focus == Some(p_ix)) {
                     actions.push(Action::Focus(host_ix, p_ix));
                 }
             }
@@ -423,7 +690,10 @@ fn tree(app: &mut App, ui: &mut egui::Ui, rect: Rect, host_ix: usize, actions: &
         }
         let r = if hot { r.translate(vec2(0.0, -2.0)) } else { r };
         let edge = state_color(row);
-        let alpha = if v.beside { 0.55 } else { 1.0 } * grown.max(0.15);
+        // with a session open, what it ran is told apart from the rest
+        let of_session = app.procs.in_open.contains(&p_ix);
+        let apart = !app.procs.in_open.is_empty() && !of_session && !is_focus;
+        let alpha = if v.beside { 0.55 } else { 1.0 } * grown.max(0.15) * if apart { 0.38 } else { 1.0 };
         if is_focus {
             fx::halo(&p, r, theme::TRAIL, if app.motion { 0.75 + 0.25 * fx::pulse(app.time, 2.2) } else { 0.85 });
         } else if &*row.hunt == "significant" {
@@ -438,6 +708,9 @@ fn tree(app: &mut App, ui: &mut egui::Ui, rect: Rect, host_ix: usize, actions: &
         if let (Some(c), Some(score)) = (theme::hunt_color(&row.hunt), row.score) {
             let g = clip.text(r.right_top() + vec2(-10.0, 31.0), Align2::RIGHT_CENTER, score.to_string(), theme::sans(11.0), c);
             fx::diamond(&clip, pos2(g.left() - 7.0, r.top() + 31.0), 3.5, c);
+        }
+        if of_session {
+            p.circle_filled(r.right_top() + vec2(-10.0, 10.0), 3.2, theme::EMBER);
         }
         // how many it started that are not drawn
         let drawn_under = vis.iter().filter(|k| k.parent == Some(i)).count();
@@ -464,8 +737,14 @@ fn tree(app: &mut App, ui: &mut egui::Ui, rect: Rect, host_ix: usize, actions: &
     if let Some(above) = &above {
         chain.insert(0, above);
     }
-    p.text(rect.left_top() + vec2(16.0, 16.0), Align2::LEFT_CENTER, "THE TRAIL", theme::sans(11.0), theme::DIM);
+    p.text(rect.left_top() + vec2(16.0, 16.0), Align2::LEFT_CENTER, "THE TRAIL", theme::strong(10.0), theme::DIM);
     p.text(rect.left_top() + vec2(16.0, 34.0), Align2::LEFT_CENTER, chain.join("  >  "), theme::mono(13.0), theme::TRAIL);
+    // and the process stood on, as a sentence: what the boxes and the lines say, read aloud
+    let said = p.layout(in_words(t, host_ix, focus), theme::sans(12.5), theme::WOOL, (rect.width() - 44.0).clamp(120.0, 760.0));
+    let place = Rect::from_min_size(pos2(rect.left() + 24.0, rect.bottom() - said.size().y - 14.0), said.size());
+    p.rect_filled(place.expand2(vec2(8.0, 5.0)), 6.0, tint(theme::INK_DEEP, 0.78));
+    p.rect_filled(Rect::from_min_max(place.left_top() + vec2(-8.0, -5.0), place.left_bottom() + vec2(-5.5, 5.0)), 1.0, theme::TRAIL);
+    p.galley(place.min, said, theme::WOOL);
     if more_hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ground.clone().on_hover_text_at_pointer("Draw the processes this box stands for");
@@ -481,6 +760,50 @@ fn tree(app: &mut App, ui: &mut egui::Ui, rect: Rect, host_ix: usize, actions: &
     p.text(rect.right_top() + vec2(-16.0, 16.0), Align2::RIGHT_CENTER, "click a process to stand on it · drag to move · double click to come back", theme::sans(11.0), theme::DIM);
 }
 
+/// A process in words: who started it, when, as whom, how long it lived, what it started and
+/// what the hunt said of it. What the tree draws, as a sentence to read.
+pub fn in_words(t: &Timeline, host_ix: usize, p_ix: usize) -> String {
+    let host = &t.hosts[host_ix];
+    let me = &host.procs[p_ix];
+    let row = &t.rows[me.row];
+    let creator = match (me.parent, me.ghost.and_then(|g| host.ghosts.get(g))) {
+        (Some(parent), _) => format!("{}{}", t.rows[host.procs[parent].row].name(), if me.parent_exited { ", which had already exited," } else { "" }),
+        (None, Some(g)) => format!("{}, which has no row of its own,", g.name()),
+        (None, None) => "a creator the logs do not name".to_string(),
+    };
+    let mut said = format!("{} was started at {} by {}", row.name(), data::clock(me.start, true), creator);
+    if !row.user.trim().is_empty() {
+        said.push_str(&format!(" as {}", row.user.trim()));
+    }
+    if let Some(s) = me.session.and_then(|s| host.sessions.get(s)) {
+        said.push_str(&format!(" in logon session {}", s.id));
+    }
+    said.push_str(". ");
+    said.push_str(&match me.end {
+        Some(end) => format!("It lived {}", data::span((end - me.start).max(0.0))),
+        None => "No exit of it is in the logs".to_string(),
+    });
+    match me.children.len() {
+        0 => said.push_str(" and started nothing the logs show."),
+        n => {
+            let mut names: Vec<&str> = Vec::new();
+            for &c in &me.children {
+                let name = t.rows[host.procs[c].row].name();
+                if !names.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+                    names.push(name);
+                }
+            }
+            let more = if names.len() > 3 { format!(" and {} other names", names.len() - 3) } else { String::new() };
+            said.push_str(&format!(" and started {} process{}: {}{}.", n, if n == 1 { "" } else { "es" }, names.iter().take(3).copied().collect::<Vec<_>>().join(", "), more));
+        }
+    }
+    if row.flagged() {
+        let score = row.score.map(|s| format!(", score {}", s)).unwrap_or_default();
+        said.push_str(&format!(" The hunt flagged it ({}{}).", &*row.hunt, score));
+    }
+    said
+}
+
 /// The processes drawn in the tree, over time: one line each, from its start to its exit.
 fn lifetimes(app: &mut App, ui: &mut egui::Ui, host_ix: usize, actions: &mut Vec<Action>) {
     const LABEL: f32 = 200.0;
@@ -489,9 +812,11 @@ fn lifetimes(app: &mut App, ui: &mut egui::Ui, host_ix: usize, actions: &mut Vec
         let host = &app.t.hosts[host_ix];
         let rows = &app.t.rows;
         let focus = app.procs.focus;
-        let list: Vec<usize> = app.procs.vis.iter().filter_map(|v| v.proc_ix).collect();
+        let of_session = !app.procs.open_list.is_empty();
+        let list: Vec<usize> = if of_session { app.procs.open_list.clone() } else { app.procs.vis.iter().filter_map(|v| v.proc_ix).collect() };
         ui.horizontal(|ui| {
-            ui.colored_label(theme::FAINT, "LIFETIMES · from start to exit, the processes of the tree above");
+            ui.label(super::caption("LIFETIMES"));
+            ui.colored_label(theme::FAINT, if of_session { "from start to exit, every process of the session" } else { "from start to exit, the processes of the tree above" });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.colored_label(theme::FAINT, "a line that fades has no exit in the logs");
             });
@@ -590,7 +915,7 @@ mod tests {
         let mut h = Host::default();
         let mut rows = Vec::new();
         for (i, p) in parents.iter().enumerate() {
-            h.procs.push(Proc { row: i, parent: *p, parent_exited: false, children: Vec::new(), start: i as f64, end: None, ghost: None });
+            h.procs.push(Proc { row: i, parent: *p, parent_exited: false, children: Vec::new(), start: i as f64, end: None, ghost: None, session: None });
             rows.push(Row { process: format!("p{}.exe", i).into(), ..Default::default() });
         }
         for (i, p) in parents.iter().enumerate() {

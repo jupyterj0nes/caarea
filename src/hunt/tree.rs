@@ -249,7 +249,7 @@ impl ProcessTree {
 }
 
 /// Header of the process table written next to the timeline for the window.
-pub const PROCESS_TABLE_HEADER: &str = "row,parent_row,parent_state,ppid,exit";
+pub const PROCESS_TABLE_HEADER: &str = "row,parent_row,parent_state,ppid,exit,session";
 
 /// Default path of the process table: `host.csv` becomes `host.procs.csv`.
 pub fn default_process_table_path(output: &str) -> String {
@@ -268,8 +268,10 @@ pub fn default_process_table_path(output: &str) -> String {
 /// `parent_row` the row of the process that created it (empty when the logs do not hold
 /// it), `parent_state` how sure that is (`found`, `exited`: the creator had already
 /// exited, `unknown`), `ppid` the creator PID as logged (0 when the source has none) and
-/// `exit` when the process ended, where a 4689 or a Sysmon 5 says so. The CSV columns do
-/// not carry the creator PID, so the window cannot rebuild the tree without this file.
+/// `exit` when the process ended, where a 4689 or a Sysmon 5 says so, and `session` the
+/// logon session it ran in as the source names it (a Windows logon id, `0x3e7`; the `ses`
+/// of auditd), empty where the source has none. The CSV columns carry neither the creator
+/// PID nor the session, so the window cannot rebuild the tree or the sessions without this file.
 pub fn process_table(events: &[Event]) -> Vec<String> {
     let tree = ProcessTree::build(events);
     let mut exits: HashMap<usize, &str> = HashMap::new();
@@ -291,7 +293,9 @@ pub fn process_table(events: &[Event]) -> Vec<String> {
             ParentLookup::Unknown => (String::new(), "unknown"),
         };
         let ppid = e.meta.as_ref().map(|m| m.ppid).unwrap_or(0);
-        out.push(format!("{},{},{},{},{}", i, parent, state, ppid, exits.get(&i).copied().unwrap_or("")));
+        // (one field of the line: nothing of it but letters and digits)
+        let session: String = e.meta.as_ref().map(|m| m.logon_id.trim().to_ascii_lowercase()).unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric()).take(32).collect();
+        out.push(format!("{},{},{},{},{},{}", i, parent, state, ppid, exits.get(&i).copied().unwrap_or(""), session));
     }
     out
 }
@@ -409,6 +413,18 @@ mod tests {
         e.event_id = 4689;
         e.meta = None;
         e
+    }
+
+    #[test]
+    fn the_process_table_says_the_parent_the_exit_and_the_session_of_each_start() {
+        let mut shell = start("2026-01-01T00:00:00.000000Z", "PC", 100, 4, r"C:\Windows\System32\cmd.exe", "");
+        shell.meta.as_mut().unwrap().logon_id = "0x3E7".to_string();
+        let mut child = start("2026-01-01T00:00:05.000000Z", "PC", 200, 100, r"C:\Windows\System32\whoami.exe", "");
+        // what a log gives is kept to letters and digits: it is one field of a line
+        child.meta.as_mut().unwrap().logon_id = " 0x6847B7,\n".to_string();
+        let events = vec![shell, child, exit("2026-01-01T00:00:06.000000Z", "PC", 200, r"C:\Windows\System32\whoami.exe"), start("2026-01-01T00:00:09.000000Z", "PC", 300, 0, r"C:\Windows\System32\x.exe", "")];
+        assert_eq!(process_table(&events), ["0,,unknown,4,,0x3e7", "1,0,found,100,2026-01-01T00:00:06.000000Z,0x6847b7", "3,,unknown,0,,"]);
+        assert!(PROCESS_TABLE_HEADER.ends_with(",session"));
     }
 
     #[test]

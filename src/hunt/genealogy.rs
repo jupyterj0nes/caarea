@@ -14,7 +14,7 @@ use crate::provenance::artifact_base;
 
 
 /// Core Windows processes and the only parents that create them.
-const EXPECTED_PARENTS: &[(&str, &[&str])] = &[
+pub(crate) const EXPECTED_PARENTS: &[(&str, &[&str])] = &[
     ("smss.exe", &["system"]),
     ("csrss.exe", &["smss.exe", "svchost.exe"]),
     ("wininit.exe", &["smss.exe"]),
@@ -45,7 +45,7 @@ const EXPECTED_PARENTS: &[(&str, &[&str])] = &[
 ];
 
 /// Parents whose children are a closed list. Anything else they create is a finding.
-const ALLOWED_CHILDREN: &[(&str, &[&str])] = &[
+pub(crate) const ALLOWED_CHILDREN: &[(&str, &[&str])] = &[
     (
         "smss.exe",
         &[
@@ -76,27 +76,27 @@ const ALLOWED_CHILDREN: &[(&str, &[&str])] = &[
 ];
 
 /// Shells, script hosts and LOLBins that an exploited application launches.
-const SHELLS_AND_LOLBINS: &[&str] = &[
+pub(crate) const SHELLS_AND_LOLBINS: &[&str] = &[
     "cmd.exe", "powershell.exe", "pwsh.exe", "powershell_ise.exe", "wscript.exe", "cscript.exe", "mshta.exe",
     "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe", "msiexec.exe", "schtasks.exe", "wmic.exe",
     "curl.exe", "msbuild.exe", "installutil.exe", "regasm.exe", "regsvcs.exe", "cmstp.exe", "hh.exe",
     "forfiles.exe", "scriptrunner.exe", "bash.exe", "wsl.exe", "net.exe", "net1.exe", "whoami.exe",
 ];
 
-const OFFICE_AND_READERS: &[&str] = &[
+pub(crate) const OFFICE_AND_READERS: &[&str] = &[
     "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "msaccess.exe", "mspub.exe", "visio.exe",
     "onenote.exe", "acrord32.exe", "acrobat.exe", "foxitreader.exe", "foxitphantompdf.exe", "wordpad.exe",
 ];
 
-const BROWSERS: &[&str] = &["chrome.exe", "msedge.exe", "firefox.exe", "iexplore.exe", "brave.exe", "opera.exe"];
+pub(crate) const BROWSERS: &[&str] = &["chrome.exe", "msedge.exe", "firefox.exe", "iexplore.exe", "brave.exe", "opera.exe"];
 
-const WEB_SERVERS: &[&str] = &["w3wp.exe", "httpd.exe", "nginx.exe", "php-cgi.exe", "php.exe", "caddy.exe"];
+pub(crate) const WEB_SERVERS: &[&str] = &["w3wp.exe", "httpd.exe", "nginx.exe", "php-cgi.exe", "php.exe", "caddy.exe"];
 
-const DATABASES: &[&str] = &["sqlservr.exe", "mysqld.exe", "postgres.exe", "oracle.exe"];
+pub(crate) const DATABASES: &[&str] = &["sqlservr.exe", "mysqld.exe", "postgres.exe", "oracle.exe"];
 
 const REMOTE_EXEC_SERVICES: &[&str] = &["psexesvc.exe", "paexec.exe", "winexesvc.exe", "remcomsvc.exe", "csexecsvc.exe"];
 
-const ACCESSIBILITY: &[&str] =
+pub(crate) const ACCESSIBILITY: &[&str] =
     &["utilman.exe", "sethc.exe", "osk.exe", "narrator.exe", "magnify.exe", "displayswitch.exe", "atbroker.exe"];
 
 const LINUX_SHELLS: &[&str] = &[

@@ -22,6 +22,8 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub struct Shown {
     pub rows: Vec<usize>,
     pub tracks: Tracks,
+    /// The chapters of the rows the hunt flagged, on the host asked for.
+    pub story: super::story::Story,
 }
 
 pub enum Answer {
@@ -58,7 +60,7 @@ impl Filter {
                 }
                 let (n, t, ask) = job;
                 let stale = || latest.load(Ordering::Relaxed) != n;
-                let shown = ask.rows(&t, &stale).map(|rows| Shown { tracks: Tracks::of(&t, &rows), rows });
+                let shown = ask.rows(&t, &stale).map(|rows| Shown { tracks: Tracks::of(&t, &rows), story: super::story::Story::of(&t, ask.host), rows });
                 // the table is let go before the answer is told: the window may want it alone
                 drop(t);
                 if let Some(shown) = shown.filter(|_| !stale()) {

@@ -13,7 +13,7 @@ pub const LANES: [&str; 8] = ["Process starts", "Commands and scripts", "Traces 
 const BINS: usize = 240;
 /// The flagged rows the tracks draw a mark for, at most.
 const MARKS: usize = 20_000;
-const ROW_H: f32 = 24.0;
+pub const ROW_H: f32 = 26.0;
 /// The room the bar of the table takes at its right.
 const BAR: f32 = 12.0;
 
@@ -158,7 +158,7 @@ impl Tracks {
 
 /// Where the table stands among the rows shown: the first row drawn, as a whole number, and
 /// how many pixels of it are above the top edge. A place in millions of rows, counted in
-/// pixels as one small number, falls between rows (24 px a row is past what it can hold at
+/// pixels as one small number, falls between rows (26 px a row is past what it can hold at
 /// some 700 000 rows): the row is counted apart, and only what is left of it is pixels.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Scroll {
@@ -222,6 +222,7 @@ impl Scroll {
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::INK).inner_margin(egui::Margin { left: 16, right: 12, top: 4, bottom: 6 })).show(ui, |ui| {
+        super::story::strip(app, ui, actions);
         tracks(app, ui, actions);
         dates(app, ui, actions);
         ui.add_space(6.0);
@@ -232,9 +233,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 /// The span of time kept, as two dates to type, and the way back to the whole timeline.
 fn dates(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
-        ui.colored_label(theme::FAINT, "FROM");
+        ui.label(super::caption("FROM"));
         let from = ui.add(egui::TextEdit::singleline(&mut app.span_from).desired_width(156.0).font(theme::mono(12.0)).hint_text("the start"));
-        ui.colored_label(theme::FAINT, "TO");
+        ui.label(super::caption("TO"));
         let to = ui.add(egui::TextEdit::singleline(&mut app.span_to).desired_width(156.0).font(theme::mono(12.0)).hint_text("the end"));
         let enter = (from.lost_focus() || to.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if ui.button("Keep this span").on_hover_text("Only the rows between the two moments, UTC: a date, or a date and time. An empty box is the start or the end of the timeline (Enter)").clicked() || enter {
@@ -275,78 +276,172 @@ struct Line<'a> {
     lane: usize,
     /// The source, when the line is one (index into `Tracks::kinds`).
     kind: Option<usize>,
+    /// How many sources a group gathers.
+    sources: usize,
+    /// The last source of its group: where the line that ties them to it ends.
+    last: bool,
     top: f32,
     height: f32,
 }
 
-/// The sources of execution over time. Closed, one line a group; opened, under each group
-/// one line for every source it gathers. A dot is the rows of a moment, a diamond a row the
-/// hunt flagged: pointed at it says what it is, clicked it is the row selected.
+/// The lengths of time the moments named under the tracks are a whole number of, in seconds.
+const STEPS: [f64; 25] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 15.0, 60.0, 300.0, 900.0, 3600.0, 10_800.0, 21_600.0, 43_200.0, 86_400.0, 172_800.0, 604_800.0, 1_209_600.0, 2_592_000.0, 7_776_000.0, 31_536_000.0, 157_680_000.0, 630_720_000.0];
+
+/// The moments to name between `from` and `to`, `most` of them at most: whole minutes, hours
+/// or days rather than even shares of the width. With them, the step they are apart.
+fn ticks(from: f64, to: f64, most: usize) -> (f64, Vec<f64>) {
+    let width = (to - from).max(0.001);
+    let step = STEPS.iter().copied().find(|s| width / s <= most.max(1) as f64).unwrap_or(width);
+    let mut out = Vec::new();
+    let mut k = (from / step).ceil();
+    while k * step <= to && out.len() < 64 {
+        out.push(k * step);
+        k += 1.0;
+    }
+    (step, out)
+}
+
+/// A moment named under the tracks, as short as its step lets it be: the day at midnight
+/// and when the steps are days, the thousandths when they are less than a second.
+fn tick_said(secs: f64, step: f64) -> String {
+    let secs = (secs * 1000.0).round() / 1000.0;
+    let all = data::clock(secs, true);
+    if all.len() < 19 {
+        return all;
+    }
+    if step < 1.0 {
+        format!("{}.{:03}", &all[11..], (((secs - secs.floor()) * 1000.0).round() as u32).min(999))
+    } else if step < 60.0 {
+        all[11..].to_string()
+    } else if step < 86_400.0 {
+        if secs.rem_euclid(86_400.0) < 0.5 {
+            all[5..10].to_string()
+        } else {
+            all[11..16].to_string()
+        }
+    } else {
+        all[..10].to_string()
+    }
+}
+
+/// The button that opens the tracks into every source, and folds them back: the one thing
+/// of the tracks that asks to be pressed. True when clicked.
+fn unfold_button(ui: &mut egui::Ui, text: &str, open: bool, time: f64, motion: bool) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), theme::strong(12.5), theme::INK);
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 46.0, 28.0), Sense::click());
+    let p = ui.painter();
+    let hot = resp.hovered();
+    if open {
+        p.rect_filled(rect, 14.0, if hot { tint(theme::TRAIL, 0.16) } else { tint(theme::TRAIL, 0.06) });
+        p.rect_stroke(rect, 14.0, Stroke::new(1.0, theme::TRAIL), egui::StrokeKind::Inside);
+    } else {
+        fx::halo(p, rect.shrink(2.0), theme::TRAIL, if hot { 1.0 } else if motion { 0.35 + 0.4 * fx::pulse(time, 2.2) } else { 0.5 });
+        p.rect_filled(rect, 14.0, if hot { theme::mix(theme::TRAIL, theme::WOOL, 0.25) } else { theme::TRAIL });
+    }
+    let ink = if open { theme::TRAIL } else { theme::INK_DEEP };
+    p.text(pos2(rect.left() + 16.0, rect.center().y), Align2::LEFT_CENTER, text, theme::strong(12.5), ink);
+    fx::chevron(p, pos2(rect.right() - 17.0, rect.center().y), 4.5, if open { fx::Way::Up } else { fx::Way::Down }, Stroke::new(1.8, ink));
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// The sources of execution over time, in a frame of their own. Closed, one line a group;
+/// a group opened has under it one line for every source it gathers. A dot is the rows of a
+/// moment, a diamond a row the hunt flagged: pointed at it says what it is, clicked it is
+/// the row selected.
 fn tracks(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-    const LABEL: f32 = 252.0;
-    const GROUP_H: f32 = 21.0;
-    const KIND_H: f32 = 15.0;
+    egui::Frame::new().fill(theme::INK_DEEP).stroke(Stroke::new(1.0, theme::LINE_SOFT)).corner_radius(10).inner_margin(egui::Margin { left: 12, right: 12, top: 9, bottom: 6 }).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        chronicle(app, ui, actions);
+    });
+    ui.add_space(8.0);
+}
+
+fn chronicle(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    const LABEL: f32 = 300.0;
+    const GROUP_H: f32 = 30.0;
+    const KIND_H: f32 = 18.0;
+    /// The room one column of dots takes, at least.
+    const PITCH: f32 = 7.0;
     if app.tracks.counts.len() < LANES.len() {
         // a table just opened: its rows are still being worked out
-        ui.allocate_space(vec2(ui.available_width(), GROUP_H * LANES.len() as f32 + 44.0));
+        ui.allocate_space(vec2(ui.available_width(), GROUP_H * 5.0 + 60.0));
         return;
     }
-    let wide = app.lanes_wide;
+    let tr = &app.tracks;
+    let groups: Vec<usize> = (0..LANES.len()).filter(|&l| tr.rows[l].0 > 0).collect();
+    let all_open = !groups.is_empty() && groups.iter().all(|&l| app.lanes_open[l]);
+    let width = tr.to - tr.from;
     ui.horizontal(|ui| {
-        let tr = &app.tracks;
-        ui.colored_label(theme::FAINT, "WHAT RAN, BY SOURCE");
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.label(egui::RichText::new("WHAT RAN, BY SOURCE").font(theme::strong(11.5)).color(theme::WOOL).extra_letter_spacing(1.2));
+        let sources = tr.kinds.len();
+        ui.label(egui::RichText::new(format!("{} source{} in {} group{}", sources, if sources == 1 { "" } else { "s" }, groups.len(), if groups.len() == 1 { "" } else { "s" })).color(theme::DIM));
+        if tr.from.is_finite() {
+            ui.label(egui::RichText::new(format!("over {}", data::span(width))).color(theme::FAINT));
+        }
         let flagged: u32 = tr.rows.iter().map(|r| r.1).sum();
-        ui.colored_label(theme::DIM, {
-            let (sources, groups) = (tr.kinds.len(), tr.rows.iter().filter(|r| r.0 > 0).count());
-            format!("{} source{} in {} group{}", sources, if sources == 1 { "" } else { "s" }, groups, if groups == 1 { "" } else { "s" })
-        });
         if flagged > 0 {
             let (dot, _) = ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
             fx::diamond(ui.painter(), dot.center(), 3.5, theme::BROOM);
-            ui.colored_label(theme::BROOM, format!("{} flagged by the hunt", flagged));
+            ui.label(egui::RichText::new(format!("{} flagged by the hunt", flagged)).color(theme::BROOM));
             if flagged as usize > tr.marks.len() {
                 ui.colored_label(theme::FAINT, format!("(a mark for the first {})", super::rites::thousands(tr.marks.len() as u64)));
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (text, tip) = if wide { ("Groups only", "Close the tracks: one line a group") } else { ("Every source", "Open the tracks: under each group, one line for every source of execution it gathers") };
-            if ui.small_button(text).on_hover_text(tip).clicked() {
-                app.lanes_wide = !wide;
+            if groups.is_empty() {
+                return;
+            }
+            let (text, tip) = if all_open { (format!("Fold into {} group{}", groups.len(), if groups.len() == 1 { "" } else { "s" }), "Close the tracks: one line a group") } else { (format!("Unfold all {} sources", sources), "Open the tracks: under each group, one line for every source of execution it gathers. A click on the name of a group opens that one alone") };
+            if unfold_button(ui, &text, all_open, app.time, app.motion).on_hover_text(tip).clicked() {
+                for &l in &groups {
+                    app.lanes_open[l] = !all_open;
+                }
             }
         });
     });
-    let tr = &app.tracks;
+    ui.add_space(4.0);
     if !tr.from.is_finite() {
         ui.colored_label(theme::DIM, "No row with a time among those shown.");
         return;
     }
-    // the lines, from the top
+    // the lines, from the top: the groups that have rows, each with its sources when open
     let mut lines: Vec<Line> = Vec::new();
     let mut top = 0.0;
-    for (lane, name) in LANES.iter().enumerate() {
-        if wide && tr.rows[lane].0 == 0 {
-            continue;
-        }
-        if wide && !lines.is_empty() {
-            top += 5.0;
-        }
-        lines.push(Line { label: name, rows: tr.rows[lane].0, flagged: tr.rows[lane].1, counts: &tr.counts[lane], lane, kind: None, top, height: GROUP_H });
+    for &lane in &groups {
+        let sources = tr.kinds.iter().filter(|k| k.lane == lane).count();
+        lines.push(Line { label: LANES[lane], rows: tr.rows[lane].0, flagged: tr.rows[lane].1, counts: &tr.counts[lane], lane, kind: None, sources, last: false, top, height: GROUP_H });
         top += GROUP_H;
-        if wide {
+        if app.lanes_open[lane] {
             for (k, kind) in tr.kinds.iter().enumerate().filter(|(_, kind)| kind.lane == lane) {
-                lines.push(Line { label: &kind.name, rows: kind.rows, flagged: kind.flagged, counts: &kind.counts, lane, kind: Some(k), top, height: KIND_H });
+                lines.push(Line { label: &kind.name, rows: kind.rows, flagged: kind.flagged, counts: &kind.counts, lane, kind: Some(k), sources: 0, last: false, top, height: KIND_H });
                 top += KIND_H;
             }
+            if let Some(l) = lines.last_mut() {
+                l.last = true;
+            }
+            top += 6.0;
         }
     }
+    // the groups nothing came from are said in one line, not drawn as empty ones
+    let silent: Vec<&str> = (0..LANES.len()).filter(|&l| tr.rows[l].0 == 0).map(|l| LANES[l]).collect();
+    let lines_end = top;
+    if !silent.is_empty() {
+        top += 20.0;
+    }
     let total = top;
-    let room = if wide { (ui.available_height() * 0.6).max(GROUP_H * LANES.len() as f32) } else { total };
-    let width = tr.to - tr.from;
+    let any_open = groups.iter().any(|&l| app.lanes_open[l]);
+    let room = if any_open { total.min((ui.available_height() * 0.6).max(GROUP_H * 6.0)) } else { total };
     let mut span = (0.0, 0.0);
+    let mut hint = "drag: keep a span of time  \u{b7}  click: go to the row";
+    let mut toggle: Option<usize> = None;
     egui::ScrollArea::vertical().id_salt("tracks").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width() - if total > room { BAR } else { 0.0 }, total), Sense::click_and_drag());
         let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        let lanes = Rect::from_min_max(pos2(rect.left() + LABEL, rect.top()), rect.right_bottom());
+        let lanes = Rect::from_min_max(pos2(rect.left() + LABEL, rect.top()), pos2(rect.right(), rect.top() + lines_end));
         span = (lanes.left(), lanes.right());
         let x_of = |s: f64| lanes.left() + ((s - tr.from) / width) as f32 * lanes.width();
         let t_of = |x: f32| match ((x - lanes.left()) / lanes.width()).clamp(0.0, 1.0) {
@@ -354,68 +449,128 @@ fn tracks(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             f => tr.from + f as f64 * width,
         };
         let bin_of = |x: f32| ((((x - lanes.left()) / lanes.width()).clamp(0.0, 1.0) * BINS as f32) as usize).min(BINS - 1);
-        let peak = (tr.peak.max(1) as f32).ln_1p();
         let bin_w = lanes.width() / BINS as f32;
+        // slices of time too thin to tell their dots apart are drawn together
+        let together = ((PITCH / bin_w.max(0.01)).ceil() as usize).clamp(1, BINS);
+        let column = |counts: &[u32; BINS], c: usize| -> u32 { counts[c * together..((c + 1) * together).min(BINS)].iter().sum() };
+        let columns = BINS.div_ceil(together);
+        let peak = lines.iter().filter(|l| l.kind.is_none()).flat_map(|l| (0..columns).map(|c| column(l.counts, c))).max().unwrap_or(1).max(1);
+        let peak = (peak as f32).ln_1p();
         let pointer = resp.hover_pos().filter(|q| rect.contains(*q));
         let under = pointer.and_then(|q| lines.iter().position(|l| q.y >= rect.top() + l.top && q.y < rect.top() + l.top + l.height));
+        // the moments named under the tracks, as faint lines through them
+        let (_, moments) = ticks(tr.from, tr.to, ((lanes.width() / 118.0) as usize).max(2));
+        for &m in &moments {
+            let x = x_of(m).round() + 0.5;
+            p.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, tint(theme::LINE_SOFT, 0.55)));
+        }
+        // the chapters of the story, as bands through the tracks, each under its number
+        let mut numbered = f32::NEG_INFINITY;
+        for (n, c) in app.story.chapters.iter().enumerate() {
+            if c.to < tr.from || c.from > tr.to {
+                continue;
+            }
+            let band = Rect::from_x_y_ranges(x_of(c.from.max(tr.from)) - 4.0..=x_of(c.to.min(tr.to)) + 4.0, lanes.y_range());
+            if band.width() > lanes.width() * 0.5 {
+                continue;
+            }
+            let hue = super::story::hue(c);
+            p.rect_filled(band, 3.0, tint(hue, 0.07));
+            p.line_segment([band.left_top(), band.right_top()], Stroke::new(1.5, tint(hue, 0.7)));
+            if band.center().x >= numbered + 18.0 {
+                numbered = band.center().x;
+                p.text(pos2(band.center().x, lanes.top() + 3.0), Align2::CENTER_TOP, format!("{:02}", n + 1), theme::mono(9.5), tint(hue, 0.9));
+            }
+        }
         for (ix, l) in lines.iter().enumerate() {
             let (y0, y1) = (rect.top() + l.top, rect.top() + l.top + l.height);
             if y1 < ui.clip_rect().top() || y0 > ui.clip_rect().bottom() {
                 continue;
             }
             let group = l.kind.is_none();
+            let hue = theme::lane_color(l.lane);
             let lit = under == Some(ix);
-            if lit {
-                p.rect_filled(Rect::from_min_max(pos2(rect.left(), y0), pos2(rect.right(), y1)), 2.0, tint(theme::TRACE, 0.13));
-            }
             let mid = (y0 + y1) * 0.5;
-            let ink = if l.rows == 0 { theme::LINE } else if lit || group { theme::WOOL } else { theme::DIM };
+            if lit {
+                p.rect_filled(Rect::from_min_max(pos2(rect.left(), y0), pos2(rect.right(), y1)), 4.0, tint(hue, 0.09));
+            }
+            let mut right = lanes.left() - 14.0;
+            let count = p.text(pos2(right, mid), Align2::RIGHT_CENTER, super::rites::thousands(l.rows as u64), theme::mono(if group { 11.5 } else { 10.5 }), if group { theme::WOOL } else { theme::DIM });
+            right = count.left() - 10.0;
+            if l.flagged > 0 {
+                let n = p.text(pos2(right, mid), Align2::RIGHT_CENTER, l.flagged.to_string(), theme::mono(10.5), theme::BROOM);
+                fx::diamond(&p, pos2(n.left() - 7.0, mid), 3.0, theme::BROOM);
+                right = n.left() - 18.0;
+            }
             if group {
-                p.text(pos2(rect.left(), mid), Align2::LEFT_CENTER, l.label, theme::sans(12.5), ink);
-            } else {
-                p.text(pos2(rect.left() + 12.0, mid), Align2::LEFT_CENTER, short(l.label, 28), theme::mono(10.5), ink);
-            }
-            if l.rows > 0 {
-                let count = p.text(pos2(lanes.left() - 10.0, mid), Align2::RIGHT_CENTER, super::rites::thousands(l.rows as u64), theme::mono(10.5), if group { theme::DIM } else { theme::FAINT });
-                if l.flagged > 0 {
-                    fx::diamond(&p, pos2(count.left() - 8.0, mid), 3.0, theme::BROOM);
+                let open = app.lanes_open[l.lane];
+                fx::chevron(&p, pos2(rect.left() + 8.0, mid), 3.5, if open { fx::Way::Down } else { fx::Way::Right }, Stroke::new(1.6, if lit { theme::WOOL } else { theme::FAINT }));
+                p.rect_filled(Rect::from_center_size(pos2(rect.left() + 21.5, mid), vec2(3.0, 15.0)), 1.5, hue);
+                let name = p.text(pos2(rect.left() + 31.0, mid), Align2::LEFT_CENTER, l.label, theme::strong(12.5), theme::WOOL);
+                let said = format!("{} source{}", l.sources, if l.sources == 1 { "" } else { "s" });
+                let g = p.layout_no_wrap(said, theme::sans(10.5), if lit { theme::DIM } else { theme::FAINT });
+                if name.right() + 9.0 + g.size().x < right {
+                    p.galley(pos2(name.right() + 9.0, mid - g.size().y * 0.5 + 0.5), g, theme::FAINT);
                 }
+                p.line_segment([pos2(lanes.left(), y1 - 0.5), pos2(lanes.right(), y1 - 0.5)], Stroke::new(1.0, theme::LINE_SOFT));
+            } else {
+                // tied to its group by a line down its side
+                let x = rect.left() + 21.5;
+                p.line_segment([pos2(x, y0), pos2(x, if l.last { mid } else { y1 })], Stroke::new(1.0, tint(hue, 0.45)));
+                p.line_segment([pos2(x, mid), pos2(x + 8.0, mid)], Stroke::new(1.0, tint(hue, 0.45)));
+                let room = ((right - (rect.left() + 35.0)) / 6.4).max(6.0) as usize;
+                p.text(pos2(rect.left() + 35.0, mid), Align2::LEFT_CENTER, short(l.label, room), theme::mono(10.5), if lit { theme::WOOL } else { theme::DIM });
+                p.line_segment([pos2(lanes.left(), mid), pos2(lanes.right(), mid)], Stroke::new(1.0, tint(theme::LINE_SOFT, 0.35)));
             }
-            let base = y1 - 3.0;
-            p.line_segment([pos2(lanes.left(), base + 1.5), pos2(lanes.right(), base + 1.5)], Stroke::new(1.0, if group { theme::LINE_SOFT } else { tint(theme::LINE_SOFT, 0.5) }));
-            for (b, &n) in l.counts.iter().enumerate() {
+            for c in 0..columns {
+                let n = column(l.counts, c);
                 if n == 0 {
                     continue;
                 }
                 let much = ((n as f32).ln_1p() / peak).clamp(0.0, 1.0);
-                let x = lanes.left() + (b as f32 + 0.5) * bin_w;
+                let x = lanes.left() + ((c * together) as f32 + together as f32 * 0.5).min(BINS as f32 - 0.5) * bin_w;
                 if group {
-                    // a small column of dots: the more rows at that moment, the taller
-                    let dots = 1 + (much * 3.6) as usize;
-                    for d in 0..dots.min(4) {
-                        let c = if d + 1 == dots.min(4) && dots > 1 { theme::DUSK } else { theme::TRACE };
-                        p.circle_filled(pos2(x, base - 1.5 - d as f32 * 4.2), 1.7, tint(c, 0.7 + 0.3 * much));
+                    // a column of dots: the more rows at that moment, the taller and the brighter
+                    let dots = (1 + (much * 3.99) as usize).min(4);
+                    for d in 0..dots {
+                        let at = pos2(x, y1 - 6.0 - d as f32 * 6.0);
+                        if d == 3 {
+                            fx::glow_disc(&p, at, 7.0, tint(hue, 0.28));
+                            p.circle_filled(at, 2.4, theme::mix(hue, theme::WOOL, 0.4));
+                        } else {
+                            p.circle_filled(at, 2.3, tint(hue, 0.5 + 0.5 * much));
+                        }
                     }
                 } else {
-                    p.circle_filled(pos2(x, mid), 1.5 + 1.8 * much, tint(theme::DUSK, 0.6 + 0.4 * much));
+                    p.circle_filled(pos2(x, mid), 1.5 + 2.0 * much, tint(theme::mix(hue, theme::WOOL, 0.12), 0.55 + 0.45 * much));
                 }
             }
         }
-        // what the hunt flagged, on the line of its source (of its group, when closed)
-        let line_y = |m: &Flag| lines.iter().find(|l| if wide { l.kind == Some(m.kind) } else { l.lane == m.lane }).map(|l| rect.top() + l.top + l.height * if l.kind.is_some() { 0.5 } else { 0.42 });
+        if !silent.is_empty() {
+            p.text(pos2(rect.left() + 31.0, rect.top() + lines_end + 11.0), Align2::LEFT_CENTER, format!("Nothing from: {}", silent.join("  \u{b7}  ")), theme::sans(11.0), theme::FAINT);
+        }
+        // what the hunt flagged, on the line of its source (of its group, when that is closed)
+        let line_y = |m: &Flag| lines.iter().find(|l| l.kind == Some(m.kind)).or_else(|| lines.iter().find(|l| l.kind.is_none() && l.lane == m.lane)).map(|l| rect.top() + l.top + l.height * if l.kind.is_some() { 0.5 } else { 0.4 });
         let mut pointed: Option<(f32, Flag, egui::Pos2)> = None;
+        #[cfg(test)]
+        {
+            app.track_names = lines.iter().map(|l| (pos2(rect.left() + 60.0, rect.top() + l.top + l.height * 0.5), l.lane, l.kind.map(|k| tr.kinds[k].name.clone()))).collect();
+        }
         #[cfg(test)]
         let mut drawn: Vec<(egui::Pos2, usize)> = Vec::new();
         for m in &tr.marks {
             let Some(y) = line_y(m) else { continue };
             let at = pos2(x_of(m.secs), y);
             let c = if m.significant { theme::HEATHER } else { theme::BROOM };
+            let r = if m.significant { 5.0 } else { 4.0 };
             if m.significant && app.motion {
-                fx::glow_disc(&p, at, 9.0, tint(c, 0.35 * fx::pulse(app.time + m.secs, 1.8)));
+                fx::glow_disc(&p, at, 11.0, tint(c, 0.4 * fx::pulse(app.time + m.secs, 1.8)));
             }
-            fx::diamond(&p, at, if m.significant { 4.5 } else { 3.5 }, c);
+            // cut out of the dots under it, so it is read among them
+            fx::diamond(&p, at, r + 2.0, theme::INK_DEEP);
+            fx::diamond(&p, at, r, c);
             if app.selected == Some(m.row) {
-                p.circle_stroke(at, 7.5, Stroke::new(1.5, theme::TRAIL));
+                p.circle_stroke(at, r + 4.0, Stroke::new(1.5, theme::TRAIL));
             }
             #[cfg(test)]
             drawn.push((at, m.row));
@@ -433,23 +588,25 @@ fn tracks(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         // where the selected row is in time
         if let Some(r) = app.selected.and_then(|i| app.t.rows.get(i)).filter(|r| r.secs >= tr.from && r.secs <= tr.to) {
             let x = x_of(r.secs);
-            p.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, tint(theme::TRAIL, 0.55)));
+            p.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, tint(theme::TRAIL, 0.6)));
         }
         if app.motion {
             fx::sweep(&p, lanes, app.time, 9.0, theme::TRAIL);
         }
         let dragging = resp.dragged();
+        let on_names = pointer.is_some_and(|q| q.x < lanes.left());
         if let (Some((_, m, at)), false) = (pointed, dragging) {
             // a flagged row under the pointer: what it is
-            p.circle_stroke(at, 8.0, Stroke::new(1.5, theme::WOOL));
+            p.circle_stroke(at, 9.0, Stroke::new(1.5, theme::WOOL));
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            hint = "click: open the row the hunt flagged";
             let r = &app.t.rows[m.row];
             resp.clone().on_hover_ui_at_pointer(|ui| {
                 ui.set_max_width(520.0);
                 ui.label(egui::RichText::new(r.name()).font(theme::mono(13.0)).color(if m.significant { theme::HEATHER } else { theme::BROOM }));
                 let score = r.score.map(|s| format!(" \u{b7} score {}", s)).unwrap_or_default();
                 ui.colored_label(theme::DIM, format!("{}{} \u{b7} {} \u{b7} {}", &*r.hunt, score, data::clock(r.secs, true), &*r.host));
-                ui.colored_label(theme::FAINT, &*r.artifact);
+                ui.colored_label(theme::lane_color(m.lane), &*r.artifact);
                 if !r.cmd.trim().is_empty() {
                     ui.label(egui::RichText::new(short(r.cmd.trim(), 220)).font(theme::mono(11.5)).color(theme::WOOL));
                 }
@@ -458,6 +615,23 @@ fn tracks(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 }
                 ui.colored_label(theme::FAINT, "click to open its row");
             });
+        } else if let (true, Some(ix)) = (on_names, under) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            hint = if lines[ix].kind.is_none() { if app.lanes_open[lines[ix].lane] { "click: fold its sources" } else { "click: unfold its sources" } } else { "click: only the rows of this source" };
+            // what the group or the source is, and what a row of it proves
+            let l = &lines[ix];
+            let said = if l.kind.is_none() { Some(super::lore::group(l.lane)) } else { super::lore::source(l.label) };
+            let does = hint;
+            resp.clone().on_hover_ui_at_pointer(|ui| {
+                ui.set_max_width(400.0);
+                ui.label(egui::RichText::new(l.label).font(if l.kind.is_none() { theme::strong(13.5) } else { theme::mono(12.5) }).color(theme::lane_color(l.lane)));
+                let flagged = if l.flagged > 0 { format!(" \u{b7} {} flagged", super::rites::thousands(l.flagged as u64)) } else { String::new() };
+                ui.colored_label(theme::FAINT, format!("{} row{}{}", super::rites::thousands(l.rows as u64), if l.rows == 1 { "" } else { "s" }, flagged));
+                if let Some(said) = said {
+                    ui.add(egui::Label::new(egui::RichText::new(said).color(theme::WOOL)).wrap());
+                }
+                ui.colored_label(theme::FAINT, does);
+            });
         } else if let (Some(q), Some(ix)) = (pointer.filter(|q| lanes.contains(*q)), under) {
             // the moment under the pointer, and how much of that line is there
             let l = &lines[ix];
@@ -465,14 +639,15 @@ fn tracks(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             let n = l.counts[bin_of(q.x)];
             let text = if n == 0 { moment(t_of(q.x), false, width) } else { format!("{}  \u{b7}  {} of {}", moment(t_of(q.x), false, width), if n == 1 { "1 row".to_string() } else { format!("{} rows", super::rites::thousands(n as u64)) }, l.label) };
             let right = q.x < lanes.center().x;
-            let at = pos2(if right { q.x + 8.0 } else { q.x - 8.0 }, (rect.top() + l.top - 8.0).max(rect.top().max(ui.clip_rect().top()) + 8.0));
+            let at = pos2(if right { q.x + 10.0 } else { q.x - 10.0 }, (rect.top() + l.top - 9.0).max(rect.top().max(ui.clip_rect().top()) + 10.0));
             let galley = p.layout_no_wrap(text, theme::mono(11.0), theme::WOOL);
             let place = Rect::from_min_size(pos2(if right { at.x } else { at.x - galley.size().x }, at.y - galley.size().y * 0.5), galley.size());
-            p.rect_filled(place.expand2(vec2(5.0, 2.0)), 3.0, tint(theme::INK_DEEP, 0.92));
+            p.rect_filled(place.expand2(vec2(7.0, 4.0)), 5.0, theme::CARD);
+            p.rect_stroke(place.expand2(vec2(7.0, 4.0)), 5.0, Stroke::new(1.0, tint(theme::lane_color(l.lane), 0.7)), egui::StrokeKind::Outside);
             p.galley(place.min, galley, theme::WOOL);
         }
         // a drag keeps a span; a click goes to the flagged row, or to the first row of that
-        // line from that moment on
+        // line from that moment on; on the names, it opens a group or keeps one source
         let drag_id = resp.id.with("drag");
         if resp.drag_started() {
             // (a drag over the names of the lines is not a span of time)
@@ -497,12 +672,18 @@ fn tracks(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             }
             ui.data_mut(|d| d.remove::<f32>(drag_id));
         } else if resp.clicked() {
+            let at = resp.interact_pointer_pos();
+            let line = at.and_then(|q| lines.iter().find(|l| q.y >= rect.top() + l.top && q.y < rect.top() + l.top + l.height));
             if let Some((_, m, _)) = pointed {
                 actions.push(Action::Select(m.row));
                 actions.push(Action::ScrollTo(m.row));
-            } else if let (Some(pos), Some(ix)) = (resp.interact_pointer_pos().filter(|pos| lanes.contains(*pos)), under) {
+            } else if let (Some(l), true) = (line, at.is_some_and(|q| q.x < lanes.left())) {
+                match l.kind {
+                    None => toggle = Some(l.lane),
+                    Some(k) => actions.push(Action::Clause(Clause::new(Some("artifact"), &tr.kinds[k].name, false))),
+                }
+            } else if let (Some(pos), Some(l)) = (at.filter(|pos| lanes.contains(*pos)), line) {
                 // the moment the dot under the pointer stands for, so a click on a dot is a row of it
-                let l = &lines[ix];
                 let slice = bin_of(pos.x);
                 let of_line = |r: &data::Row| match l.kind {
                     Some(k) => crate::provenance::artifact_base(&r.artifact) == tr.kinds[k].name,
@@ -517,43 +698,50 @@ fn tracks(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             }
         }
     });
-    // the ends of what is shown and the moments between
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    // the moments named, under the lanes
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     let p = ui.painter().with_clip_rect(rect);
     let (left, right) = span;
-    let long = width >= 86_400.0;
-    for i in 0..=4 {
-        let f = i as f32 / 4.0;
-        let x = left + (right - left) * f;
-        p.line_segment([pos2(x, rect.top()), pos2(x, rect.top() + 4.0)], Stroke::new(1.0, theme::LINE));
-        let align = match i {
-            0 => Align2::LEFT_CENTER,
-            4 => Align2::RIGHT_CENTER,
-            _ => Align2::CENTER_CENTER,
-        };
-        p.text(pos2(x, rect.top() + 12.0), align, moment(tr.from + width * f as f64, long || i == 0 || i == 4, width), theme::mono(10.5), if i == 0 || i == 4 { theme::DIM } else { theme::FAINT });
+    p.line_segment([pos2(left, rect.top() + 0.5), pos2(right, rect.top() + 0.5)], Stroke::new(1.0, theme::LINE));
+    let (step, moments) = ticks(tr.from, tr.to, (((right - left) / 118.0) as usize).max(2));
+    let mut taken = left - 8.0;
+    for (i, &m) in moments.iter().enumerate() {
+        let x = left + ((m - tr.from) / width) as f32 * (right - left);
+        p.line_segment([pos2(x.round() + 0.5, rect.top()), pos2(x.round() + 0.5, rect.top() + 5.0)], Stroke::new(1.0, theme::LINE));
+        // the day is said with the first moment and at every midnight
+        let day = (1.0..86_400.0).contains(&step) && (i == 0 || m.rem_euclid(86_400.0) < 0.5);
+        let text = if day && i == 0 && m.rem_euclid(86_400.0) >= 0.5 { format!("{}  {}", data::clock(m, true).get(5..10).unwrap_or(""), tick_said(m, step)) } else { tick_said(m, step) };
+        let g = p.layout_no_wrap(text, theme::mono(10.5), if day { theme::WOOL } else { theme::DIM });
+        let at = (x - g.size().x * 0.5).clamp(left, (right - g.size().x).max(left));
+        if at >= taken + 8.0 {
+            taken = at + g.size().x;
+            p.galley(pos2(at, rect.top() + 7.0), g, theme::DIM);
+        }
     }
-    p.text(pos2(rect.left(), rect.top() + 12.0), Align2::LEFT_CENTER, "drag to keep a span \u{b7} click a dot or a mark", theme::sans(11.0), theme::FAINT);
+    p.text(pos2(rect.left(), rect.top() + 13.0), Align2::LEFT_CENTER, hint, theme::sans(11.0), theme::FAINT);
+    if let Some(lane) = toggle {
+        app.lanes_open[lane] = !app.lanes_open[lane];
+    }
 }
 
 /// The columns of the table: what the header says, the name a filter asks them by, and
 /// their share of the width.
 const TABLE: [(&str, &str, f32); 9] = [
-    ("TIME (UTC)", "time", 0.16),
+    ("TIME (UTC)", "time", 0.178),
     ("HOST", "host", 0.085),
     ("ARTIFACT", "artifact", 0.115),
     ("FOUND", "found", 0.05),
     ("USER", "user", 0.09),
     ("PROCESS", "process", 0.14),
     ("STARTED BY", "parent", 0.1),
-    ("COMMAND LINE", "command", 0.2),
+    ("COMMAND LINE", "command", 0.182),
     ("HUNT", "hunt", 0.065),
 ];
 
 /// The box a filter is typed in: a text the column must hold, or must not. Enter is Contains.
 fn text_in_column(ui: &mut egui::Ui, column: &str, id: egui::Id, actions: &mut Vec<Action>) {
     let mut text: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-    ui.colored_label(theme::FAINT, format!("ROWS WHOSE {}", column.to_uppercase()));
+    ui.label(super::caption(&format!("ROWS WHOSE {}", column.to_uppercase())));
     let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(300.0).hint_text("a text, spaces at its ends count; empty asks for an empty column"));
     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     ui.horizontal(|ui| {
@@ -571,13 +759,19 @@ fn text_in_column(ui: &mut egui::Ui, column: &str, id: egui::Id, actions: &mut V
 
 /// What the rows are narrowed by, each a chip that lets it go.
 fn chips(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-    if app.clauses.is_empty() && app.named.is_empty() && app.window.is_none() {
+    if app.clauses.is_empty() && app.named.is_empty() && app.window.is_none() && app.only.is_none() {
         return;
     }
     ui.horizontal_wrapped(|ui| {
-        let chip = |ui: &mut egui::Ui, text: String, color: egui::Color32| ui.add(egui::Button::new(egui::RichText::new(format!("{}  x", text)).color(color).font(theme::sans(12.0))).fill(theme::PANEL).stroke(Stroke::new(1.0, color))).on_hover_text("Click to let it go").clicked();
+        let chip = |ui: &mut egui::Ui, text: String, color: egui::Color32| ui.add(egui::Button::new(egui::RichText::new(format!("{}   \u{d7}", text)).color(color).font(theme::sans(12.0))).fill(tint(color, 0.1)).stroke(Stroke::new(1.0, tint(color, 0.75))).corner_radius(13)).on_hover_text("Click to let it go").clicked();
+        ui.label(super::caption("ONLY"));
         if !app.named.is_empty() && chip(ui, format!("{} named", app.named.len()), theme::BROOM) {
             actions.push(Action::ForgetNamed);
+        }
+        if let Some(only) = &app.only {
+            if chip(ui, format!("{} \u{b7} {} rows", only.said, super::rites::thousands(only.rows.len() as u64)), theme::EMBER) {
+                actions.push(Action::Only(None));
+            }
         }
         if let Some((a, b)) = app.window {
             if chip(ui, data::span_said(a, b), theme::DUSK) {
@@ -589,7 +783,7 @@ fn chips(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 actions.push(Action::Clause(c.clone()));
             }
         }
-        if app.clauses.len() + app.named.len().min(1) + app.window.is_some() as usize > 1 && ui.small_button("clear all").clicked() {
+        if app.clauses.len() + app.named.len().min(1) + app.window.is_some() as usize + app.only.is_some() as usize > 1 && ui.small_button("clear all").clicked() {
             actions.push(Action::ClearFilters);
         }
     });
@@ -603,7 +797,8 @@ fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let cols: Vec<(&str, &str, f32)> = TABLE.iter().filter(|c| !(one_host && c.1 == "host")).map(|&(h, n, w)| (h, n, if one_host && n == "command" { w + 0.085 } else { w })).collect();
     // the bar the rows are moved by stands at their right
     let full = ui.available_width() - BAR;
-    let (head, _) = ui.allocate_exact_size(vec2(full + BAR, 22.0), Sense::hover());
+    let (head, _) = ui.allocate_exact_size(vec2(full + BAR, 28.0), Sense::hover());
+    ui.painter().rect_filled(head, egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, theme::PANEL);
     let mut x = head.left();
     let mut edges = Vec::with_capacity(cols.len());
     let draft = egui::Id::unique("filter_draft");
@@ -613,9 +808,9 @@ fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         // the name of a column is a way to narrow by it
         let resp = ui.interact(cell, egui::Id::unique(("head", *column)), Sense::click());
         let narrowed = app.clauses.iter().any(|c| c.column.as_deref() == Some(*column));
-        let color = if narrowed { theme::TRAIL } else if resp.hovered() { theme::WOOL } else { theme::FAINT };
+        let color = if narrowed { theme::TRAIL } else if resp.hovered() { theme::WOOL } else { theme::DIM };
         let p = ui.painter().with_clip_rect(cell);
-        let g = p.text(pos2(x + 6.0, head.center().y), Align2::LEFT_CENTER, *name, theme::sans(11.0), color);
+        let g = p.text(pos2(x + 10.0, head.center().y), Align2::LEFT_CENTER, *name, theme::strong(10.5), color);
         if narrowed {
             fx::diamond(&p, pos2(g.right() + 8.0, head.center().y), 3.0, theme::TRAIL);
         }
@@ -702,36 +897,73 @@ fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let resp = ui.interact(rect.intersect(view), egui::Id::unique(("timeline_row", row_ix)), Sense::click());
         let p = &painter;
         let on = selected == Some(row_ix);
+        let hunt = theme::hunt_color(&r.hunt);
+        let found = theme::origin_color(&r.state);
         if on {
             p.rect_filled(rect, 0.0, theme::TRAIL_DEEP);
             p.rect_filled(Rect::from_min_size(rect.left_top(), vec2(3.0, ROW_H)), 0.0, theme::TRAIL);
-        } else if resp.hovered() {
-            p.rect_filled(rect, 0.0, theme::PANEL);
+        } else {
+            if let Some(c) = hunt {
+                // what the hunt flagged is seen down the table before it is read
+                p.rect_filled(rect, 0.0, tint(c, if resp.hovered() { 0.13 } else { 0.07 }));
+                p.rect_filled(Rect::from_min_size(rect.left_top(), vec2(3.0, ROW_H)), 0.0, c);
+            } else if resp.hovered() {
+                p.rect_filled(rect, 0.0, theme::PANEL);
+            }
         }
-        p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, theme::LINE_SOFT));
-        let hunt = theme::hunt_color(&r.hunt);
-        let found = theme::origin_color(&r.state);
+        p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, tint(theme::LINE_SOFT, 0.7)));
+        let mid = rect.center().y;
+        // the day is said once: a row of the same day as the one above it says it faintly
+        let day = r.ts.get(..10).unwrap_or("");
+        let same_day = i > scroll.first && rows[shown[i - 1]].ts.get(..10) == Some(day);
         for (k, ((_, column, _), (x, w))) in cols.iter().zip(edges.iter()).enumerate() {
-            let (text, color): (String, egui::Color32) = match *column {
-                "time" => (r.ts.replace('T', " ").trim_end_matches('Z').chars().take(23).collect(), theme::WOOL),
-                "host" => (short(&r.host, 40), theme::DIM),
-                "artifact" => (short(&r.artifact, 60), found.unwrap_or(theme::WOOL)),
-                "found" => (short(&r.state, 20), found.unwrap_or(theme::DIM)),
-                "user" => (short(&r.column("user"), 60), theme::DIM),
-                "process" => (short(r.name(), 80), hunt.unwrap_or(theme::WOOL)),
-                "parent" => (short(data_name(&r.parent), 60), theme::DIM),
-                "command" => (short(&r.cmd, 220).replace(['\n', '\r'], " "), theme::WOOL),
-                _ => (r.score.map(|s| s.to_string()).unwrap_or_default(), hunt.unwrap_or(theme::DIM)),
-            };
             let cell = Rect::from_min_size(pos2(*x, rect.top()), vec2(w - 8.0, ROW_H));
-            let mut left = x + 6.0;
-            if k == cols.len() - 1 {
-                if let Some(c) = hunt {
-                    fx::diamond(p, pos2(left + 4.0, rect.center().y), 4.0, c);
-                    left += 13.0;
+            let left = x + 10.0;
+            let room = cell.right() - left;
+            let said = |text: &str, color: egui::Color32, from: f32| cell_text(p, pos2(from, mid), cell.right() - from, text, color);
+            match *column {
+                "time" => {
+                    let clock: String = r.ts.get(11..).unwrap_or("").trim_end_matches('Z').chars().take(12).collect();
+                    let g = said(day, if same_day { theme::LINE } else { theme::DIM }, left);
+                    said(&clock, theme::WOOL, g + 7.0);
+                }
+                "host" => {
+                    said(&r.host, theme::DIM, left);
+                }
+                "artifact" => {
+                    // the colour of its group in the tracks
+                    let hue = theme::lane_color(lane_of(&r.artifact));
+                    p.rect_filled(Rect::from_center_size(pos2(left + 1.5, mid), vec2(3.0, 12.0)), 1.5, hue);
+                    said(&r.artifact, theme::mix(hue, theme::WOOL, 0.5), left + 9.0);
+                }
+                "found" => {
+                    said(&r.state, found.unwrap_or(theme::FAINT), left);
+                }
+                "user" => {
+                    said(&r.column("user"), theme::DIM, left);
+                }
+                "process" => {
+                    said(r.name(), hunt.unwrap_or(theme::WOOL), left);
+                }
+                "parent" => {
+                    said(data_name(&r.parent), theme::DIM, left);
+                }
+                "command" => {
+                    said(&short(&r.cmd, 400).replace(['\n', '\r'], " "), theme::mix(theme::WOOL, theme::DIM, 0.25), left);
+                }
+                _ => {
+                    if let (Some(c), true) = (hunt, k == cols.len() - 1) {
+                        // the score, in a plate of the colour of what the hunt said
+                        let text = r.score.map(|s| s.to_string()).unwrap_or_else(|| "!".to_string());
+                        let g = p.layout_no_wrap(text, theme::mono(11.0), c);
+                        let plate = Rect::from_min_size(pos2(left, mid - 9.0), vec2((g.size().x + 26.0).min(room), 18.0));
+                        p.rect_filled(plate, 9.0, tint(c, 0.16));
+                        p.rect_stroke(plate, 9.0, Stroke::new(1.0, tint(c, 0.8)), egui::StrokeKind::Inside);
+                        fx::diamond(p, pos2(plate.left() + 10.0, mid), 3.5, c);
+                        p.galley(pos2(plate.left() + 19.0, mid - g.size().y * 0.5), g, c);
+                    }
                 }
             }
-            p.with_clip_rect(cell).text(pos2(left, rect.center().y), Align2::LEFT_CENTER, text, theme::mono(12.0), color);
         }
         // what was carved has a line of its own down the right edge
         if r.state.starts_with("carved") {
@@ -823,8 +1055,22 @@ fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     }
 }
 
+/// The text of a cell on one line, cut with dots where its room ends. The right edge of
+/// what was drawn.
+pub fn cell_text(p: &egui::Painter, at: egui::Pos2, room: f32, text: &str, color: egui::Color32) -> f32 {
+    if text.is_empty() || room <= 4.0 {
+        return at.x;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), theme::mono(12.0), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+    let g = p.layout_job(job);
+    let right = at.x + g.size().x;
+    p.galley(pos2(at.x, at.y - g.size().y * 0.5), g, color);
+    right
+}
+
 /// File name of a parent as the row gives it (`C:\Windows\explorer.exe (PID: 4120)`).
-fn data_name(parent: &str) -> &str {
+pub fn data_name(parent: &str) -> &str {
     let p = parent.trim();
     let p = p.split(" (").next().unwrap_or(p);
     p.rsplit(['\\', '/']).next().unwrap_or(p)
@@ -876,6 +1122,30 @@ mod tests {
     }
 
     #[test]
+    fn the_moments_named_under_the_tracks_are_whole_ones() {
+        let at = |text: &str| chrono::DateTime::parse_from_rfc3339(text).unwrap().timestamp() as f64;
+        // four and a half hours: every hour, said as hours and minutes
+        let (step, m) = ticks(at("2026-10-28T15:49:36Z"), at("2026-10-28T20:22:39Z"), 7);
+        assert_eq!(step, 3600.0);
+        assert_eq!(m.iter().map(|&s| tick_said(s, step)).collect::<Vec<_>>(), ["16:00", "17:00", "18:00", "19:00", "20:00"]);
+        // across a midnight the day is said where it turns
+        let (step, m) = ticks(at("2026-10-28T20:10:00Z"), at("2026-10-29T03:00:00Z"), 8);
+        assert_eq!(step, 3600.0);
+        assert_eq!(tick_said(m[3], step), "10-29");
+        // weeks: days, whole
+        let (step, m) = ticks(at("2026-10-01T05:00:00Z"), at("2026-10-20T00:00:00Z"), 8);
+        assert_eq!((step, m.iter().map(|&s| tick_said(s, step)).collect::<Vec<_>>()), (604_800.0, vec!["2026-10-08".to_string(), "2026-10-15".to_string()]));
+        // under a second: thousandths
+        let (step, m) = ticks(1000.0, 1001.0, 6);
+        assert_eq!((step, tick_said(m[1], step)), (0.5, format!("{}.500", data::clock(1000.0, false))));
+        // never more than asked for, whatever the span
+        for (span, most) in [(0.004, 3), (59.0, 5), (86_400.0 * 400.0, 9), (86_400.0 * 365.0 * 80.0, 4)] {
+            let (_, m) = ticks(5.0, 5.0 + span, most);
+            assert!(m.len() <= most + 1 && !m.is_empty(), "{} s: {}", span, m.len());
+        }
+    }
+
+    #[test]
     fn every_source_has_its_line_under_its_group_and_a_flagged_row_its_mark() {
         let row = |secs: f64, artifact: &str, hunt: &str| data::Row { artifact: artifact.into(), hunt: hunt.into(), secs, ..data::Row::default() };
         let mut t = Timeline::default();
@@ -904,9 +1174,9 @@ mod tests {
             assert_eq!((s.first, s.off), (place.saturating_sub(4), 0.0), "row {}", place);
             let drawn = s.rows(total, height);
             assert_eq!(drawn.start, place.saturating_sub(4));
-            assert!(drawn.contains(&place) && drawn.len() == 26, "{:?}", drawn);
+            assert!(drawn.contains(&place) && drawn.len() == (height / ROW_H).ceil() as usize, "{:?}", drawn);
             // each row is drawn a whole number of rows under the first: no pixel is lost
-            assert_eq!((place - s.first) as f32 * ROW_H - s.off, (place.min(4) * 24) as f32);
+            assert_eq!((place - s.first) as f32 * ROW_H - s.off, place.min(4) as f32 * ROW_H);
         }
         // one notch of the wheel is one row, there and back
         s.show(4_000_004, total, height);
@@ -916,7 +1186,7 @@ mod tests {
         s.by(-ROW_H, total, height);
         assert_eq!(s, before);
         // small moves add up to a row with nothing left over
-        for _ in 0..24 {
+        for _ in 0..ROW_H as usize {
             s.by(1.0, total, height);
         }
         assert_eq!((s.first, s.off), (4_000_001, 0.0));
@@ -924,9 +1194,9 @@ mod tests {
         assert_eq!((s.first, s.off), (4_000_001, 7.5));
         // the end: the last row ends where the view ends
         s.by(f32::INFINITY, total, height);
-        assert_eq!((s.first, s.off), (4_999_974, 11.0));
-        assert_eq!(s.first as f64 * 24.0 + s.off as f64 + height as f64, total as f64 * 24.0);
-        assert_eq!(s.rows(total, height), 4_999_974..total);
+        assert_eq!((s.first, s.off), (4_999_976, 11.0));
+        assert_eq!(s.first as f64 * ROW_H as f64 + s.off as f64 + height as f64, total as f64 * ROW_H as f64);
+        assert_eq!(s.rows(total, height), 4_999_976..total);
         let end = s;
         s.show(total - 1, total, height);
         assert_eq!(s, end, "the last row is gone to as far as the rows go");

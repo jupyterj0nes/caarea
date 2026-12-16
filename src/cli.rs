@@ -141,7 +141,7 @@ pub fn build_cli() -> Command {
                 .value_name("VIEW")
                 .requires("ui")
                 .help_heading("Window")
-                .value_parser(["timeline", "processes"])
+                .value_parser(["timeline", "processes", "hunt"])
                 .help("The view the window opens on"),
         )
         .arg(
@@ -151,6 +151,38 @@ pub fn build_cli() -> Command {
                 .requires("ui")
                 .help_heading("Window")
                 .help("The host the window opens on"),
+        )
+        .arg(
+            Arg::new("ui_row")
+                .long("ui-row")
+                .value_name("TIME")
+                .requires("ui")
+                .help_heading("Window")
+                .help("The row selected when the timeline opens: the first whose time starts with TIME (2026-10-28T20:19:53)"),
+        )
+        .arg(
+            Arg::new("ui_session")
+                .long("ui-session")
+                .value_name("ID")
+                .requires("ui")
+                .help_heading("Window")
+                .help("Open the processes on this logon session, by its id (0x3e7, or the ses of auditd): everything it ran"),
+        )
+        .arg(
+            Arg::new("ui_fire")
+                .long("ui-fire")
+                .requires("ui")
+                .help_heading("Window")
+                .help("Fire your rules once the timeline has opened (with --ui-view hunt, what they catch is listed)")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("ui_rule")
+                .long("ui-rule")
+                .value_name("ID")
+                .requires("ui")
+                .help_heading("Window")
+                .help("Open the hunt on this rule of yours, by its id (OFFICE-SHELL)"),
         )
         .arg(
             Arg::new("ui_sources")

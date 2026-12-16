@@ -59,7 +59,8 @@ pub struct ProcMeta {
     pub integrity: String,
     /// 4688 `TokenElevationType`: Default, Full or Limited.
     pub token_elevation: String,
-    /// Logon session (4688 `SubjectLogonId`, Sysmon `LogonId`).
+    /// Logon session (4688 `TargetLogonId` when the process was started as someone else,
+    /// `SubjectLogonId` otherwise; Sysmon `LogonId`; auditd `ses`).
     pub logon_id: String,
     /// Sysmon `Hashes` as logged (`SHA256=...,MD5=...`).
     pub hashes: String,
@@ -604,7 +605,9 @@ pub fn extract_event_value(parsed: &Value) -> Option<Event> {
                 ppid: f.get("ProcessId").map(|s| parse_pid(s)).unwrap_or(0),
                 integrity: f.get("MandatoryLabel").map(|s| mandatory_label(s)).unwrap_or_default(),
                 token_elevation: f.get("TokenElevationType").map(|s| token_elevation(s)).unwrap_or_default(),
-                logon_id: f.get("SubjectLogonId").cloned().unwrap_or_default(),
+                // the session the new process runs in: the one it was given when it was
+                // started as someone else (`TargetLogonId`, Windows 10 on), its creator's otherwise
+                logon_id: f.get("TargetLogonId").filter(|id| !matches!(id.trim(), "" | "0x0" | "0")).or_else(|| f.get("SubjectLogonId")).cloned().unwrap_or_default(),
                 ..Default::default()
             }));
         }

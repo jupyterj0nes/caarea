@@ -139,6 +139,8 @@ struct PendingExec {
     success: Option<bool>,
     pid: u32,
     ppid: u32,
+    /// The login session (`ses`), empty when the kernel had none for it.
+    ses: String,
     user: String,
     exe: String,
     comm: String,
@@ -322,6 +324,7 @@ pub fn parse_audit_lines(lines: impl Iterator<Item = String>, computer_name: &st
                 entry.success = audit_field(&pairs, "success").map(|s| s == "yes");
                 entry.pid = audit_field(&pairs, "pid").and_then(|v| v.parse().ok()).unwrap_or(0);
                 entry.ppid = audit_field(&pairs, "ppid").and_then(|v| v.parse().ok()).unwrap_or(0);
+                entry.ses = audit_field(&pairs, "ses").filter(|s| *s != UNSET_AUID).unwrap_or("").to_string();
                 entry.user = resolve_user(&pairs);
                 entry.exe = audit_field(&pairs, "exe").unwrap_or("").to_string();
                 entry.comm = audit_field(&pairs, "comm").unwrap_or("").to_string();
@@ -400,7 +403,7 @@ pub fn parse_audit_lines(lines: impl Iterator<Item = String>, computer_name: &st
             processname: proc_name,
             commandline: Some(details),
             parentprocessname: format!("PID: {}", exec.ppid),
-            meta: Some(Box::new(ProcMeta { ppid: exec.ppid, ..Default::default() })),
+            meta: Some(Box::new(ProcMeta { ppid: exec.ppid, logon_id: exec.ses.clone(), ..Default::default() })),
         });
     }
 

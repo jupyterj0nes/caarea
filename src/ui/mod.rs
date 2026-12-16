@@ -8,9 +8,13 @@ pub mod agentlink;
 pub mod case;
 pub mod data;
 pub mod fx;
+pub mod lab;
+pub mod lore;
 pub mod procs;
 pub mod rites;
+pub mod rules;
 pub mod runner;
+pub mod story;
 pub mod theme;
 pub mod timeline;
 pub mod work;
@@ -42,6 +46,16 @@ pub struct StartOptions {
     /// `timeline` or `processes`.
     pub view: Option<String>,
     pub host: Option<String>,
+    /// The row selected when the timeline has opened: the first whose time starts so (`--ui-row`).
+    pub row: Option<String>,
+    /// The logon session the processes open on, by its id (`--ui-session`).
+    pub session: Option<String>,
+    /// The file the rules of the analyst's own are kept in; none: they are not kept.
+    pub rules: Option<PathBuf>,
+    /// Fire the rules once the timeline has opened (`--ui-fire`).
+    pub fire: bool,
+    /// Open the hunt on this rule of the analyst's (`--ui-rule`).
+    pub rule: Option<String>,
     /// Only the rows named (`--ui-event`, `--ui-events-file`).
     pub named: Vec<Named>,
     /// Filters (`--ui-filter`).
@@ -67,6 +81,27 @@ pub struct StartOptions {
 pub enum View {
     Timeline,
     Processes,
+    /// The rules of the analyst's own, to write and to fire.
+    Hunt,
+}
+
+impl View {
+    /// The word a case and `--ui-view` know it by.
+    pub fn word(self) -> &'static str {
+        match self {
+            View::Timeline => "timeline",
+            View::Processes => "processes",
+            View::Hunt => "hunt",
+        }
+    }
+
+    pub fn of(word: Option<&str>) -> View {
+        match word {
+            Some("processes") => View::Processes,
+            Some("hunt") => View::Hunt,
+            _ => View::Timeline,
+        }
+    }
 }
 
 /// What a click asks for; done after the frame is drawn.
@@ -86,6 +121,12 @@ pub enum Action {
     Clause(Clause),
     ClearFilters,
     ForgetNamed,
+    /// Fire the rules of the analyst's that are on.
+    Fire,
+    /// Only these rows (a session, what a rule fired on), or all of them again.
+    Only(Option<data::Only>),
+    /// These logon sessions of a host, in the processes.
+    Session(usize, Vec<usize>),
     Copy(String),
     /// Copies a row as its file has it.
     CopyRow(usize),
@@ -200,6 +241,8 @@ pub struct App {
     pub clauses: Vec<Clause>,
     /// The rows named from outside; empty: no such narrowing.
     pub named: Vec<Named>,
+    /// Rows chosen by something their columns do not say (a logon session, what a rule fired on).
+    pub only: Option<data::Only>,
     /// The rows shown, as indexes into `t.rows`, in order. Worked out by `filter`; until an
     /// answer comes they are the rows of the question before.
     pub shown: Vec<usize>,
@@ -216,15 +259,35 @@ pub struct App {
     pub scroll_to: Option<usize>,
     pub note: String,
     pub tracks: timeline::Tracks,
-    /// The tracks are opened into every source of execution.
-    pub lanes_wide: bool,
+    /// The rows of each host over the time of the whole table, in slices: the small line of
+    /// its card. With it, the table and the number of rows it was worked out from.
+    host_pulse: (usize, usize, Vec<[u32; PULSE]>),
+    /// The groups of the tracks that are opened into their sources (by their place in
+    /// `timeline::LANES`).
+    pub lanes_open: [bool; 8],
+    /// The rows the hunt flagged, gathered into chapters: the strip over the tracks.
+    pub story: story::Story,
+    pub story_open: bool,
+    /// The view drawn in the last frame, and when it was come to.
+    view_drawn: (View, f64),
+    /// The chapter the row selected was in, in the last frame.
+    pub story_at: Option<usize>,
+    /// Where the chapters of the strip were drawn in the last frame.
+    #[cfg(test)]
+    pub story_cards: Vec<egui::Pos2>,
     /// Where the marks of the tracks were drawn in the last frame, and their rows.
     #[cfg(test)]
     pub track_marks: Vec<(egui::Pos2, usize)>,
+    /// Where the names of the lines of the tracks were drawn in the last frame: the group of
+    /// each, and its source when the line is one.
+    #[cfg(test)]
+    pub track_names: Vec<(egui::Pos2, usize, Option<String>)>,
     /// Where the rows of the table began in the last frame.
     #[cfg(test)]
     pub table_top: f32,
     pub procs: procs::State,
+    /// The rules of the analyst's own and what they last caught.
+    pub lab: lab::Lab,
     pub case: Option<Case>,
     /// A case that will be made when its first evidence is read.
     case_to_be: Option<Case>,
@@ -297,13 +360,15 @@ impl App {
             motion: !start.still,
             ctx: ctx.clone(),
             t: Arc::new(Timeline::default()),
-            view: if start.view.as_deref() == Some("processes") { View::Processes } else { View::Timeline },
+            view: View::of(start.view.as_deref()),
+            lab: lab::Lab::open(start.rules.clone()),
             host: None,
             search: String::new(),
             flagged_only: false,
             window: None,
             clauses: start.filters.clone(),
             named: start.named.clone(),
+            only: None,
             shown: Vec::new(),
             filter: work::Filter::new(wake.clone()),
             find_due: None,
@@ -314,9 +379,18 @@ impl App {
             scroll_to: None,
             note: String::new(),
             tracks: timeline::Tracks::default(),
-            lanes_wide: start.sources,
+            host_pulse: (0, 0, Vec::new()),
+            lanes_open: [start.sources; 8],
+            story: story::Story::default(),
+            story_open: true,
+            view_drawn: (View::of(start.view.as_deref()), f64::NEG_INFINITY),
+            story_at: None,
+            #[cfg(test)]
+            story_cards: Vec::new(),
             #[cfg(test)]
             track_marks: Vec::new(),
+            #[cfg(test)]
+            track_names: Vec::new(),
             #[cfg(test)]
             table_top: 0.0,
             procs: procs::State::default(),
@@ -531,7 +605,7 @@ impl App {
                 // how the window was left; a visit to rows named from outside starts clean
                 if let Some(w) = c.other.get("window").filter(|_| self.start.named.is_empty()) {
                     if self.start.view.is_none() {
-                        self.view = if w.get("view").and_then(|v| v.as_str()) == Some("processes") { View::Processes } else { View::Timeline };
+                        self.view = View::of(w.get("view").and_then(|v| v.as_str()));
                     }
                     if self.start.filters.is_empty() {
                         self.clauses = w.get("filters").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|f| f.as_str()).filter_map(|f| Clause::parse(f).ok()).collect();
@@ -574,10 +648,13 @@ impl App {
         self.find_due = None;
         self.shown = Vec::new();
         self.tracks = timeline::Tracks::default();
+        self.story = story::Story::default();
         self.table = timeline::Scroll::default();
         self.selected = None;
         self.scroll_to = None;
         self.procs = procs::State::default();
+        self.lab.forget();
+        self.only = None;
         self.changed.clear();
         let old = std::mem::replace(&mut self.t, Arc::new(Timeline::default()));
         // millions of rows take a while to let go: away from the window (when the thread
@@ -642,6 +719,8 @@ impl App {
                 if let Err(e) = open.append(t) {
                     errors.push(e);
                 }
+                // the hosts have more processes and sessions than the lists at the side know
+                self.procs.forget_lists();
             }
         } else {
             self.run_marks.clear();
@@ -669,6 +748,50 @@ impl App {
             self.open_lone_named = !self.named.is_empty();
         }
         self.refilter();
+        if let Some(time) = self.start.row.take() {
+            let time = time.trim().replace(' ', "T");
+            match self.t.rows.iter().position(|r| r.ts.starts_with(&time)) {
+                Some(row) => {
+                    self.do_action(Action::Select(row), None);
+                    self.do_action(Action::ScrollTo(row), None);
+                }
+                None => {
+                    self.say(format!("no row at {} in what was opened", time), true);
+                    said = true;
+                }
+            }
+        }
+        if std::mem::take(&mut self.start.fire) && rows > 0 {
+            self.do_action(Action::Fire, None);
+        }
+        if let Some(id) = self.start.rule.take() {
+            match self.lab.rules.iter().position(|r| r.id.eq_ignore_ascii_case(id.trim())) {
+                Some(i) => {
+                    self.lab.chosen = lab::Chosen::Mine(i);
+                    self.view = View::Hunt;
+                }
+                None => self.say(format!("no rule {} among yours", id), true),
+            }
+        }
+        if let Some(id) = self.start.session.take() {
+            let id = id.trim().to_ascii_lowercase();
+            // on the host chosen, or on the first that has a session of that id
+            let hosts: Vec<usize> = match self.host {
+                Some(h) => vec![h],
+                None => (0..self.t.hosts.len()).collect(),
+            };
+            let found = hosts.into_iter().find_map(|h| {
+                let sessions: Vec<usize> = self.t.hosts[h].sessions.iter().enumerate().filter(|(_, s)| s.id == id).map(|(i, _)| i).collect();
+                (!sessions.is_empty()).then_some((h, sessions))
+            });
+            match found {
+                Some((h, sessions)) => self.do_action(Action::Session(h, sessions), None),
+                None => {
+                    self.say(format!("no logon session {} in what was opened", id), true);
+                    said = true;
+                }
+            }
+        }
         if !errors.is_empty() {
             self.say(errors.join("; "), true);
         } else if rows == 0 && self.case.is_some() && !l.add {
@@ -845,7 +968,7 @@ impl App {
     /// What the rows shown are narrowed by, as it stands now: the host, the search, the span
     /// of time, the filters and the rows named.
     fn ask(&self) -> Ask {
-        Ask { host: self.host, flagged: self.flagged_only, window: self.window, clauses: self.clauses.clone(), named: self.named.clone(), search: self.search.trim().to_ascii_lowercase() }
+        Ask { host: self.host, flagged: self.flagged_only, window: self.window, clauses: self.clauses.clone(), named: self.named.clone(), only: self.only.clone(), search: self.search.trim().to_ascii_lowercase() }
     }
 
     /// Asks for the rows shown. They are worked out away from the window, every core taking
@@ -874,6 +997,7 @@ impl App {
             work::Answer::Shown(shown) => {
                 self.shown = shown.rows;
                 self.tracks = shown.tracks;
+                self.story = shown.story;
                 if std::mem::take(&mut self.say_span) {
                     self.say(format!("{} rows in that span", rites::thousands(self.shown.len() as u64)), false);
                 }
@@ -981,6 +1105,7 @@ impl App {
             Action::ClearFilters => {
                 self.clauses.clear();
                 self.named.clear();
+                self.only = None;
                 self.window = None;
                 self.flagged_only = false;
                 self.search.clear();
@@ -989,6 +1114,32 @@ impl App {
             Action::ForgetNamed => {
                 self.named.clear();
                 self.refilter();
+            }
+            Action::Only(only) => {
+                self.only = only;
+                self.refilter();
+            }
+            Action::Fire => {
+                if self.lab.firing.is_none() && !self.t.rows.is_empty() {
+                    let wake = self.wake();
+                    self.lab.fire(self.t.clone(), self.host, move || wake());
+                }
+            }
+            Action::Session(host, sessions) => {
+                if host < self.t.hosts.len() {
+                    self.view = View::Processes;
+                    self.do_action(Action::Host(Some(host)), ctx);
+                    let t = self.t.clone();
+                    // (the list of the host is made before its sessions are opened: making it closes them)
+                    self.procs.sessions_of(host, &t.hosts[host], &t.rows);
+                    self.procs.open_sessions(&t.hosts[host], sessions);
+                    // stand on its first process, unless the one stood on is already of it
+                    if let Some(&first) = self.procs.open_list.first() {
+                        if !self.procs.focus.is_some_and(|f| self.procs.in_open.contains(&f)) {
+                            self.do_action(Action::Focus(host, first), ctx);
+                        }
+                    }
+                }
             }
             Action::Copy(text) => {
                 if let Some(ctx) = ctx {
@@ -1010,7 +1161,7 @@ impl App {
             Action::ShowInTimeline(row) => {
                 self.view = View::Timeline;
                 // what hides the row is let go, and said: the row is gone to once it is shown
-                let hides = self.ask().hides(&self.t.rows[row], &self.t.mark(row));
+                let hides = self.ask().hides(row, &self.t.rows[row], &self.t.mark(row));
                 if !hides.is_empty() {
                     let mut said: Vec<String> = Vec::new();
                     let mut clauses: Vec<usize> = Vec::new();
@@ -1034,6 +1185,11 @@ impl App {
                             data::Hides::Named => {
                                 self.named.clear();
                                 said.push("the rows named".to_string());
+                            }
+                            data::Hides::Only => {
+                                if let Some(o) = self.only.take() {
+                                    said.push(o.said);
+                                }
                             }
                             data::Hides::Search => {
                                 self.search.clear();
@@ -1210,6 +1366,7 @@ impl App {
         if std::mem::replace(&mut self.closed, true) {
             return;
         }
+        self.lab.keep(self.time, true);
         if let Some(row) = self.selected.filter(|&r| r < self.t.rows.len()) {
             let mut mark = self.t.mark(row);
             if mark.notes != self.note {
@@ -1251,7 +1408,7 @@ impl App {
         self.window_saved_at = self.time;
         let host = self.host.and_then(|h| self.t.hosts.get(h)).map(|h| h.name.clone());
         let now = serde_json::json!({
-            "view": if self.view == View::Processes { "processes" } else { "timeline" },
+            "view": self.view.word(),
             "host": host,
             "filters": self.clauses.iter().map(|c| c.spec()).collect::<Vec<_>>(),
         });
@@ -1528,6 +1685,11 @@ impl App {
         self.poll_saver();
         self.poll_copy();
         self.poll_agent();
+        self.lab.poll(self.time);
+        if self.lab.glow(self.time) > 0.0 {
+            ctx.request_repaint();
+        }
+        self.lab.keep(self.time, false);
         self.keep_window();
         // the text typed in Find is asked for a moment after the last key
         if let Some(due) = self.find_due {
@@ -1558,6 +1720,12 @@ impl App {
             if ctx.input(|i| i.key_pressed(egui::Key::Num2)) {
                 actions.push(Action::View(View::Processes));
             }
+            if ctx.input(|i| i.key_pressed(egui::Key::Num3)) && !self.t.rows.is_empty() {
+                actions.push(Action::View(View::Hunt));
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::F)) && self.view == View::Hunt {
+                actions.push(Action::Fire);
+            }
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 if self.setup_open {
                     actions.push(Action::Setup(false));
@@ -1566,6 +1734,11 @@ impl App {
                 } else {
                     actions.push(Action::ClearFilters);
                 }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::C)) && self.view == View::Timeline && !self.story.chapters.is_empty() {
+                // the next chapter of the story, after the one the row selected is in
+                let next = self.story.at(self.selected.and_then(|s| self.t.rows.get(s))).map(|c| (c + 1) % self.story.chapters.len()).unwrap_or(0);
+                actions.extend(self.story.chapters[next].open());
             }
             if ctx.input(|i| i.key_pressed(egui::Key::N)) {
                 // the next row the hunt flagged, after the one selected
@@ -1593,9 +1766,24 @@ impl App {
             }
             self.hosts_strip(ui, &mut actions);
             self.inspector(ui, &mut actions);
+            let ground = ui.available_rect_before_wrap();
+            if self.view != self.view_drawn.0 {
+                self.view_drawn = (self.view, self.time);
+            }
             match self.view {
                 View::Timeline => timeline::show(self, ui, &mut actions),
                 View::Processes => procs::show(self, ui, &mut actions),
+                View::Hunt => lab::show(self, ui, &mut actions),
+            }
+            // a view just come to rises out of the dark, under a line that crosses it
+            let fresh = ((self.time - self.view_drawn.1) / 0.22) as f32;
+            if self.motion && (0.0..1.0).contains(&fresh) {
+                let veil = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("view_veil")));
+                let e = fx::ease(fresh);
+                veil.rect_filled(ground, 0.0, tint(theme::INK, 0.85 * (1.0 - e)));
+                let x = ground.left() + ground.width() * e;
+                veil.line_segment([egui::pos2(x, ground.top()), egui::pos2(x, ground.bottom())], egui::Stroke::new(2.0, tint(theme::TRAIL, 0.8 * (1.0 - e))));
+                ctx.request_repaint();
             }
         }
         self.agent_dialog(&ctx);
@@ -1615,7 +1803,7 @@ impl App {
             }
             let due = if self.start.shot_after.is_some() { self.time > self.shot_after } else { self.shot_ready_at.is_some_and(|at| self.time > at + self.shot_after) };
             // and for the rows shown to be the ones asked for
-            if !self.shot_asked && due && self.loading.is_none() && self.settled() {
+            if !self.shot_asked && due && self.loading.is_none() && self.settled() && self.lab.firing.is_none() && self.lab.glow(self.time) <= 0.0 {
                 self.shot_asked = true;
                 let done = self.shot_done.clone();
                 let ctx2 = ctx.clone();
@@ -1636,7 +1824,7 @@ impl App {
 
         // things move thirty times a second; with motion off the window sleeps, and wakes
         // five times a second while something is being read
-        let working = self.busy() || self.loading.is_some() || !self.scans.is_empty() || self.agent_job.is_some() || self.agent.as_ref().is_some_and(|d| d.listing.is_some()) || !self.settled() || !self.saving.is_empty() || self.copying.is_some();
+        let working = self.busy() || self.loading.is_some() || !self.scans.is_empty() || self.agent_job.is_some() || self.agent.as_ref().is_some_and(|d| d.listing.is_some()) || !self.settled() || !self.saving.is_empty() || self.copying.is_some() || self.lab.waiting();
         // nothing moves in a window nobody is looking at: behind another one or minimised it
         // sleeps like a still one, and coming back to it brings a frame by itself
         let watched = ctx.input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
@@ -1670,13 +1858,42 @@ impl App {
                 ui.add_space(10.0);
                 let has_rows = !self.t.rows.is_empty();
                 if has_rows {
-                    for (v, label) in [(View::Timeline, "Timeline"), (View::Processes, "Processes")] {
-                        if ui.selectable_label(self.view == v, label).on_hover_text(if v == View::Timeline { "Every row of the timelines, in order (1)" } else { "The processes of a host as a tree, with the time each one lived (2)" }).clicked() {
+                    // the two views, as one switch: the one in sight is lit, each says its key
+                    let views = [(View::Timeline, "Timeline", "1", "Every row of the timelines, in order (1)"), (View::Processes, "Processes", "2", "The processes of a host as a tree, with the time each one lived, and what each logon session ran (2)"), (View::Hunt, "Hunt", "3", "Rules of your own: read them, change them, fire them and see what they catch (3)")];
+                    let widths: Vec<f32> = views.iter().map(|v| ui.painter().layout_no_wrap(v.1.to_string(), theme::strong(13.0), theme::WOOL).size().x + 50.0).collect();
+                    let (switch, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 6.0, 34.0), Sense::hover());
+                    ui.painter().rect_filled(switch, 9.0, theme::INK_DEEP);
+                    ui.painter().rect_stroke(switch, 9.0, Stroke::new(1.0, theme::LINE_SOFT), egui::StrokeKind::Inside);
+                    let mut x = switch.left() + 3.0;
+                    for ((v, label, key, tip), w) in views.into_iter().zip(widths) {
+                        let part = Rect::from_min_size(pos2(x, switch.top() + 3.0), vec2(w, switch.height() - 6.0));
+                        x += w;
+                        let resp = ui.interact(part, egui::Id::unique(("view", label)), Sense::click()).on_hover_text(tip);
+                        let on = self.view == v;
+                        let p = ui.painter();
+                        if on {
+                            p.rect_filled(part, 7.0, theme::TRAIL_DEEP);
+                            p.rect_stroke(part, 7.0, Stroke::new(1.0, tint(theme::TRAIL, 0.7)), egui::StrokeKind::Inside);
+                        } else if resp.hovered() {
+                            p.rect_filled(part, 7.0, theme::CARD);
+                        }
+                        let g = p.text(pos2(part.left() + 13.0, part.center().y), Align2::LEFT_CENTER, label, theme::strong(13.0), if on { theme::TRAIL } else if resp.hovered() { theme::WOOL } else { theme::DIM });
+                        let cap = Rect::from_center_size(pos2(g.right() + 16.0, part.center().y), vec2(15.0, 15.0));
+                        p.rect_stroke(cap, 4.0, Stroke::new(1.0, if on { tint(theme::TRAIL, 0.5) } else { theme::LINE }), egui::StrokeKind::Inside);
+                        p.text(cap.center(), Align2::CENTER_CENTER, key, theme::mono(9.5), if on { theme::TRAIL } else { theme::FAINT });
+                        if resp.clicked() {
                             actions.push(Action::View(v));
                         }
                     }
                     ui.add_space(10.0);
-                    let find = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Find in the rows").desired_width(230.0));
+                    let find = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Find in the rows").desired_width(236.0).margin(egui::Margin { left: 30, right: 8, top: 7, bottom: 7 }));
+                    {
+                        // a glass at the left of the box
+                        let c = pos2(find.rect.left() + 15.0, find.rect.center().y - 1.0);
+                        let ink = Stroke::new(1.6, if find.has_focus() { theme::TRAIL } else { theme::FAINT });
+                        ui.painter().circle_stroke(c, 4.6, ink);
+                        ui.painter().line_segment([c + vec2(3.4, 3.4), c + vec2(7.2, 7.2)], ink);
+                    }
                     if find.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         // Enter asks at once
                         actions.push(Action::Refilter);
@@ -1696,7 +1913,9 @@ impl App {
                 }
                 if let Some(c) = self.case.as_ref().or(self.case_to_be.as_ref()) {
                     ui.add_space(8.0);
-                    ui.colored_label(theme::DIM, format!("case {}", short(&c.name, 28))).on_hover_text(c.file.display().to_string());
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(caption("CASE"));
+                    ui.label(egui::RichText::new(short(&c.name, 28)).font(theme::strong(13.0)).color(theme::WOOL)).on_hover_text(c.file.display().to_string());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.checkbox(&mut self.motion, "Motion").on_hover_text("The stars, the dust, the scent on the trail, the pictures of a run. Off, the window is still and sleeps");
@@ -1829,7 +2048,15 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.message.as_ref().is_none_or(|(_, at, bad)| !*bad && self.time - at >= 8.0) {
-                        ui.colored_label(theme::FAINT, format!("keys: 1 timeline · 2 processes · N next flagged · Esc clears   ·   drawn by {}", self.renderer));
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.colored_label(theme::LINE, format!("drawn by {}", self.renderer));
+                        ui.add_space(10.0);
+                        // (laid from the right: the last said is the first read)
+                        for (key, what) in [("Esc", "clear"), ("N", "next flagged"), ("F", "fire"), ("3", "hunt"), ("2", "processes"), ("1", "timeline")] {
+                            ui.colored_label(theme::FAINT, what);
+                            keycap(ui, key);
+                            ui.add_space(6.0);
+                        }
                     }
                 });
             });
@@ -2117,20 +2344,32 @@ impl App {
 
     /// The hosts, one card each: a click narrows the window to one.
     fn hosts_strip(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        egui::Panel::top("hosts").exact_size(64.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::INK).inner_margin(egui::Margin::symmetric(16, 8))).show(ui, |ui| {
+        egui::Panel::top("hosts").exact_size(72.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::INK).inner_margin(egui::Margin::symmetric(16, 8))).show(ui, |ui| {
             egui::ScrollArea::horizontal().id_salt("hosts_scroll").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let on_processes = self.view == View::Processes;
                     let chosen = if on_processes { self.process_host() } else { self.host };
+                    // the small line of each card is worked out once for a table
+                    let key = (Arc::as_ptr(&self.t) as usize, self.t.rows.len());
+                    if (self.host_pulse.0, self.host_pulse.1) != key {
+                        self.host_pulse = (key.0, key.1, pulse_of(&self.t));
+                    }
+                    let none = [0u32; PULSE];
                     if !on_processes && self.t.hosts.len() > 1 {
                         let total: usize = self.t.hosts.iter().map(|h| h.rows).sum();
-                        if host_card(ui, "every host", &format!("{} rows", total), 0, 0, chosen.is_none(), self.time, self.motion) {
+                        let mut all = [0u32; PULSE];
+                        for h in &self.host_pulse.2 {
+                            for (a, n) in all.iter_mut().zip(h) {
+                                *a += n;
+                            }
+                        }
+                        if host_card(ui, "Every host", &format!("{} rows", rites::thousands(total as u64)), 0, 0, chosen.is_none(), self.time, self.motion, &all) {
                             actions.push(Action::Host(None));
                         }
                     }
                     for (i, h) in self.t.hosts.iter().enumerate() {
-                        let sub = if on_processes { format!("{} processes", h.procs.len()) } else { format!("{} rows", h.rows) };
-                        if host_card(ui, &h.name, &sub, h.significant, h.candidate, chosen == Some(i), self.time, self.motion) {
+                        let sub = if on_processes { format!("{} processes", rites::thousands(h.procs.len() as u64)) } else { format!("{} rows", rites::thousands(h.rows as u64)) };
+                        if host_card(ui, &h.name, &sub, h.significant, h.candidate, chosen == Some(i), self.time, self.motion, self.host_pulse.2.get(i).unwrap_or(&none)) {
                             actions.push(Action::Host(Some(i)));
                         }
                     }
@@ -2144,7 +2383,27 @@ impl App {
     fn inspector(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         egui::Panel::right("inspector").exact_size(340.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(16, 14))).show(ui, |ui| {
             let Some(row_ix) = self.selected.filter(|&r| r < self.t.rows.len()) else {
-                ui.colored_label(theme::DIM, "Click a row or a process to read it here.");
+                // nothing chosen: what the panel is for, and the ways to move
+                ui.add_space(ui.available_height() * 0.18);
+                ui.vertical_centered(|ui| {
+                    let (mark, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                    let p = ui.painter();
+                    p.circle_stroke(mark.center(), 21.0, Stroke::new(1.0, theme::LINE));
+                    p.circle_stroke(mark.center(), 13.0, Stroke::new(1.0, theme::LINE_SOFT));
+                    fx::diamond(p, mark.center(), 5.0, theme::TRAIL);
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("Nothing selected").font(theme::strong(15.0)).color(theme::WOOL));
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(egui::RichText::new("Click a row, a dot of the tracks or a process to read it whole here.").color(theme::DIM)).wrap());
+                });
+                ui.add_space(18.0);
+                for (key, what) in [("N", "the next row the hunt flagged"), ("C", "the next chapter of the story"), ("Right click", "ask about a cell, mark the row"), ("Drag", "on the tracks: keep a span of time"), ("Esc", "let go of the row, then the filters")] {
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        keycap(ui, key);
+                        ui.colored_label(theme::FAINT, what);
+                    });
+                }
                 return;
             };
             // the table is held, not copied: the row is read where it is
@@ -2152,34 +2411,90 @@ impl App {
             let r = &t.rows[row_ix];
             let verdict = t.mark(row_ix).verdict;
             egui::ScrollArea::vertical().id_salt("inspector_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                ui.label(egui::RichText::new(r.name()).font(theme::mono(18.0)).color(theme::WOOL));
+                // where it came from, in the colour of its group in the tracks
+                let lane = timeline::lane_of(&r.artifact);
+                let hue = theme::lane_color(lane);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (bar, _) = ui.allocate_exact_size(vec2(3.0, 13.0), Sense::hover());
+                    ui.painter().rect_filled(bar, 1.5, hue);
+                    ui.label(egui::RichText::new(timeline::LANES[lane].to_uppercase()).font(theme::strong(10.0)).color(hue).extra_letter_spacing(0.9));
+                });
+                ui.add(egui::Label::new(egui::RichText::new(r.name()).font(theme::mono(18.0)).color(theme::WOOL)).wrap());
+                let pid = if r.pid > 0 { format!("  \u{b7}  PID {}", r.pid) } else { String::new() };
+                ui.label(egui::RichText::new(format!("{} UTC", r.ts.replace('T', " ").trim_end_matches('Z'))).font(theme::mono(12.0)).color(theme::WOOL));
+                ui.colored_label(theme::DIM, format!("{}{}", r.host, pid));
+                // what the hunt said of it comes first: it is why the row is being read
                 if let Some(c) = theme::hunt_color(&r.hunt) {
-                    ui.colored_label(c, format!("{} · {}", r.hunt, r.score.unwrap_or(0)));
+                    ui.add_space(6.0);
+                    egui::Frame::new().fill(tint(c, 0.09)).stroke(Stroke::new(1.0, tint(c, 0.7))).corner_radius(8).inner_margin(egui::Margin::symmetric(11, 9)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                            fx::diamond(ui.painter(), dot.center(), 4.5, c);
+                            ui.label(egui::RichText::new(r.hunt.to_uppercase()).font(theme::strong(11.0)).color(c).extra_letter_spacing(0.9));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new(format!("score {}", r.score.unwrap_or(0))).font(theme::mono(11.5)).color(c));
+                            });
+                        });
+                        if !r.why.trim().is_empty() {
+                            ui.add(egui::Label::new(egui::RichText::new(r.why.trim()).color(theme::WOOL)).wrap());
+                        }
+                    });
                 } else if !r.hunt.is_empty() {
                     ui.colored_label(theme::DIM, &*r.hunt);
                 }
-                let pid = if r.pid > 0 { format!(" · PID {}", r.pid) } else { String::new() };
-                ui.colored_label(theme::DIM, format!("{}{}", r.host, pid));
-                ui.colored_label(theme::DIM, format!("{} UTC", r.ts.replace('T', " ").trim_end_matches('Z')));
-                ui.add_space(4.0);
-                egui::Frame::new().fill(theme::INK).stroke(Stroke::new(1.0, theme::LINE)).corner_radius(5).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let shown: String = r.cmd.chars().take(1600).collect();
-                    ui.add(egui::Label::new(egui::RichText::new(shown).font(theme::mono(12.0)).color(theme::WOOL)).wrap());
-                });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
+                if !r.cmd.trim().is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(caption("COMMAND LINE"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(egui::RichText::new("copy").font(theme::sans(11.0)).color(theme::DIM)).frame(false)).on_hover_text("Copy the command line").clicked() {
+                                actions.push(Action::Copy(r.cmd.to_string()));
+                            }
+                        });
+                    });
+                    egui::Frame::new().fill(theme::INK_DEEP).stroke(Stroke::new(1.0, theme::LINE_SOFT)).corner_radius(8).inner_margin(egui::Margin::symmetric(11, 9)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let shown: String = r.cmd.chars().take(1600).collect();
+                        ui.add(egui::Label::new(egui::RichText::new(shown).font(theme::mono(12.0)).color(theme::WOOL)).wrap());
+                    });
+                    ui.add_space(8.0);
+                }
                 let field = |ui: &mut egui::Ui, name: &str, value: &str, color: Color32| {
                     if value.is_empty() {
                         return;
                     }
-                    ui.colored_label(theme::FAINT, name);
+                    ui.label(caption(name));
                     ui.add(egui::Label::new(egui::RichText::new(value).color(color)).wrap());
+                    ui.add_space(3.0);
                 };
                 field(ui, "PROCESS", &r.process, theme::WOOL);
                 field(ui, "STARTED BY", &r.parent, theme::WOOL);
                 field(ui, "USER", &r.user, theme::WOOL);
                 field(ui, "RAN AS", &r.target_user, theme::WOOL);
-                field(ui, "ARTIFACT", &r.artifact, theme::origin_color(&r.state).unwrap_or(theme::WOOL));
+                // the rules of the analyst's that caught it in the last fire
+                let caught: Vec<(String, Color32)> = self.lab.on_row(row_ix).iter().map(|rule| (format!("{} ({}): {}", rule.id, rule.level.word(), rules::reason(rule, r).unwrap_or_else(|| rule.title.clone())), lab::level_color(rule.level))).collect();
+                if !caught.is_empty() {
+                    ui.label(caption("YOUR RULES THAT CAUGHT IT"));
+                    for (said, color) in &caught {
+                        ui.add(egui::Label::new(egui::RichText::new(said).color(*color)).wrap());
+                    }
+                    ui.add_space(3.0);
+                }
+                field(ui, "ARTIFACT", &r.artifact, theme::mix(hue, theme::WOOL, 0.5));
+                // what a row of that source is worth, in plain words
+                if let Some(said) = lore::source(&r.artifact) {
+                    egui::Frame::new().fill(theme::mix(theme::PANEL, hue, 0.07)).stroke(Stroke::new(1.0, theme::mix(theme::LINE_SOFT, hue, 0.3))).corner_radius(6).inner_margin(egui::Margin::symmetric(9, 7)).show(ui, |ui| {
+                        ui.label(caption("WHAT THIS SOURCE PROVES"));
+                        ui.add(egui::Label::new(egui::RichText::new(said).font(theme::sans(12.0)).color(theme::DIM)).wrap());
+                    });
+                    ui.add_space(4.0);
+                }
+                if let Some(c) = theme::origin_color(&r.state) {
+                    field(ui, "FOUND", &r.state, c);
+                }
                 field(ui, "READ FROM", &r.source, theme::DIM);
                 let starts = t.proc_of(row_ix);
                 if let Some((h, p)) = starts {
@@ -2196,6 +2511,23 @@ impl App {
                         chain.insert(0, above);
                     }
                     field(ui, "LINEAGE", &chain.join(" > "), theme::TRAIL);
+                    // the logon session it ran in, and the way to everything that session ran
+                    if let Some(s) = proc_.session {
+                        let session = &t.hosts[h].sessions[s];
+                        ui.label(caption("LOGON SESSION"));
+                        let whose = match (session.well_known(), session.user.is_empty()) {
+                            (Some(known), _) => known.to_string(),
+                            (None, false) => session.user.clone(),
+                            (None, true) => "no account named".to_string(),
+                        };
+                        ui.add(egui::Label::new(egui::RichText::new(format!("{}  \u{b7}  {}", session.id, whose)).font(theme::mono(12.0)).color(theme::EMBER)).wrap());
+                        let n = session.procs.len();
+                        if ui.button(format!("Everything this session ran ({})", rites::thousands(n as u64))).on_hover_text("The processes of this logon session, in order, and where they stand in the tree").clicked() {
+                            actions.push(Action::Session(h, vec![s]));
+                            actions.push(Action::Focus(h, p));
+                        }
+                        ui.add_space(3.0);
+                    }
                     // the way to its creator: a row to go to, or the word that there is none
                     match (proc_.parent, proc_.ghost) {
                         (Some(creator), _) => {
@@ -2222,7 +2554,9 @@ impl App {
                         ui.colored_label(theme::BROOM, "Its creator had already exited when it started.");
                     }
                 }
-                field(ui, "WHY IT WAS FLAGGED", &r.why, theme::WOOL);
+                if theme::hunt_color(&r.hunt).is_none() {
+                    field(ui, "WHAT THE HUNT SAID", &r.why, theme::WOOL);
+                }
                 ui.add_space(8.0);
                 if starts.is_some() && self.view == View::Timeline {
                     if ui.button("Follow it in the processes").clicked() {
@@ -2237,7 +2571,7 @@ impl App {
                     actions.push(Action::Agent(vec![row_ix]));
                 }
                 ui.add_space(8.0);
-                ui.colored_label(theme::FAINT, "YOUR VERDICT");
+                ui.label(caption("YOUR VERDICT"));
                 ui.horizontal(|ui| {
                     for v in ["confirmed", "suspicious", "benign"] {
                         let on = verdict == v;
@@ -2248,7 +2582,8 @@ impl App {
                         }
                     }
                 });
-                ui.colored_label(theme::FAINT, "YOUR NOTE, WRITTEN INTO THE CSV");
+                ui.add_space(4.0);
+                ui.label(caption("YOUR NOTE, WRITTEN INTO THE CSV"));
                 let note = ui.add(egui::TextEdit::singleline(&mut self.note).desired_width(f32::INFINITY));
                 if note.lost_focus() {
                     actions.push(Action::Note(row_ix, self.note.clone()));
@@ -2256,6 +2591,39 @@ impl App {
             });
         });
     }
+}
+
+/// The slices of time the small line of a host card is drawn in.
+const PULSE: usize = 36;
+
+/// The rows of each host of a table over its whole time, in slices.
+fn pulse_of(t: &Timeline) -> Vec<[u32; PULSE]> {
+    let mut out = vec![[0u32; PULSE]; t.hosts.len()];
+    let Some((from, to)) = t.span else { return out };
+    let width = (to - from).max(1.0);
+    for r in &t.rows {
+        if r.secs.is_finite() {
+            if let Some(h) = out.get_mut(r.host_ix as usize) {
+                h[((((r.secs - from) / width) * PULSE as f64) as usize).min(PULSE - 1)] += 1;
+            }
+        }
+    }
+    out
+}
+
+/// A key, as a small cap: what to press.
+fn keycap(ui: &mut egui::Ui, key: &str) {
+    let g = ui.painter().layout_no_wrap(key.to_string(), theme::mono(10.0), theme::DIM);
+    let (rect, _) = ui.allocate_exact_size(vec2(g.size().x + 10.0, 16.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, theme::INK);
+    p.rect_stroke(rect, 4.0, Stroke::new(1.0, theme::LINE), egui::StrokeKind::Inside);
+    p.galley(pos2(rect.center().x - g.size().x * 0.5, rect.center().y - g.size().y * 0.5), g, theme::DIM);
+}
+
+/// The name of a field, in small capitals above what it holds.
+fn caption(text: &str) -> egui::RichText {
+    egui::RichText::new(text).font(theme::strong(10.0)).color(theme::FAINT).extra_letter_spacing(0.9)
 }
 
 /// A numbered option of the setup: its name, what it does in words, and its controls.
@@ -2358,25 +2726,42 @@ pub fn short(text: &str, max: usize) -> String {
 
 /// A host as a card: its name, what it has, and how much of it the hunt flagged. True when clicked.
 #[allow(clippy::too_many_arguments)]
-fn host_card(ui: &mut egui::Ui, name: &str, sub: &str, significant: usize, candidate: usize, on: bool, time: f64, motion: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(214.0, 46.0), Sense::click());
+fn host_card(ui: &mut egui::Ui, name: &str, sub: &str, significant: usize, candidate: usize, on: bool, time: f64, motion: bool, pulse: &[u32; PULSE]) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(228.0, 54.0), Sense::click());
     let p = ui.painter();
     if on {
         fx::halo(p, rect, theme::TRAIL, if motion { 0.7 + 0.3 * fx::pulse(time, 2.6) } else { 0.8 });
     }
     let fill = if on { theme::TRAIL_DEEP } else if resp.hovered() { theme::CARD } else { theme::PANEL };
-    p.rect_filled(rect, 5.0, fill);
-    p.rect_stroke(rect, 5.0, Stroke::new(1.0, if on { theme::TRAIL } else { theme::LINE }), egui::StrokeKind::Inside);
-    p.text(rect.left_top() + vec2(12.0, 6.0), Align2::LEFT_TOP, short(name, 22), theme::mono(14.0), theme::WOOL);
-    let mut x = rect.left() + 12.0;
-    let y = rect.bottom() - 13.0;
-    let g = p.text(pos2(x, y), Align2::LEFT_CENTER, sub, theme::sans(11.5), theme::DIM);
-    x = g.right() + 10.0;
+    p.rect_filled(rect, 8.0, fill);
+    p.rect_stroke(rect, 8.0, Stroke::new(1.0, if on { theme::TRAIL } else if resp.hovered() { theme::TRACE } else { theme::LINE_SOFT }), egui::StrokeKind::Inside);
+    // the worst the hunt said of it, down its left edge
+    if let Some(c) = [(significant, theme::HEATHER), (candidate, theme::BROOM)].into_iter().find(|(n, _)| *n > 0).map(|(_, c)| c) {
+        p.rect_filled(Rect::from_min_max(pos2(rect.left() + 1.0, rect.top() + 9.0), pos2(rect.left() + 4.0, rect.bottom() - 9.0)), 1.5, c);
+    }
+    p.text(rect.left_top() + vec2(13.0, 8.0), Align2::LEFT_TOP, short(name, 23), theme::mono(13.5), if on || resp.hovered() { theme::WOOL } else { theme::mix(theme::WOOL, theme::DIM, 0.4) });
+    let mut x = rect.left() + 13.0;
+    let y = rect.bottom() - 15.0;
+    let g = p.text(pos2(x, y), Align2::LEFT_CENTER, sub, theme::sans(11.0), theme::DIM);
+    x = g.right() + 9.0;
     for (n, c) in [(significant, theme::HEATHER), (candidate, theme::BROOM)] {
         if n > 0 {
-            fx::diamond(p, pos2(x + 4.0, y), 4.0, c);
-            let g = p.text(pos2(x + 11.0, y), Align2::LEFT_CENTER, n.to_string(), theme::sans(11.5), c);
-            x = g.right() + 8.0;
+            fx::diamond(p, pos2(x + 4.0, y), 3.5, c);
+            let g = p.text(pos2(x + 11.0, y), Align2::LEFT_CENTER, n.to_string(), theme::strong(11.0), c);
+            x = g.right() + 7.0;
+        }
+    }
+    // when it was busy, over the time of the whole table
+    let peak = (pulse.iter().copied().max().unwrap_or(0).max(1) as f32).ln_1p();
+    let room = (rect.right() - 12.0 - x - 6.0).min(86.0);
+    if room >= 40.0 {
+        let w = room / PULSE as f32;
+        let left = rect.right() - 12.0 - room;
+        for (i, &n) in pulse.iter().enumerate() {
+            let much = (n as f32).ln_1p() / peak;
+            let h = if n == 0 { 1.0 } else { 2.0 + 12.0 * much };
+            let bar = Rect::from_min_max(pos2(left + i as f32 * w, rect.bottom() - 9.0 - h), pos2(left + (i + 1) as f32 * w - 0.8, rect.bottom() - 9.0));
+            p.rect_filled(bar, 0.5, if n == 0 { theme::LINE_SOFT } else if on { tint(theme::TRAIL, 0.55 + 0.45 * much) } else { tint(theme::TRACE, 0.6 + 0.4 * much) });
         }
     }
     resp.on_hover_text(format!("{}: {}", name, sub)).clicked()
@@ -2707,7 +3092,7 @@ mod tests {
         }
         let (y, row) = hit.expect("a click on the table selects a row");
         assert_eq!(row, 1992);
-        w.click(pos2(300.0, y as f32 + 4.0 * 24.0));
+        w.click(pos2(300.0, y as f32 + 4.0 * timeline::ROW_H));
         assert_eq!(w.app.selected, Some(2000));
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -2733,6 +3118,187 @@ mod tests {
                 assert_eq!(w.app.selected, Some(row), "a click on the mark of row {} (opened: {})", row, sources);
             }
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_flagged_rows_are_chapters_and_a_click_on_one_keeps_its_span_and_opens_its_first_row() {
+        let d = dir("story");
+        let row = |sec: u32, artifact: &str, hunt: &str| format!("\"2026-11-03T09:{:02}:00.000000Z\",\"WS\",\"{}\",1,\"live\",\"\",\"\",\"C:\\Windows\\p{}.exe\",\"\",\"u\",\"\",{},\"p{}.exe\",\"x\",{},{},,,\n", sec, artifact, sec, sec, sec, hunt, if hunt.is_empty() { "" } else { "40" });
+        let mut body = format!("{}\n", HEADER);
+        // (the rows are ten minutes and more apart: the two the hunt flagged are two chapters)
+        for (i, (artifact, hunt)) in [("evtx:4688", ""), ("prefetch", ""), ("registry:bam", "candidate"), ("evtx:7045", ""), ("evtx:4688", "significant"), ("prefetch", "")].iter().enumerate() {
+            body.push_str(&row(i as u32 * 11, artifact, hunt));
+        }
+        let file = d.join("t.csv");
+        std::fs::write(&file, body).unwrap();
+        let mut w = Win::open(StartOptions { timelines: vec![file.clone()], ..Default::default() });
+        w.settle();
+        w.frame();
+        assert_eq!(w.app.story.chapters.iter().map(|c| (c.first, c.rows, c.significant)).collect::<Vec<_>>(), [(2, 1, 0), (4, 1, 1)]);
+        assert_eq!(w.app.story.chapters[0].names, ["p22.exe"]);
+        let cards = w.app.story_cards.clone();
+        assert_eq!(cards.len(), 2, "a card a chapter");
+        w.click(cards[1]);
+        w.settle();
+        w.frame();
+        assert_eq!((w.app.selected, w.app.shown.clone()), (Some(4), vec![4]), "its first row, and the rows of its span");
+        assert_eq!(w.app.story.chapters.len(), 2, "the story is of the host, not of the span kept");
+        // C is the next chapter, and after the last the first
+        w.key(egui::Key::C);
+        w.settle();
+        w.frame();
+        assert_eq!((w.app.selected, w.app.shown.clone()), (Some(2), vec![2]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_click_on_the_name_of_a_group_opens_it_alone_and_on_a_source_keeps_its_rows() {
+        let d = dir("tracknames");
+        let row = |sec: u32, artifact: &str| format!("\"2026-11-03T09:{:02}:00.000000Z\",\"WS\",\"{}\",1,\"live\",\"\",\"\",\"C:\\Windows\\p{}.exe\",\"\",\"u\",\"\",{},\"p{}.exe\",\"x\",,,,,\n", sec, artifact, sec, sec, sec);
+        let mut body = format!("{}\n", HEADER);
+        for (i, artifact) in ["evtx:4688", "prefetch", "registry:bam", "evtx:7045", "evtx:4688", "prefetch"].iter().enumerate() {
+            body.push_str(&row(i as u32 * 10, artifact));
+        }
+        let file = d.join("t.csv");
+        std::fs::write(&file, body).unwrap();
+        let mut w = Win::open(StartOptions { timelines: vec![file.clone()], ..Default::default() });
+        w.settle();
+        w.frame();
+        // closed: one line a group that has rows, none for the groups nothing came from
+        let names = w.app.track_names.clone();
+        assert_eq!(names.iter().map(|n| (n.1, n.2.clone())).collect::<Vec<_>>(), [(0, None), (2, None), (3, None)]);
+        // a click on "Traces of a run" opens that group and no other
+        w.click(names[1].0);
+        w.frame();
+        assert_eq!(w.app.lanes_open, [false, false, true, false, false, false, false, false]);
+        let names = w.app.track_names.clone();
+        assert_eq!(names.iter().map(|n| (n.1, n.2.as_deref())).collect::<Vec<_>>(), [(0, None), (2, None), (2, Some("prefetch")), (2, Some("registry:bam")), (3, None)]);
+        // a click on the name of a source keeps its rows
+        w.click(names[3].0);
+        w.settle();
+        assert_eq!(w.app.clauses.iter().map(|c| c.said()).collect::<Vec<_>>(), ["artifact contains \"registry:bam\""]);
+        assert_eq!(w.app.shown, [2]);
+        // and again on the group closes it
+        w.app.do_action(Action::ClearFilters, None);
+        w.settle();
+        w.frame();
+        let names = w.app.track_names.clone();
+        w.click(names[1].0);
+        w.frame();
+        assert_eq!(w.app.lanes_open, [false; 8]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_sessions_of_a_host_are_walked_from_the_account_to_what_it_ran() {
+        let d = dir("sessions");
+        let row = |sec: u32, name: &str, user: &str| format!("\"2026-11-03T09:00:{:02}.000000Z\",\"WS\",\"evtx:4688\",4688,\"live\",\"\",\"\",\"C:\\Windows\\{}\",\"\",\"{}\",\"\",{},\"{}\",\"Security.evtx\",,,,,\n", sec, name, user, 100 + sec, name);
+        let body = format!("{}\n{}{}{}{}{}", HEADER, row(0, "cmd.exe", "LAB\\bob"), row(1, "whoami.exe", "LAB\\bob"), row(2, "svc.exe", "SYSTEM"), row(3, "net.exe", "LAB\\bob"), row(4, "late.exe", "LAB\\bob"));
+        let file = d.join("t.csv");
+        std::fs::write(&file, body).unwrap();
+        std::fs::write(d.join("t.procs.csv"), "row,parent_row,parent_state,ppid,exit,session\n0,,unknown,0,,0x1a\n1,0,found,100,,0x1a\n2,,unknown,0,,0x3e7\n3,0,found,100,,0x1a\n4,,unknown,0,,0x2b\n").unwrap();
+        let mut w = Win::open(StartOptions { timelines: vec![file], view: Some("processes".to_string()), ..Default::default() });
+        w.settle();
+        w.frame();
+        // the list at the side, turned to the sessions: the account with the most, then the system
+        w.app.procs.by_session = true;
+        w.frame();
+        w.frame();
+        let lines = w.app.procs.session_lines.clone();
+        assert_eq!(lines.iter().map(|l| l.1).collect::<Vec<_>>(), [procs::Item::User(0), procs::Item::Session(0), procs::Item::Session(2), procs::Item::User(1), procs::Item::Session(1)]);
+        assert_eq!(w.app.procs.users.iter().map(|u| (u.0.as_str(), u.1.clone())).collect::<Vec<_>>(), [("LAB\\bob", vec![0, 2]), ("SYSTEM", vec![1])]);
+        // one session: what it ran, in order, told apart in the tree
+        w.click(lines[1].0);
+        w.frame();
+        assert_eq!((w.app.procs.open.clone(), w.app.procs.open_list.clone()), (vec![0], vec![0, 1, 3]));
+        assert!(w.app.procs.in_open.contains(&3) && !w.app.procs.in_open.contains(&2));
+        assert!(w.app.procs.focus.is_some_and(|f| w.app.procs.in_open.contains(&f)));
+        // back, and the account: everything it ran in all its sessions
+        w.app.procs.close_sessions();
+        w.frame();
+        w.frame();
+        w.click(w.app.procs.session_lines[0].0);
+        w.frame();
+        assert_eq!((w.app.procs.open.clone(), w.app.procs.open_list.clone()), (vec![0, 2], vec![0, 1, 3, 4]));
+        // its rows in the timeline, and nothing else
+        let only = data::Only { said: "sessions".into(), rows: Arc::new(w.app.t.session_rows(0, &[0, 2])) };
+        w.app.do_action(Action::Only(Some(only)), None);
+        w.app.do_action(Action::View(View::Timeline), None);
+        w.settle();
+        assert_eq!(w.app.shown, [0, 1, 3, 4]);
+        w.app.do_action(Action::ClearFilters, None);
+        w.settle();
+        assert_eq!(w.app.shown.len(), 5);
+        // from a row, the session it ran in
+        w.app.do_action(Action::Session(0, vec![1]), None);
+        assert_eq!((w.app.view, w.app.procs.open_list.clone(), w.app.procs.focus), (View::Processes, vec![2], Some(2)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_rule_is_fired_from_the_hunt_and_what_it_catches_is_a_row_to_read() {
+        let d = dir("lab");
+        let row = |sec: u32, name: &str, parent: &str| format!("\"2026-11-03T09:00:{:02}.000000Z\",\"WS\",\"evtx:4688\",4688,\"live\",\"\",\"\",\"C:\\Windows\\{}\",\"C:\\Windows\\{}\",\"u\",\"\",{},\"{}\",\"Security.evtx\",,,,,\n", sec, name, parent, 100 + sec, name);
+        let body = format!("{}\n{}{}{}{}", HEADER, row(0, "notepad.exe", "explorer.exe"), row(1, "cmd.exe", "WINWORD.EXE"), row(2, "whoami.exe", "cmd.exe"), row(3, "calc.exe", "explorer.exe"));
+        let file = d.join("t.csv");
+        std::fs::write(&file, body).unwrap();
+        let mut w = Win::open(StartOptions { timelines: vec![file], view: Some("hunt".to_string()), ..Default::default() });
+        w.settle();
+        w.frame();
+        w.frame();
+        assert_eq!(w.app.view, View::Hunt);
+        assert!(w.app.lab.fired.is_none() && w.app.lab.file.is_none());
+        assert_eq!(w.app.lab.rules, rules::starters());
+        // (the rule that holds the whole table of Windows is tried by itself, further down)
+        let family = w.app.lab.rules.iter().position(|r| r.id == "WINDOWS-FAMILY-TREE").unwrap();
+        w.app.lab.rules[family].on = false;
+        // the button fires every rule that is on
+        w.click(w.app.lab.fire_at.expect("the fire button is drawn"));
+        w.until("the fire", |a| a.lab.firing.is_none() && a.lab.fired.is_some());
+        w.frame();
+        let caught = |a: &App| a.lab.fired.as_ref().unwrap().hits.iter().map(|h| (h.row, a.lab.fired.as_ref().unwrap().rules[h.rule].id.clone())).collect::<Vec<_>>();
+        assert_eq!(caught(&w.app), [(1, "OFFICE-SHELL".to_string()), (2, "DISCOVERY-FROM-A-SHELL".to_string())]);
+        assert_eq!(w.app.lab.on_row(1).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["OFFICE-SHELL"]);
+        assert!(w.app.lab.on_row(0).is_empty());
+        // what fired is listed: a click on a line is the row selected
+        w.frame();
+        let hits = w.app.lab.hit_at.clone();
+        assert_eq!(hits.iter().map(|h| h.1).collect::<Vec<_>>(), [1, 2]);
+        w.click(hits[1].0);
+        assert_eq!(w.app.selected, Some(2));
+        // a rule chosen at the side: what it alone caught
+        let office = w.app.lab.rule_at.iter().find(|r| r.1 == lab::Chosen::Mine(0)).unwrap().0;
+        w.click(office);
+        w.frame();
+        w.frame();
+        assert_eq!(w.app.lab.chosen, lab::Chosen::Mine(0));
+        assert_eq!(w.app.lab.hit_at.iter().map(|h| h.1).collect::<Vec<_>>(), [1]);
+        // changed and fired again with the key: a program added to its list is caught
+        w.app.lab.rules[0].conds[1].text.push_str(", notepad.exe");
+        w.app.lab.rules[0].conds[0].text.push_str(", explorer.exe");
+        w.key(egui::Key::F);
+        w.until("the second fire", |a| a.lab.firing.is_none() && a.lab.fired.as_ref().is_some_and(|f| f.hits.len() == 3));
+        assert_eq!(caught(&w.app), [(0, "OFFICE-SHELL".to_string()), (1, "OFFICE-SHELL".to_string()), (2, "DISCOVERY-FROM-A-SHELL".to_string())]);
+        // the window says which fire it was, and that it did not catch what the first had
+        assert_eq!((w.app.lab.fires, w.app.lab.same), (2, false));
+        assert!(w.app.lab.shot.is_some() && w.app.lab.glow(w.app.lab.shot.unwrap()) == 1.0 && w.app.lab.glow(w.app.lab.shot.unwrap() + 5.0) == 0.0);
+        // fired again with nothing changed: the same, and said so
+        w.app.do_action(Action::Fire, None);
+        w.until("the same fire", |a| a.lab.firing.is_none() && a.lab.fires == 3);
+        assert!(w.app.lab.same);
+        // a rule turned off is not fired
+        w.app.lab.rules[0].on = false;
+        w.app.do_action(Action::Fire, None);
+        w.until("the third fire", |a| a.lab.firing.is_none() && a.lab.fired.as_ref().is_some_and(|f| f.hits.len() == 1));
+        // the table of Windows alone: Word has no reason to start a shell, and the row says so
+        for r in w.app.lab.rules.iter_mut() {
+            r.on = r.id == "WINDOWS-FAMILY-TREE";
+        }
+        w.app.do_action(Action::Fire, None);
+        w.until("the table", |a| a.lab.firing.is_none() && a.lab.fires == 5);
+        assert_eq!(caught(&w.app), [(1, "WINDOWS-FAMILY-TREE".to_string())]);
+        assert_eq!(rules::reason(w.app.lab.on_row(1)[0], &w.app.t.rows[1]).unwrap(), "winword.exe started cmd.exe: it has no reason to");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2850,9 +3416,9 @@ mod tests {
             w.app.do_action(Action::Host(None), None);
             w.settle();
             w.copied.clear();
-            w.right_click(pos2(300.0, y));
+            w.right_click(pos2(340.0, y));
             w.frame();
-            w.click(pos2(340.0, y + dy as f32));
+            w.click(pos2(380.0, y + dy as f32));
             w.frame();
             w.until("the copy", |a| a.copying.is_none());
             if let Some(text) = w.copied.pop() {
