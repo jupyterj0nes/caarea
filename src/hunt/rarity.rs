@@ -34,6 +34,37 @@ pub fn never_fired(rows: u32) -> u8 {
 /// `/pattern` when the rule has several (`PATH-SCRATCH/temp`, `NAM-RANDOM/hex`).
 /// Written by `scripts/measure_rarity.ps1`; the comments are the script's too.
 pub const MEASURED: &[(&str, u32)] = &[
+    // command line: counted on the rows of the clean reference (`hunt::clean`, which holds
+    // every reference row once) by the test `the_rules_on_the_clean_reference`, not by the
+    // script. `CMD-PS-ENCODED`, `CMD-PS-HIDDEN` and `CMD-SCHTASKS-CREATE/plain` fire there
+    // (the management agent of the lab runs encoded commands): how many rows that is needs
+    // the script, so they are not measured yet.
+    ("CMD-ACCOUNT-ADD", 0),
+    ("CMD-ADMIN-ADD", 0),
+    ("CMD-CERTUTIL-DECODE", 0),
+    ("CMD-CHATTR-IMMUTABLE", 0),
+    ("CMD-CRED-DUMP", 0),
+    ("CMD-DEFENDER-OFF", 0),
+    ("CMD-DOWNLOAD/fetch", 0),
+    ("CMD-DOWNLOAD/run", 0),
+    ("CMD-HISTORY-CLEAR", 0),
+    ("CMD-LD-PRELOAD", 0),
+    ("CMD-LOG-CLEAR", 0),
+    ("CMD-LOG-WIPE", 0),
+    ("CMD-MSHTA", 0),
+    ("CMD-MSIEXEC-REMOTE", 0),
+    ("CMD-OBFUSCATED", 0),
+    ("CMD-PIPE-TO-SHELL", 0),
+    ("CMD-REGSVR32", 0),
+    ("CMD-REVERSE-SHELL", 0),
+    ("CMD-RUNDLL32", 0),
+    ("CMD-RUNKEY-ADD", 0),
+    ("CMD-SCHTASKS-CREATE/shell", 0),
+    ("CMD-SERVICE-COMMAND", 0),
+    ("CMD-SERVICE-CREATE/plain", 0),
+    ("CMD-SERVICE-CREATE/shell", 0),
+    ("CMD-SHADOW-DELETE", 0),
+    ("CMD-WMIC-XSL", 0),
     // genealogy
     ("GEN-ACCESSIBILITY-BACKDOOR", 0),
     ("GEN-BROWSER-SHELL", 0),

@@ -108,6 +108,19 @@ A symbolic link or a junction under a folder given with `-d` is followed only wh
 - Defender behaviour-monitoring blocks (`BEGIN BM telemetry` ... `END BM telemetry`) are carved, plain or compressed: the process a block names, with its PID, at its `ProcessCreationTime`. A block cut short is kept only when image, PID and creation time are in the whole lines left, and is left out when the whole block is in the run too.
 - `CAAREA_TIMING=1` splits the time of a carve by source. The aligned scan has a one-word first test: 0.8 s to 0.7 s on the two test images, with the new text carving in.
 
+### The hunt reads the command line
+
+The rules judged who started a process and where its program lives. They now read what the command says (`src/hunt/command.rs`, rule ids `CMD-`): on every source that keeps a command, Security 4688 with command-line auditing, Sysmon 1, the PowerShell logs and histories, service and task events, auditd, shell histories.
+
+- **PowerShell.** `-EncodedCommand` under any prefix of its name is decoded (Base64 of UTF-16): the script goes into the title of `CMD-PS-ENCODED` and the other rules read it, so a download cradle inside an encoded command is reported as that. A hidden window, a script downloaded and run in memory, a file fetched from the network.
+- **Signed programs made to run something else.** `mshta` with an address or inline script, `regsvr32` with a scriptlet, `rundll32` with `javascript:` or an entry point that starts a program, `wmic /format:` with a stylesheet, `msiexec` with a URL, `certutil -decode`.
+- **Impact, traces, credentials.** Shadow copies, backups and recovery options removed; an event log or the USN journal cleared, auditing or Defender turned off; `sekurlsa::`, `comsvcs.dll MiniDump`, `procdump` on LSASS, `ntdsutil ifm`, `reg save HKLM\SAM`.
+- **Accounts and persistence.** `net user /add`, an account added to a privileged group, a Run key written with `reg add`, a task or a service created from the command line (higher when what it runs is a shell or lives in a scratch folder), a new service whose image path is a command line (7045 / 4697: PsExec clones, `smbexec`).
+- **Obfuscation.** Carets inside words, character codes, strings glued from pieces, backticks inside words.
+- **Linux.** Reverse shells (`/dev/tcp/`, `nc -e`, `mkfifo` with `nc`, `socat exec:`, `pty.spawn`), `curl | sh` and `base64 -d | sh`, `LD_PRELOAD`, the history or a system log cleared, `chattr +i`.
+
+A ScriptBlock (4104) is the text of a script, where a cmdlet is named by code that only defines it: only the rules that are sure on a script read it. Twenty-six of the patterns never fire on the rows of the clean reference hosts and are measured so (39 points); `CMD-PS-ENCODED`, `CMD-PS-HIDDEN` and `CMD-SCHTASKS-CREATE/plain` do fire there (a management agent runs encoded commands) and say `rarity not measured` until the reference is counted again. [The rule table](docs/hunting.md).
+
 ### A SRUM row of a stock program is `habitual`
 
 A row a clean reference host also produces is vouched for by its identity: artifact, program and command line, with what varies between hosts masked. The command line of a SRUM row is figures of that host (how long the program ran, CPU cycles, bytes read, written, sent and received), so no SRUM row ever matched, and `DismHost.exe` under a GUID folder of `Windows\Temp` stayed `candidate` on a clean host. A SRUM row is now vouched for by its program: the whole path (`\Device\HarddiskVolume3\...` read as the system drive), masked the same way, named by any row of the reference. A bare name vouches for nothing.

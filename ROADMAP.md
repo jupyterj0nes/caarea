@@ -357,7 +357,7 @@ Pending (2026-11-09):
   vouched for by its program (`hunt::clean::measures`). Not run again on the lab hosts.
 - **`parentprocessname` of AppLocker** (done 2026-12-20): empty; the signer (`Fqbn`) follows
   the verdict in `commandline`.
-- **Hunt phases H3 to H6** below are untouched; H4 should also inherit a parent's mark down
+- **Hunt phases H4 to H6** below are untouched (H3 done 2026-12-20); H4 should also inherit a parent's mark down
   the tree (`parent: rule ... on ...` clause, half the parent's points).
 - **Demo GIF** weighs 6.5 MB (`resources/demo-hunt.gif`); re-encode at 6 fps if it matters.
 
@@ -425,7 +425,7 @@ arXiv 2008.04676) for the local-prevalence idea of H4.
   of one directory in parallel (saves about 1 s of 4 on a mixed triage; needs the console
   collected per family and a memory measurement on a large image). Rejected by measurement:
   several `-d` at once, image and shadow-copy extraction, carving (disk-bound, 0.26 cores).
-- **H3 (1 d)**: command line. PowerShell encoded / hidden / bypass / download cradles with
+- **H3 (done 2026-12-20, `src/hunt/command.rs`, ids `CMD-`)**: every item below but the length of a command and bare IP or URL; `CMD-PS-ENCODED`, `CMD-PS-HIDDEN` and `CMD-SCHTASKS-CREATE/plain` fire on the clean reference and wait for `scripts/measure_rarity.ps1` to count their rows; not run on the lab hosts nor on EVTX-ATTACK-SAMPLES yet. As planned: command line. PowerShell encoded / hidden / bypass / download cradles with
   Base64 decoded and rescanned; `certutil`, `bitsadmin`, `mshta`, `regsvr32`, `rundll32`,
   `wmic`, `schtasks`, `sc`, `net user`, `reg add Run`; ransomware preparation (`vssadmin`,
   `wbadmin`, `bcdedit`, `wmic shadowcopy`); anti-forensics (`wevtutil cl`, `fsutil usn
