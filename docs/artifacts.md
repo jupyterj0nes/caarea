@@ -37,5 +37,5 @@ The full list of sources, with event ids and keys, is in [sources.md](sources.md
 | Shell histories | `linux:shell:*`, `linux:repl:*`, `linux:editor:*`, `linux:pager:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-shell-histories/) |
 | systemd journal and text syslog: sudo, su, cron, units, core dumps | `linux:journal:*`, `linux:syslog:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-journald-syslog-execution/) |
 | Process accounting (`pacct`) | `linux:process:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-process-accounting-pacct/) |
-| Crontabs, systemd units, `at` jobs, boot and login scripts | `linux:cron:*`, `linux:systemd:*`, `linux:at:job`, `linux:startup:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-cron-systemd-persistence/) |
+| Crontabs, systemd units and the last time a timer fired | `linux:cron:*`, `linux:systemd:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-cron-systemd-persistence/) |
 | Logins, package logs, web access logs, containers, cloud-init | `linux:utmp:*`, `linux:package:*`, `linux:web:*`, `linux:container:*`, `linux:cloud_init:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-logins-packages-web/) |
