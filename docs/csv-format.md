@@ -4,7 +4,7 @@
 
 CAAREA writes one RFC 4180 CSV with nineteen columns: fourteen that describe the event, written by the parsers, and an analysis tail of five that the parsers leave empty and that `--hunt` and the analyst fill. The layout is [masstin](https://github.com/jupyterj0nes/masstin)'s: as wide as its timeline, every caarea field in the vertical of the masstin field that means the same thing, under caarea's own names, so an execution timeline, a login timeline (masstin), a persistence timeline (faramir) and a filesystem timeline (allymacb) line up column by column and a case tool maps each header once. The tail is the one the four tools share, with the same words and the same scale (masstin's [`docs/csv-format.md`](https://github.com/jupyterj0nes/masstin/blob/main/docs/csv-format.md), *The same tail in caarea, faramir and allymacb*, is the reference).
 
-Timestamps are UTC with a fixed width (`YYYY-MM-DDTHH:MM:SS.ffffffZ`), so sorting the text sorts the time. Rows that are identical in every column (two records with the same time, user, process and command line) are collapsed into one.
+Timestamps are UTC with a fixed width (`YYYY-MM-DDTHH:MM:SS.ffffffZ`), so sorting the text sorts the time. Rows that say the same thing (the same time, host, artifact, user, process and command line; the file they were read from is not compared) are collapsed into one.
 
 ## The fourteen event columns
 

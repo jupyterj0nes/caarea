@@ -24,6 +24,10 @@
 - Hunt: `md5sum` is not the kernel thread `md` (and `jbd2/…`, `ext4-rsv-conversion`, `zswap-shrink` are recognised now); `watchdog` and `watchdogd` are also real daemons and left the list; `python3.10`, `perl5.34` count as interpreters under a web server or a service account; the files of `C:\Windows\Installer` itself are not "random names".
 - USN journal: only a file named `PROGRAM-XXXXXXXX.pf`, in the Prefetch folder when the path is known, says a program ran.
 - PCA: the exit code was written twice.
+- **MPLog: a line whose time has no `Z` keeps its own time.** It took the time of the line before it (years off in the public sample) and its detection gave no row.
+- Process tree: the `smss.exe` of each new session is not a boot (only the one System starts, PID 4, is; logs that do not name the creator rely on `wininit.exe` and the boot events), and a `wininit.exe` run from outside System32 is not one either.
+- Window: the note being typed is kept when the table is replaced (a run ends, another case opens), and the marks made during a run are not forgotten when reading the new timeline fails.
+- Docs: artifact names of Defender and WER, how duplicates are told, how carved EVTX is checked.
 - Defender 1008 is an action that failed, not a detection. `regsvr32 -i:` (with a dash) and `url.dll,OpenURLA` fire as their `/i:` and `OpenURL` forms do.
 
 ### Four hunt rules no longer fire on what Windows and administrators do

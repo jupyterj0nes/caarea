@@ -41,7 +41,14 @@ pub fn is_boot_marker(e: &Event) -> bool {
         "evtx:4608" | "evtx:12" => true,
         "evtx:4688" | "evtx:sysmon:1" => {
             let name = base_name(&e.processname);
-            name == "wininit.exe" || (name == "smss.exe" && base_name(&e.parentprocessname) != "smss.exe")
+            // wininit.exe starts once a boot, from System32: one run from anywhere else is
+            // not a boot. The first smss.exe is the one System starts; a log that does not
+            // name the parent (4688 before Windows 10) cannot tell it from the smss.exe of
+            // each new session, and every logon would read as a boot.
+            let path = e.processname.trim().trim_matches('"').to_ascii_lowercase();
+            let ppid = e.meta.as_ref().map(|m| m.ppid).unwrap_or(0);
+            (name == "wininit.exe" && (!path.contains('\\') || path.ends_with("\\windows\\system32\\wininit.exe")))
+                || (name == "smss.exe" && ppid == 4 && base_name(&e.parentprocessname) != "smss.exe")
         }
         _ => false,
     }
@@ -394,7 +401,11 @@ mod tests {
         let tree = ProcessTree::build(&events);
         assert_eq!(tree.parent(3), ParentLookup::Found(1));
         assert_eq!(minus_seconds("2026-01-05T08:00:00.000000Z", 120), "2026-01-05T07:58:00.000000Z");
-        assert!(is_boot_marker(&start("2026-01-05T07:59:00.000000Z", "PC", 4, 0, r"C:\Windows\System32\smss.exe", "")));
+        assert!(is_boot_marker(&start("2026-01-05T07:59:00.000000Z", "PC", 280, 4, r"C:\Windows\System32\smss.exe", "")));
+        // a log that does not name the creator: the smss.exe of a new session is not a boot
+        assert!(!is_boot_marker(&start("2026-01-05T09:30:00.000000Z", "PC", 5200, 0, r"C:\Windows\System32\smss.exe", "")));
+        // nor is a wininit.exe run from somewhere else
+        assert!(!is_boot_marker(&start("2026-01-05T09:31:00.000000Z", "PC", 5300, 900, r"C:\Users\Public\wininit.exe", r"C:\Windows\System32\cmd.exe")));
         assert!(!is_boot_marker(&start("2026-01-05T07:59:01.000000Z", "PC", 300, 4, r"C:\Windows\System32\smss.exe", r"C:\Windows\System32\smss.exe")));
         assert!(is_boot_marker(&start("2026-01-05T07:59:02.000000Z", "PC", 420, 300, r"C:\Windows\System32\wininit.exe", r"C:\Windows\System32\smss.exe")));
     }

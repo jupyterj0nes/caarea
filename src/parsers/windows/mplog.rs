@@ -35,10 +35,20 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 fn split_time(line: &str) -> Option<(String, &str)> {
     let (ts, rest) = line.split_once(' ')?;
-    if ts.len() < 20 || !ts.ends_with('Z') || ts.as_bytes()[4] != b'-' {
+    // `2021-07-22T15:30:00.123Z`, and the same without the `Z` in some builds: both are UTC.
+    // (A line that was taken as having no time took the time of the line before it, which
+    // can be years off, and its detection was lost.)
+    let b = ts.as_bytes();
+    if ts.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || !b[..4].iter().all(u8::is_ascii_digit) {
         return None;
     }
-    Some((normalize_iso(ts)?, rest.trim()))
+    if ts.ends_with('Z') {
+        return Some((normalize_iso(ts)?, rest.trim()));
+    }
+    if !b[19..].iter().all(|c| c.is_ascii_digit() || *c == b'.') {
+        return None;
+    }
+    Some((normalize_iso(&format!("{ts}Z"))?, rest.trim()))
 }
 
 fn mk(computer: &str, ts: String, artifact: &str, proc: String, pid: u32, details: String, user: String) -> Event {
@@ -219,6 +229,17 @@ pub fn parse_file(path: &Path, computer: &str) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line whose time has no `Z` keeps its own time, and its detection is a row.
+    #[test]
+    fn a_time_without_the_z_is_still_the_time_of_its_line() {
+        let text = "2021-07-22T15:30:00.100Z ProductId: 2\n\
+2026-10-27T09:03:00.000 DETECTION Virus:DOS/EICAR_Test_File file:C:\\Temp\\eicar.com\n";
+        let rows = parse_text(text, "MPLog-x.log", "H");
+        assert_eq!(rows.len(), 1, "{:?}", rows.iter().map(|r| &r.artifact).collect::<Vec<_>>());
+        assert_eq!((rows[0].artifact.as_str(), rows[0].timestamp.as_str()), ("defender:detection", "2026-10-27T09:03:00.000000Z"));
+        assert!(split_time("not-a-time-at-all-here rest").is_none());
+    }
 
     #[test]
     fn parses_process_bm_and_detection_lines() {

@@ -24,10 +24,10 @@ The full list of sources, with event ids and keys, is in [sources.md](sources.md
 | Services: 7045, 4697, the Services key | `evtx:7045`, `evtx:4697`, `registry:services` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-services-execution/) |
 | Scheduled tasks: 4698, TaskScheduler log, TaskCache, task XML | `evtx:4698`, `evtx:taskscheduler:*`, `registry:tasks`, `task:xml` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-scheduled-tasks-execution/) |
 | WMI: WMI-Activity, Sysmon 19-21, the repository | `evtx:wmi:*`, `wmi:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-wmi-execution/) |
-| Microsoft Defender: Operational events and MPLog | `evtx:defender:*`, `mplog:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-defender-execution-traces/) |
+| Microsoft Defender: Operational events and MPLog | `evtx:defender:*`, `defender:mplog:*`, `defender:detection` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-defender-execution-traces/) |
 | Other events: AppLocker, BITS, Shell-Core, MSI, crashes, 4648, 5145, log clearing | `evtx:applocker:*`, `evtx:bits:*`, `evtx:shell:*`, `evtx:msi:*`, `evtx:1000`, `evtx:4648`, `evtx:5145`, `evtx:1102` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-other-execution-events/) |
 | `$MFT` and `$UsnJrnl` | `ntfs:mft:*`, `ntfs:usn:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-mft-usnjrnl-executables/) |
-| Windows Error Reporting (`Report.wer`) | `wer:report` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-wer-crash-reports/) |
+| Windows Error Reporting (`Report.wer`) | `wer` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-wer-crash-reports/) |
 
 ## Linux
 

@@ -7,7 +7,7 @@
 | Structure | How it proves itself | What you get |
 | :--- | :--- | :--- |
 | Registry hives (`regf`) | primary hive, sane sizes, hive-bin chain followed offset by offset, root key verified; copies identical to a hive already extracted are skipped | a hive file in the staging folder, parsed by the normal registry pipeline, freed cells included |
-| EVTX chunks (`ElfChnk`) | each 64 KB chunk is parsed under a 3-second budget; the provider of its records names it | one synthetic EVTX per provider, parsed by the normal EVTX pipeline |
+| EVTX chunks (`ElfChnk`) | each 64 KB chunk is accepted by its checksums | one synthetic EVTX per source, checked in a child process and parsed by the normal EVTX pipeline |
 | Orphan event records (`**\0\0`) | size and trailing size agree, BinXML preamble, time between 2000 and 2040 | the record's time and id, as a trace of a cleared log |
 | `$MFT` records (`FILE`) | header geometry and update-sequence fixups | created and modified rows for binaries, scripts and forensic files |
 | `$I30` index blocks (`INDX`) | fixups, then the entries left in the slack after a deletion | the deleted child's name and times |

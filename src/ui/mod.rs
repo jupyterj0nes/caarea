@@ -640,6 +640,22 @@ impl App {
 
     /// Lets go of the table that is open, before another is read: two are never held.
     fn drop_table(&mut self) {
+        // the note being typed belongs to the row that is about to go
+        if let Some(row) = self.selected.filter(|&r| r < self.t.rows.len()) {
+            let mut mark = self.t.mark(row);
+            if mark.notes != self.note {
+                mark.notes = self.note.clone();
+                if self.t.set_mark(row, mark) {
+                    self.changed.insert(row);
+                    if self.marks_wait || !self.run_marks.is_empty() {
+                        // a run wrote the timeline again: the marks go onto its rows by what they say
+                        self.run_marks = self.t.marks_by_key();
+                    } else {
+                        self.unsaved.insert(self.t.files[self.t.rows[row].file as usize].path.clone());
+                    }
+                }
+            }
+        }
         // marks whose write failed get a last try while their rows are still known
         self.retry_unsaved();
         if let Some(name) = self.host.and_then(|h| self.t.hosts.get(h)).map(|h| h.name.clone()) {
@@ -725,7 +741,11 @@ impl App {
                 self.procs.forget_lists();
             }
         } else {
-            self.run_marks.clear();
+            // (kept when the reading failed: they are the only copy of what the analyst
+            // wrote, and go onto the rows the next time the timeline is read)
+            if errors.is_empty() {
+                self.run_marks.clear();
+            }
             self.t = Arc::new(t);
             if let Some(c) = carried {
                 // the marks are on their rows; their files do not have them yet
