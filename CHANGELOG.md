@@ -2,6 +2,14 @@
 
 ## v0.5.0 (2026-12-14)
 
+### New sources: PowerShell transcripts, .NET usage logs, six registry traces
+
+- **PowerShell transcripts** (`PowerShell_transcript.*.txt`): a row per session (user, run-as user, the host application with its whole command line, PID) and a row per command typed. A transcript writes the host's local time with no zone: the zone is worked out from the file's own last write, which is UTC and falls on the last line, and applied when it comes out as a zone can be; when it does not, the times stay as written and the row says so.
+- **.NET usage logs** (`AppData\Local\Microsoft\CLR_v4.0\UsageLogs\<program>.log`, the 32-bit and 2.0 folders, the profile of SYSTEM): the runtime writes one file per program that loads it, named after the program, so a host an assembly was loaded into (`execute-assembly`) is named there. The row carries the assemblies loaded, the ones outside the framework first.
+- **Registry**: Sysinternals `EulaAccepted` (the first run of each tool by each user), compatibility layers, the Compatibility Assistant's `Persisted` list, the Remote Desktop client's servers, the programs that showed an Open / Save dialog (`LastVisitedPidlMRU`, with their position in the list), and `Tracing\<program>_RASAPI32` (a program that ran and used the network).
+
+Disk images stage the new files (usage logs of every profile and of SYSTEM, transcripts under `Documents`).
+
 ### Forty more event ids: what a running process did, and what was asked of the host
 
 Read from the event logs now, each mapped from real records of public attack samples and tested:

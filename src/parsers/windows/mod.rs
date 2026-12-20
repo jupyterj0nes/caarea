@@ -2,6 +2,7 @@
 //! Prefetch, PowerShell console history, scheduled task XML, Windows Error Reporting,
 //! Defender support logs, Program Compatibility Assistant logs.
 
+pub mod clr_usage;
 pub mod jumplists;
 pub mod mplog;
 pub mod pca;
@@ -11,6 +12,7 @@ pub mod recentfilecache;
 pub mod srum;
 pub mod tasks_xml;
 pub mod timeline;
+pub mod transcript;
 pub mod text;
 pub mod wer;
 pub mod wmi;
@@ -82,6 +84,8 @@ enum Kind {
     Timeline,
     RecentFileCache,
     Wmi,
+    Transcript,
+    ClrUsage,
 }
 
 impl Kind {
@@ -99,6 +103,8 @@ impl Kind {
             Kind::Timeline => "Timeline",
             Kind::RecentFileCache => "RecentFileCache",
             Kind::Wmi => "WMI repository",
+            Kind::Transcript => "PowerShell transcripts",
+            Kind::ClrUsage => ".NET usage logs",
         }
     }
 }
@@ -139,6 +145,9 @@ fn classify_name(name: &str) -> Option<Kind> {
     if wmi::is_objects_data(name) {
         return Some(Kind::Wmi);
     }
+    if transcript::is_transcript(name) {
+        return Some(Kind::Transcript);
+    }
     None
 }
 
@@ -153,6 +162,10 @@ fn classify(path: &Path) -> Option<Kind> {
     let lower = name.to_ascii_lowercase();
     if let Some(kind) = classify_name(&name) {
         return Some(kind);
+    }
+    // a usage log of .NET is known by the folder it lies in
+    if clr_usage::is_usage_log(path) {
+        return Some(Kind::ClrUsage);
     }
     // Task definitions have no extension; only look at files under a "Tasks" folder (or
     // any file called *.xml) to keep the content sniff cheap.
@@ -206,6 +219,8 @@ fn parse_kind(kind: Kind, path: &Path, computer: &str, silent: bool) -> Vec<Even
         },
         Kind::RecentFileCache => recentfilecache::parse_file(path, computer),
         Kind::Wmi => wmi::parse_file(path, computer),
+        Kind::Transcript => transcript::parse_file(path, computer),
+        Kind::ClrUsage => clr_usage::parse_file(path, computer),
     }
 }
 

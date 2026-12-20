@@ -886,6 +886,130 @@ pub fn parse_registry_file_with_defaults(
         }
     }
 
+    // ==========================================
+    // 12. Smaller traces of a program having run under a user, or on the machine. Each is a
+    //     key or a value named after the program; the time is the key's last write.
+    // ==========================================
+    let mut small = |artifact: &str, time: u64, program: String, said: String, parent: &str, user: &str| {
+        if let Some(timestamp) = filetime_to_iso(time) {
+            events.push(Event {
+                source_file: String::new(),
+                timestamp,
+                computer: computer_name.clone(),
+                artifact: artifact.to_string(),
+                event_id: 0,
+                pid: 0,
+                subject_username: user.to_string(),
+                target_username: String::new(),
+                processname: program,
+                commandline: Some(said),
+                parentprocessname: parent.to_string(),
+                meta: None,
+            });
+        }
+    };
+    // Sysinternals: each tool keeps `EulaAccepted` under a key of its own, written the first
+    // time this user ran it (PsExec, ProcDump, SDelete...)
+    if let Ok(Some(key)) = hive.open(r"Software\Sysinternals") {
+        if let Ok(tools) = key.subkeys() {
+            for tool in tools {
+                let accepted = tool.values().map(|vs| vs.into_iter().flatten().any(|v| v.name.eq_ignore_ascii_case("EulaAccepted"))).unwrap_or(false);
+                if accepted {
+                    small("registry:sysinternals", tool.last_written, tool.name.clone(), format!("Sysinternals {}: licence accepted, which the tool asks the first time a user runs it", tool.name), "", &user_name);
+                }
+            }
+        }
+    }
+    // compatibility layers and the Compatibility Assistant's persisted list: values named
+    // after the full path of a program
+    for (path, artifact, what) in [
+        (r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers", "registry:appcompat:layers", "Compatibility layer set for the program"),
+        (r"Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers", "registry:appcompat:layers", "Compatibility layer set for the program (machine-wide)"),
+        (r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Persisted", "registry:pca_persisted", "Program Compatibility Assistant: program seen running"),
+    ] {
+        if let Ok(Some(key)) = hive.open(path) {
+            if let Ok(values) = key.values() {
+                for val in values.into_iter().flatten() {
+                    if !val.name.contains('\\') {
+                        continue;
+                    }
+                    let flags = match val.data() {
+                        Data::String(text) if !text.trim().is_empty() => format!(": {}", text.trim()),
+                        _ => String::new(),
+                    };
+                    small(artifact, key.last_written, val.name.clone(), format!("{}{} (key time: the last change to the list)", what, flags), "", &user_name);
+                }
+            }
+        }
+    }
+    // Remote Desktop client: one key per host this user connected to with mstsc
+    if let Ok(Some(key)) = hive.open(r"Software\Microsoft\Terminal Server Client\Servers") {
+        if let Ok(servers) = key.subkeys() {
+            for server in servers {
+                let hint = server
+                    .values()
+                    .ok()
+                    .and_then(|vs| vs.into_iter().flatten().find(|v| v.name.eq_ignore_ascii_case("UsernameHint")).and_then(|v| match v.data() {
+                        Data::String(text) => Some(text),
+                        _ => None,
+                    }))
+                    .unwrap_or_default();
+                let said = if hint.is_empty() { format!("Remote Desktop to {}", server.name) } else { format!("Remote Desktop to {} as {}", server.name, hint) };
+                small("registry:rdp_client", server.last_written, "mstsc.exe".to_string(), said, "", &user_name);
+            }
+        }
+    }
+    // Open / Save dialogs: the programs that showed one, most recent first
+    for path in [
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\LastVisitedPidlMRU",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\LastVisitedPidlMRULegacy",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\LastVisitedMRU",
+    ] {
+        if let Ok(Some(key)) = hive.open(path) {
+            if let Ok(values) = key.values() {
+                let values: Vec<_> = values.into_iter().flatten().collect();
+                // MRUListEx: the value names as u32, most recent first, ended by 0xFFFFFFFF
+                let order: Vec<String> = values
+                    .iter()
+                    .find(|v| v.name.eq_ignore_ascii_case("MRUListEx"))
+                    .and_then(|v| match v.data() {
+                        Data::Bytes(b) => Some(b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).take_while(|n| *n != u32::MAX).map(|n| n.to_string()).collect()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                for val in &values {
+                    let Data::Bytes(b) = val.data() else { continue };
+                    if val.name.eq_ignore_ascii_case("MRUListEx") {
+                        continue;
+                    }
+                    // the program's file name, UTF-16, ended by a NUL; the folder follows
+                    let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|u| *u != 0).collect();
+                    let program = String::from_utf16_lossy(&units);
+                    if program.len() < 3 || !program.contains('.') || program.chars().any(|c| c.is_control()) {
+                        continue;
+                    }
+                    let said = match order.iter().position(|n| *n == val.name) {
+                        Some(0) => "Open / Save dialog shown by this program: the most recent of the list, at the key time".to_string(),
+                        Some(pos) => format!("Open / Save dialog shown by this program (position {} of the list: before the key time)", pos),
+                        None => "Open / Save dialog shown by this program (before the key time)".to_string(),
+                    };
+                    small("registry:lastvisitedmru", key.last_written, program, said, "explorer.exe", &user_name);
+                }
+            }
+        }
+    }
+    // Tracing: a key `<program>_RASAPI32` is made the first time a program loads the
+    // remote-access API, which anything that talks HTTP through WinINet does
+    if let Ok(Some(key)) = hive.open(r"Microsoft\Tracing") {
+        if let Ok(programs) = key.subkeys() {
+            for program in programs {
+                let Some(name) = program.name.strip_suffix("_RASAPI32") else { continue };
+                small("registry:tracing", program.last_written, format!("{}.exe", name.trim_end_matches(".exe")), "Tracing key of the remote-access API made for this program: it ran and used the network".to_string(), "", "");
+            }
+        }
+    }
+    drop(small);
+
     // Freed cells: keys and values deleted from the hive but not yet overwritten
     let source = file_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     if crate::parsers::syscache::is_syscache_name(&source) {

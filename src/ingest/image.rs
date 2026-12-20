@@ -475,7 +475,7 @@ fn is_wer_report_name(n: &str) -> bool {
 /// staged partition, which names.
 type TreeSpec = (&'static [&'static str], &'static str, fn(&str) -> bool);
 
-const VOLUME_TREES: [TreeSpec; 10] = [
+const VOLUME_TREES: [TreeSpec; 12] = [
     (&["Windows", "AppCompat", "Programs"], "AppCompat/Programs", |n| n.eq_ignore_ascii_case("RecentFileCache.bcf")),
     (&["Windows", "System32", "wbem", "Repository"], "wbem/Repository", |n| n.eq_ignore_ascii_case("OBJECTS.DATA")),
     (&["System Volume Information"], "System Volume Information", |n| {
@@ -493,13 +493,24 @@ const VOLUME_TREES: [TreeSpec; 10] = [
     (&["Windows", "System32", "sru"], "sru", |n| n.eq_ignore_ascii_case("SRUDB.dat")),
     // shortcuts every user starts at logon
     (&["ProgramData", "Microsoft", "Windows", "Start Menu", "Programs", "StartUp"], "ProgramData/StartUp", is_lnk_name),
+    // the .NET usage logs of what ran as SYSTEM
+    (&["Windows", "System32", "config", "systemprofile", "AppData", "Local", "Microsoft", "CLR_v4.0", "UsageLogs"], "systemprofile/AppData/Local/Microsoft/CLR_v4.0/UsageLogs", is_log_name),
+    (&["Windows", "SysWOW64", "config", "systemprofile", "AppData", "Local", "Microsoft", "CLR_v4.0_32", "UsageLogs"], "systemprofile/AppData/Local/Microsoft/CLR_v4.0_32/UsageLogs", is_log_name),
 ];
+
+fn is_log_name(n: &str) -> bool {
+    n.to_ascii_lowercase().ends_with(".log")
+}
+
+fn is_transcript_name(n: &str) -> bool {
+    crate::parsers::windows::transcript::is_transcript(n)
+}
 
 /// Folders of every profile copied with a name filter: where under the profile, the folder
 /// under `Users/<user>/` of the staged partition, which names, how deep.
 type UserSpec = (&'static [&'static str], &'static str, fn(&str) -> bool, usize);
 
-const USER_TREES: [UserSpec; 9] = [
+const USER_TREES: [UserSpec; 13] = [
     // PowerShell console history
     (&["AppData", "Roaming", "Microsoft", "Windows", "PowerShell", "PSReadLine"], "PSReadLine", |n| n.to_ascii_lowercase().ends_with("_history.txt"), 2),
     // Recent items: shortcuts and Jump Lists
@@ -531,6 +542,12 @@ const USER_TREES: [UserSpec; 9] = [
     (&["AppData", "Roaming", "Microsoft", "Office", "Recent"], "Office/Recent", is_lnk_name, 1),
     // a desktop moved to OneDrive is still a desktop
     (&["OneDrive", "Desktop"], "OneDrive/Desktop", is_lnk_name, 1),
+    // the .NET usage logs: one file per program that loaded the runtime under this user
+    (&["AppData", "Local", "Microsoft", "CLR_v4.0", "UsageLogs"], "AppData/Local/Microsoft/CLR_v4.0/UsageLogs", is_log_name, 1),
+    (&["AppData", "Local", "Microsoft", "CLR_v4.0_32", "UsageLogs"], "AppData/Local/Microsoft/CLR_v4.0_32/UsageLogs", is_log_name, 1),
+    (&["AppData", "Local", "Microsoft", "CLR_v2.0", "UsageLogs"], "AppData/Local/Microsoft/CLR_v2.0/UsageLogs", is_log_name, 1),
+    // PowerShell transcripts, where Start-Transcript writes them by default
+    (&["Documents"], "Documents", is_transcript_name, 2),
 ];
 
 /// Extracts execution artifacts (EVTX, Registry, Amcache, Users) from a volume-relative NTFS
