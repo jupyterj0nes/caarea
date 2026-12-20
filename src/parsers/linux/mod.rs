@@ -203,9 +203,7 @@ impl LinuxHosts {
 }
 
 fn lower_components(path: &Path) -> Vec<String> {
-    path.components()
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-        .collect()
+    crate::utils::path_parts(path).iter().map(|c| c.to_lowercase()).collect()
 }
 
 /// True for files that hold crontab *definitions*: /etc/crontab, /etc/cron.d/*,

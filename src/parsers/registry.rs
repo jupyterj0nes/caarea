@@ -23,10 +23,10 @@ fn log_message(silent: bool, message: &str) {
 /// of an image is given. Only the hive's own name is taken off, so a user called `svc_backup`,
 /// `anne-marie` or `c` keeps the whole name.
 fn infer_user_from_path(path: &Path) -> Option<String> {
-    let filename = path.file_name()?.to_string_lossy().to_string();
-    let lower_name = filename.to_lowercase();
-    let comps: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+    let comps = crate::utils::path_parts(path);
     let n = comps.len();
+    let filename = comps.last()?.clone();
+    let lower_name = filename.to_lowercase();
     let is_profiles = |c: &str| c.eq_ignore_ascii_case("Users") || c.eq_ignore_ascii_case("Documents and Settings");
 
     // UsrClass.dat sits four folders down the profile: Users\<user>\AppData\Local\Microsoft\Windows
@@ -35,13 +35,8 @@ fn infer_user_from_path(path: &Path) -> Option<String> {
     }
     // Check parent directory if filename is standard NTUSER.DAT or UsrClass.dat
     if lower_name == "ntuser.dat" || lower_name == "usrclass.dat" {
-        if let Some(parent) = path.parent() {
-            let parent_name = parent.file_name()?.to_string_lossy().to_string();
-            if !parent_name.eq_ignore_ascii_case("Users") {
-                return Some(parent_name);
-            }
-        }
-        return None;
+        // the folder it is in, when that is a profile and not `Users` itself or a drive
+        return n.checked_sub(2).map(|i| comps[i].clone()).filter(|parent| !is_profiles(parent) && !parent.ends_with(':'));
     }
 
     // Names given to a hive taken out of its folder: `<user>_NTUSER.DAT`, `<user>-UsrClass.dat`

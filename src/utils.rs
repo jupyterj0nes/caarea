@@ -129,6 +129,14 @@ pub fn source_file_name(target: &Path, path: &Path) -> String {
     shown.to_string_lossy().replace(char::from(92), "/")
 }
 
+/// The folders and the file name of a path, split on `/` and on `\` whatever system caarea
+/// runs on: evidence of a Windows host is read on Linux and macOS too, where the standard
+/// library takes `C:\Users\bob\NTUSER.DAT` for one single name. The drive (`C:`) is a part
+/// like any other; empty parts are left out.
+pub fn path_parts(path: &Path) -> Vec<String> {
+    path.to_string_lossy().split(['/', char::from(92)]).filter(|p| !p.is_empty()).map(str::to_string).collect()
+}
+
 /// Stamps `source_file` on every event that does not carry one yet. A parser that wants a
 /// note after the file name (`:line 3 of 5`) leaves it in the field starting with `:`.
 pub fn stamp_source_file(events: &mut [Event], name: &str) {
@@ -308,6 +316,14 @@ pub fn filter_rows_by_toi<T>(rows: Vec<(Event, T)>, start: Option<&str>, end: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_is_split_on_both_separators_on_every_system() {
+        assert_eq!(path_parts(Path::new(r"C:\Users\bob\NTUSER.DAT")), ["C:", "Users", "bob", "NTUSER.DAT"]);
+        assert_eq!(path_parts(Path::new("/evidence/C/Users/bob/NTUSER.DAT")), ["evidence", "C", "Users", "bob", "NTUSER.DAT"]);
+        assert_eq!(path_parts(Path::new(r"/stage/img\Users/bob")), ["stage", "img", "Users", "bob"]);
+        assert!(path_parts(Path::new("")).is_empty());
+    }
 
     fn ev(ts: &str, proc_name: &str) -> Event {
         Event {

@@ -875,12 +875,17 @@ pub fn extract_event_value(parsed: &Value) -> Option<Event> {
                 _ => "blocked",
             };
             let rule = f.get("RuleName").cloned().unwrap_or_default();
-            commandline = Some(if rule.is_empty() {
+            let mut said = if rule.is_empty() {
                 format!("AppLocker {}: {}", verdict, processname)
             } else {
                 format!("AppLocker {} by rule '{}': {}", verdict, rule, processname)
-            });
-            parentprocessname = f.get("Fqbn").cloned().unwrap_or_default();
+            };
+            // `Fqbn` is who signed the file (publisher\product\file\version), `-` when it is
+            // not signed. It says nothing of who started it: the event names no parent.
+            if let Some(signer) = f.get("Fqbn").map(|s| s.trim()).filter(|s| !s.is_empty() && *s != "-") {
+                said.push_str(&format!("; signed: {}", signer));
+            }
+            commandline = Some(said);
         }
         a if a.starts_with("evtx:defender:") => {
             let fx = |keys: &[&str]| first_nonempty(&f, keys).cloned().unwrap_or_default();
@@ -1267,6 +1272,21 @@ mod tests {
         assert_eq!(e.pid, 4242);
         assert_eq!(e.subject_username, "NT AUTHORITY\\SYSTEM");
         assert_eq!(e.commandline.as_deref(), Some("AppLocker blocked by rule 'Block Temp': %OSDRIVE%\\TEMP\\X.EXE"));
+        assert_eq!(e.parentprocessname, "", "an unsigned file has `-` for a signer, and the event names no parent");
+
+        // a signed file: who signed it is said after the verdict, and is not a parent
+        let signed = format!(
+            r##"{{"Event":{{{},"UserData":{{"RuleAndFileData":{{"PolicyName":"EXE","RuleId":"{{1}}","RuleName":"(Default Rule) All files","RuleSddl":"D:","TargetUser":"S-1-5-18","TargetProcessId":812,"FilePath":"%SYSTEM32%\\CONHOST.EXE","FileHash":"BB","Fqbn":"O=MICROSOFT CORPORATION, L=REDMOND, S=WASHINGTON, C=US\\MICROSOFT WINDOWS OPERATING SYSTEM\\CONHOST.EXE\\10.0.14393.0"}}}}}}}}"##,
+            system("Microsoft-Windows-AppLocker", 8002, "")
+        );
+        let e = extract_event(&signed).unwrap();
+        assert_eq!(e.artifact, "evtx:applocker:8002");
+        assert_eq!(e.processname, "%SYSTEM32%\\CONHOST.EXE");
+        assert_eq!(e.parentprocessname, "");
+        assert_eq!(
+            e.commandline.as_deref(),
+            Some("AppLocker allowed by rule '(Default Rule) All files': %SYSTEM32%\\CONHOST.EXE; signed: O=MICROSOFT CORPORATION, L=REDMOND, S=WASHINGTON, C=US\\MICROSOFT WINDOWS OPERATING SYSTEM\\CONHOST.EXE\\10.0.14393.0")
+        );
 
         let def = format!(
             r##"{{"Event":{{{},"EventData":{{"Product Name":"Microsoft Defender Antivirus","Threat Name":"Virus:DOS/EICAR_Test_File","Severity Name":"Severe","Category Name":"Virus","Path":"file:_C:\\Temp\\eicar.com","Detection User":"LAB\\bob","Process Name":"C:\\Windows\\explorer.exe","Action Name":"Quarantine"}}}}}}"##,

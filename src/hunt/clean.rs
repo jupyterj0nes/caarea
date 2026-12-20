@@ -19,33 +19,77 @@ use super::names;
 /// The words the tail adds to a vouched row.
 pub const REASON: &str = "on the clean reference hosts";
 
-static SET: OnceLock<HashSet<String>> = OnceLock::new();
+/// The reference as it is asked: the identities of its rows, and the programs it names by
+/// their whole path.
+struct Reference {
+    identities: HashSet<String>,
+    programs: HashSet<String>,
+}
 
-fn load() -> HashSet<String> {
-    let mut set = HashSet::new();
-    for text in [include_str!("clean/windows.tsv"), include_str!("clean/linux.tsv")] {
+static SET: OnceLock<Reference> = OnceLock::new();
+
+fn load() -> Reference {
+    reference_of(&[include_str!("clean/windows.tsv"), include_str!("clean/linux.tsv")])
+}
+
+fn reference_of(texts: &[&str]) -> Reference {
+    let mut reference = Reference { identities: HashSet::new(), programs: HashSet::new() };
+    for text in texts {
         for line in text.lines().skip(1) {
             let mut it = line.splitn(3, '\t');
             let artifact = it.next().unwrap_or("");
             let process = it.next().unwrap_or("");
             let command = it.next().unwrap_or("");
             if !artifact.is_empty() {
-                set.insert(identity(artifact, process, command));
+                reference.identities.insert(identity(artifact, process, command));
+                if let Some(program) = program(artifact, process) {
+                    reference.programs.insert(program);
+                }
             }
         }
     }
-    set
+    reference
 }
 
 /// Rows of the reference: how many identities are built in.
 pub fn size() -> usize {
-    SET.get_or_init(load).len()
+    SET.get_or_init(load).identities.len()
 }
 
 /// Whether a row's identity is one a clean host produced.
 pub fn is_clean(artifact: &str, processname: &str, commandline: &str) -> bool {
-    let set = SET.get_or_init(load);
-    !set.is_empty() && set.contains(&identity(artifact, processname, commandline))
+    SET.get_or_init(load).vouches(artifact, processname, commandline)
+}
+
+impl Reference {
+    fn vouches(&self, artifact: &str, processname: &str, commandline: &str) -> bool {
+        if self.identities.is_empty() {
+            return false;
+        }
+        if self.identities.contains(&identity(artifact, processname, commandline)) {
+            return true;
+        }
+        measures(artifact) && program(artifact, processname).is_some_and(|p| self.programs.contains(&p))
+    }
+}
+
+/// Artifacts whose `commandline` is a measurement and not what was run: a SRUM row says
+/// how long a program ran, the CPU it took, the bytes it read, wrote, sent and received,
+/// figures no two hosts share. Such a row has no identity to compare, so it is vouched for
+/// by its program: the same whole path, masked the same way, named by any row of the
+/// reference.
+fn measures(artifact: &str) -> bool {
+    artifact.starts_with("srum:")
+}
+
+/// The program of a Windows row as a whole path, masked: `None` for a bare name (a service,
+/// a package, `svchost.exe` with no folder), which says too little to vouch for anything.
+fn program(artifact: &str, processname: &str) -> Option<String> {
+    if artifact.starts_with("linux:") {
+        return None;
+    }
+    let path = mask(&names::expand_windows_path(processname).to_lowercase(), true);
+    (path.len() > 3 && path.as_bytes()[1] == b':' && path.as_bytes()[2] == b'\\').then_some(path)
 }
 
 /// The host-independent identity of a row: `artifact|process|command`, masked.
@@ -202,6 +246,25 @@ mod tests {
         assert_eq!(mask_token("1234"), "<n>");
         assert_eq!(mask_token("2"), "<n>");
         assert_eq!(mask_token("exit"), "exit");
+    }
+
+    #[test]
+    fn a_srum_row_is_vouched_for_by_its_program() {
+        let reference = reference_of(&["artifact\tprocessname\tcommandline\n\
+            registry:shimcache\tC:\\Windows\\TEMP\\B9277B8E-DD04-4D10-B7E1-73187F270566\\DismHost.exe\tPosition: 219, Executed: Unknown/NotRecorded\n\
+            registry:services\tsvchost.exe\tService: Dhcp\n"]);
+        // SRUM spells the volume as a device and its command line is figures of that host
+        let srum = r"\Device\HarddiskVolume3\Windows\Temp\4F54EE36-EF49-4D4C-AF78-2D39F2959FC3\DismHost.exe";
+        assert!(reference.vouches("srum:app_resource", srum, "SRUM resource usage in the hour ending here: CPU cycles fg 0 bg 912, read 4096 bytes, written 0 bytes"));
+        assert!(reference.vouches("srum:network_usage", srum, "SRUM network usage in the hour ending here: sent 10 bytes, received 20 bytes (interface 1)"));
+        // a program the reference does not name, and a bare name, are not vouched for
+        assert!(!reference.vouches("srum:app_resource", r"\Device\HarddiskVolume3\Windows\Temp\rfupd.exe", "SRUM resource usage"));
+        assert!(!reference.vouches("srum:app_resource", "svchost.exe", "SRUM resource usage"));
+        // every other artifact is compared whole, command line included
+        assert!(!reference.vouches("evtx:4688", srum, "dismhost.exe {x}"));
+        assert!(reference.vouches("registry:shimcache", r"D:\Windows\TEMP\4F54EE36-EF49-4D4C-AF78-2D39F2959FC3\DismHost.exe", "Position: 2, Executed: Unknown/NotRecorded"));
+        assert_eq!(program("registry:services", "svchost.exe"), None);
+        assert_eq!(program("linux:journal:process", "/usr/bin/python3"), None);
     }
 
     #[test]

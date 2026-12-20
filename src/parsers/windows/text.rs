@@ -48,7 +48,7 @@ pub fn file_mtime_iso(path: &Path) -> String {
 pub fn user_from_path(path: &Path) -> String {
     // The last `Users` component wins: evidence is often staged under the analyst's own
     // profile (`C:\Users\<analyst>\AppData\Local\Temp\...\Users\<suspect>\...`).
-    let comps: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+    let comps = crate::utils::path_parts(path);
     for i in (0..comps.len().saturating_sub(1)).rev() {
         let lc = comps[i].to_ascii_lowercase();
         // Above the staging folder, or above `ProgramData`, a profile is not the evidence's:

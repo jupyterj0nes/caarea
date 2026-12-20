@@ -352,11 +352,11 @@ Pending (2026-11-09):
   - Not worth it, measured: several `-d` at once, images, shadow copies and carving are
     disk-bound (0.26 cores on the ext4 image); dedup, sort, write and the hunt rules are
     below 0.3 s together.
-- **Clean reference and SRUM paths**: SRUM rows spell the image as
-  `\Device\HarddiskVolume3\Windows\Temp\...`, which `hunt::clean` does not normalise, so
-  `DismHost.exe` from SRUM stays `candidate` on a clean host.
-- **`parentprocessname` of AppLocker 8002/8003** carries the publisher string (`Fqbn`); it
-  belongs in `commandline`, the parent should be empty.
+- **Clean reference and SRUM paths** (done 2026-12-20): the path was normalised; what kept
+  a SRUM row from matching was its command line, figures of that host. A SRUM row is
+  vouched for by its program (`hunt::clean::measures`). Not run again on the lab hosts.
+- **`parentprocessname` of AppLocker** (done 2026-12-20): empty; the signer (`Fqbn`) follows
+  the verdict in `commandline`.
 - **Hunt phases H3 to H6** below are untouched; H4 should also inherit a parent's mark down
   the tree (`parent: rule ... on ...` clause, half the parent's points).
 - **Demo GIF** weighs 6.5 MB (`resources/demo-hunt.gif`); re-encode at 6 fps if it matters.
@@ -472,7 +472,7 @@ Open:
 - The rules of the window as Sigma in and out (with H6).
 - The processes view has the sentence and the sessions; a bolder way to read a tree (a
   replay of a session in time, for one) is still an idea.
-- v0.5.0 is not tagged nor merged to `main`.
+- v0.5.0 is on `main` and not tagged.
 
 ## Open decisions
 

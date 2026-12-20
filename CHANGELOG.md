@@ -108,6 +108,18 @@ A symbolic link or a junction under a folder given with `-d` is followed only wh
 - Defender behaviour-monitoring blocks (`BEGIN BM telemetry` ... `END BM telemetry`) are carved, plain or compressed: the process a block names, with its PID, at its `ProcessCreationTime`. A block cut short is kept only when image, PID and creation time are in the whole lines left, and is left out when the whole block is in the run too.
 - `CAAREA_TIMING=1` splits the time of a carve by source. The aligned scan has a one-word first test: 0.8 s to 0.7 s on the two test images, with the new text carving in.
 
+### A SRUM row of a stock program is `habitual`
+
+A row a clean reference host also produces is vouched for by its identity: artifact, program and command line, with what varies between hosts masked. The command line of a SRUM row is figures of that host (how long the program ran, CPU cycles, bytes read, written, sent and received), so no SRUM row ever matched, and `DismHost.exe` under a GUID folder of `Windows\Temp` stayed `candidate` on a clean host. A SRUM row is now vouched for by its program: the whole path (`\Device\HarddiskVolume3\...` read as the system drive), masked the same way, named by any row of the reference. A bare name vouches for nothing.
+
+### AppLocker: the signer is not the parent
+
+AppLocker 8002 to 8007 and 8020 to 8022 wrote `Fqbn`, who signed the file (`O=MICROSOFT CORPORATION, ...\CONHOST.EXE\10.0.14393.0`), into `parentprocessname`. The event names no parent: the column is now empty, and the signer follows the verdict in `commandline` (`...; signed: O=...`), left out for a file that is not signed.
+
+### A Windows path is a Windows path on Linux and macOS
+
+Run on Linux or macOS, caarea took a path written with backslashes for one single name where it looked for the profile of a user hive, the profile of a text artifact or the folder of a crontab. Paths are split on both separators on every system (`utils::path_parts`). Three tests failed on macOS for it; the suite now passes there.
+
 ### The timeline is written whole or not at all
 
 The CSV is written beside itself and put in place when complete, and the write is flushed and checked: a run that is stopped, or a disk that fills, leaves the timeline that was there. The window said so and it was not true.
