@@ -113,7 +113,7 @@ The rules only state what a documented source states: the expected-parent and al
 - 524 public EVTX samples ([EVTX-ATTACK-SAMPLES](https://github.com/sbousseaden/EVTX-ATTACK-SAMPLES), [EVTX-to-MITRE-Attack](https://github.com/mdecrevoisier/EVTX-to-MITRE-Attack), DeepBlueCLI): the count per file matches `Get-WinEvent` exactly for every supported event id.
 - The registry test corpus of [yarp](https://github.com/msuhanov/yarp): the transaction log replay (in the shared [blockcarve](https://github.com/jupyterj0nes/blockcarve) crate) gives the same hive bins as Windows 10 and Windows 7 when they recovered those dirty hives themselves.
 - Real `pacct` files, Ubuntu 24.04 logs, an NTFS volume image produced on a Linux box and a 50 GB Windows workstation VMDK (dirty SYSTEM, SOFTWARE, DEFAULT and Amcache hives replayed from their logs).
-- The hunt, against two clean lab hosts collected live (nothing flagged once the clean reference is in) and a third one with eight executions and a WMI consumer planted by `scripts/lab/plant.ps1`: five of the nine found, no unplanted row flagged, the four misses named as rule gaps.
+- The hunt, against two clean lab hosts collected live (nothing flagged once the clean reference is in) and a third one with eight executions and a WMI consumer planted for the test: five of the nine found, no unplanted row flagged, the four misses named as rule gaps.
 
 The TaskScheduler operational channel is off by default on Windows clients and no public corpus has it; `scripts\gen_taskscheduler_sample.ps1` turns it on, creates and runs a harmless task, exports the channel and runs CAAREA on it.
 

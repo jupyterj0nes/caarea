@@ -11,13 +11,14 @@
   and prints the MEASURED table; with -Write it rewrites the table and REFERENCE_ROWS in
   rarity.rs in place. Rules that never fired keep 0 hits (the corpus bound, -10*log10(1/(rows+1)): 39 on 8,671 rows).
 
-  The lab scripts of scripts/lab plant activity on the RangeForge hosts; the rows they plant
-  are recognised by $Planted and left out of the hits, not of the row count (a few dozen rows
-  in thousands).
+  Rows of activity planted on the reference hosts for tests are recognised by -Planted
+  (regular expressions, case ignored, added to the ones below) and left out of the hits, not
+  of the row count (a few dozen rows in thousands).
 
 .EXAMPLE
   .\scripts\measure_rarity.ps1 -Caarea .\target\release\caarea.exe -Out D:\ref -Write `
-      -Set 'dev-srv01=evtx:D:\datasets\rangeforge\dev-srv01-a\files', 'leo-lnx01=linux:D:\datasets\rangeforge\leo-lnx01'
+      -Set 'srv01=evtx:D:\datasets\ref\srv01\files', 'linux01=linux:D:\datasets\ref\linux01' `
+      -Planted 'c:\\labtools\\', '\blab_'
 
   Each set is name=modules:evidence_dir.
 #>
@@ -26,20 +27,19 @@ param(
     [Parameter(Mandatory)] [string] $Caarea,
     [Parameter(Mandatory)] [string] $Out,
     [Parameter(Mandatory)] [string[]] $Set,
+    [string[]] $Planted = @(),
     [string] $Rarity = (Join-Path $PSScriptRoot '..\src\hunt\rarity.rs'),
     [switch] $Write
 )
 $ErrorActionPreference = 'Stop'
 
-# What scripts/lab plants on the reference hosts: never counted as a stock hit.
+# What the tests plant on the reference hosts: never counted as a stock hit. -Planted adds to it.
 $Planted = @(
     'caarea',                 # caarea-test.exe, caarea-test, CaareaLabTask, CaareaSvc, caarea.ps1
-    'rangeforge',             # C:\RangeForge
-    '\brf_',                  # rf_wpad_beacon.ps1 and the other rf_* drops
-    'c:\\temp\\',             # the lab's scratch folder (activity-a.ps1)
+    'c:\\temp\\',             # the scratch folder of the planted activity
     '/tmp/caarea',            # the planted cron job
     'ping -n 3 127\.0\.0\.1'  # CaareaSvc's binPath (services.exe > cmd.exe)
-)
+) + $Planted
 $PlantedRe = [regex]::new(($Planted -join '|'), 'IgnoreCase')
 
 function Get-Points([int] $Hits, [int] $Rows) {
