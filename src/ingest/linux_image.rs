@@ -360,8 +360,20 @@ pub(crate) fn wanted(path: &str, name: &str) -> bool {
     false
 }
 
+/// Where a file of the image goes under the staging folder. The path comes from the image
+/// (a home folder is whatever `/etc/passwd` says): each of its parts is kept as a name
+/// inside the folder, so `..`, a `\`, a drive letter or a UNC prefix (which on Windows
+/// would replace the folder it is joined to) cannot take the file elsewhere.
 pub(crate) fn dest_for(output_dir: &Path, linux_path: &str) -> PathBuf {
-    output_dir.join(linux_path.trim_start_matches('/'))
+    let mut dest = output_dir.to_path_buf();
+    for part in linux_path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => dest.push("_"),
+            _ => dest.push(part.replace(['\\', ':', '\0'], "_")),
+        }
+    }
+    dest
 }
 
 /// Writes a file whole, or not at all: what could not be written to its end is removed.
@@ -2296,6 +2308,20 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod fstab_tests {
+    #[test]
+    fn a_path_the_image_names_stays_under_the_staging_folder() {
+        use super::dest_for;
+        use std::path::Path;
+        let out = Path::new("/stage/x");
+        assert_eq!(dest_for(out, "/home/alice/.bash_history"), Path::new("/stage/x/home/alice/.bash_history"));
+        for hostile in ["/\\\\evil.example\\s\\d/.bash_history", "/\\ProgramData\\x/.bash_history", "C:\\Windows/.bash_history", "/home/../../etc/x", "//etc/passwd"] {
+            let dest = dest_for(out, hostile);
+            assert!(dest.starts_with(out), "{hostile} -> {}", dest.display());
+            assert!(dest.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::RootDir)), "{}", dest.display());
+            assert!(!dest.to_string_lossy().contains(['\\', ':']), "{}", dest.display());
+        }
+    }
+
     use super::parse_fstab;
 
     #[test]
