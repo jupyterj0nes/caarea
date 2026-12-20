@@ -32,7 +32,7 @@ fn iso(secs: i64, nanos: i32) -> Option<String> {
     if secs <= FILETIME_ZERO_SECS {
         return None;
     }
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos.max(0) as u32).map(|dt| iso_utc(&dt))
+    crate::utils::epoch_to_iso(secs, nanos.max(0) as u32)
 }
 
 /// Reader adapter that hides the first `skip` bytes of the stream (damaged leading records).

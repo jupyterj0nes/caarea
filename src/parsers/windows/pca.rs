@@ -55,7 +55,8 @@ pub fn parse_text(text: &str, source: &str, computer: &str) -> Vec<Event> {
                 "3" => "blocked",
                 other => other,
             };
-            let rest: Vec<&str> = parts[3..].iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+            // (the exit code, field 7, is written once, by its name)
+            let rest: Vec<&str> = parts[3..].iter().enumerate().filter(|(i, _)| *i != 4).map(|(_, s)| s.trim()).filter(|s| !s.is_empty()).collect();
             let exit = parts.get(7).map(|s| s.trim()).unwrap_or("");
             let mut d = format!("PCA {}: {}", kind, rest.join(" | "));
             if !exit.is_empty() {
@@ -105,6 +106,6 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].artifact, "pca:general");
         assert_eq!(r[0].processname, "C:\\Temp\\x.exe");
-        assert_eq!(r[0].commandline.as_deref(), Some("PCA driver / abnormal exit: Tool | ACME | 1.0 | 0006a1b2 | 0xc0000005 | exit 0xc0000005"));
+        assert_eq!(r[0].commandline.as_deref(), Some("PCA driver / abnormal exit: Tool | ACME | 1.0 | 0006a1b2 | exit 0xc0000005"));
     }
 }

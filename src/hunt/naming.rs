@@ -221,7 +221,7 @@ fn windows_rules(events: &[Event], tree: &ProcessTree, i: usize, out: &mut Vec<F
     let is_system = names::WINDOWS_SYSTEM_BINARIES.contains(&name.as_str()) || names::WINDOWS_SYSTEM_BINARIES_ELSEWHERE.iter().any(|(n, _)| *n == name);
     const GENERATED_HOMES: &[&str] = &["\\softwaredistribution\\", "\\installer\\", "\\package cache\\", "\\windowsapps\\", "\\assembly\\", "\\winsxs\\", "\\servicing\\", "\\temp\\", "\\$windows.~bt\\", "\\windows.old\\"];
     let kb_package = name.contains("kb") && name.split("kb").nth(1).map(|r| r.chars().take(5).all(|c| c.is_ascii_digit()) && r.len() >= 5).unwrap_or(false);
-    if !in_vendor_folder && !is_system && !kb_package && !GENERATED_HOMES.iter().any(|h| dir.contains(h)) {
+    if !in_vendor_folder && !is_system && !kb_package && !GENERATED_HOMES.iter().any(|h| format!("{}\\", dir).contains(h)) {
         // the shape is read from the name as the source spelled it: case matters
         let stem = names::stem_of(&name);
         let guid = stem.len() == 38 && stem.starts_with('{') && stem.ends_with('}') || stem.len() == 36 && stem.matches('-').count() == 4;

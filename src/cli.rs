@@ -79,6 +79,8 @@ pub fn build_cli() -> Command {
             Arg::new("tz")
                 .long("tz")
                 .value_name("ZONE")
+                // (a zone west of UTC starts with a hyphen: `--tz -05:00`)
+                .allow_hyphen_values(true)
                 .help("Time zone of the Linux host(s) for zone-less logs (classic syslog, dpkg, ps): IANA name, UTC or ±HH:MM. Default: detected from /etc/timezone, /etc/localtime, timedatectl or date output"),
         )
         .arg(

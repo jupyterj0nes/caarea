@@ -249,3 +249,16 @@ fn a_timeline_is_taken_to_agentc00pr_from_the_command_line() {
     assert!(!ok && said.contains("--ui-timeline"), "{said}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `--tz -05:00`: a zone west of UTC starts with a hyphen and is still the value of `--tz`.
+#[test]
+fn a_time_zone_west_of_utc_is_taken_as_the_value_of_tz() {
+    let d = std::env::temp_dir().join(format!("caarea_tzneg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("ev")).unwrap();
+    let out = d.join("o.csv");
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea")).args(["-d", d.join("ev").to_str().unwrap(), "-o", out.to_str().unwrap(), "--tz", "-05:00", "--silent"]).output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(!said.contains("unexpected argument"), "{said}");
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -158,8 +158,13 @@ pub fn iso_utc(dt: &DateTime<Utc>) -> String {
 }
 
 /// Converts a Unix epoch (seconds + nanoseconds) into the canonical timestamp.
+///
+/// `None` outside the years 1601 to 9999: a field of all ones or a counter read in the wrong
+/// unit gives a year of five digits, which is written `+30828-…`, is wider than every other
+/// timestamp and sorts before all of them.
 pub fn epoch_to_iso(secs: i64, nanos: u32) -> Option<String> {
-    DateTime::<Utc>::from_timestamp(secs, nanos).map(|dt| iso_utc(&dt))
+    use chrono::Datelike;
+    DateTime::<Utc>::from_timestamp(secs, nanos).filter(|dt| (1601..=9999).contains(&dt.year())).map(|dt| iso_utc(&dt))
 }
 
 /// Converts a naive (zone-less) datetime into the canonical timestamp, assuming UTC.
@@ -320,6 +325,17 @@ pub fn filter_rows_by_toi<T>(rows: Vec<(Event, T)>, start: Option<&str>, end: Op
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_time_outside_the_years_of_four_digits_is_no_time() {
+        // a FILETIME of all ones but the sign: the year 30828
+        assert_eq!(super::filetime_to_iso(0x7FFF_FFFF_FFFF_FFFF), None);
+        // milliseconds read as seconds
+        assert_eq!(super::epoch_to_iso(1_700_000_000_000, 0), None);
+        assert_eq!(super::epoch_to_iso(-12_000_000_000, 0), None, "before 1601");
+        let t = super::epoch_to_iso(1_700_000_000, 0).unwrap();
+        assert_eq!((t.as_str(), t.len()), ("2023-11-14T22:13:20.000000Z", 27));
+    }
+
     use super::*;
 
     #[test]

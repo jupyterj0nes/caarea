@@ -121,6 +121,26 @@ pub fn event_csv(event: &Event) -> String {
 }
 
 /// Exports the timeline to a CSV file: the fourteen event columns, then the tail of each row.
+/// Whether the file written beside the output holds every row: its last byte is a line end
+/// and it has a line for the header and one for each event at least.
+fn writer_finished(writing: &str, events: usize) -> bool {
+    use std::io::{BufRead, BufReader};
+    let Ok(f) = File::open(writing) else { return false };
+    let mut lines = 0usize;
+    let mut last = 0u8;
+    let mut r = BufReader::new(f);
+    let mut buf = Vec::new();
+    while let Ok(n) = r.read_until(b'\n', &mut buf) {
+        if n == 0 {
+            break;
+        }
+        lines += 1;
+        last = buf[n - 1];
+        buf.clear();
+    }
+    last == b'\n' && lines > events
+}
+
 /// `tails` lines up with `events`; where it is shorter (no hunt) the tail is empty.
 pub fn export_timeline(events: &[Event], tails: &[Tail], output_file: &str, silent: bool) -> std::io::Result<()> {
     // written beside it and put in its place when whole: a run that is stopped, or a disk
@@ -133,10 +153,16 @@ pub fn export_timeline(events: &[Event], tails: &[Tail], output_file: &str, sile
         drop(writer);
         std::fs::rename(&writing, output_file)
     })();
-    if done.is_err() {
+    if let Err(e) = done {
+        // Written whole and only its place could not be taken (the timeline that is there is
+        // open in another program): hours of work are not thrown away, the file is kept
+        // and named.
+        if writer_finished(&writing, events.len()) {
+            return Err(std::io::Error::new(e.kind(), format!("{}: {} — the new timeline is whole in {}: close whatever holds the other and rename it", output_file, e, writing)));
+        }
         let _ = std::fs::remove_file(&writing);
+        return Err(e);
     }
-    done?;
     log_message(silent, &format!("✅ Timeline successfully saved to: {}", output_file));
     Ok(())
 }

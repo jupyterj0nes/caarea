@@ -152,7 +152,13 @@ pub fn classify(rec: &UsnRecord, path_known: bool, path_lower: &str) -> Option<(
     if is_dir || rec.name.is_empty() {
         return None;
     }
+    // a Prefetch file is named `PROGRAM-XXXXXXXX.pf`: any other `.pf` (a font, a profile, a
+    // note) says nothing about a program having run
+    let pf_shape = name_lower.strip_suffix(".pf").and_then(|s| s.rsplit_once('-')).is_some_and(|(exe, hash)| !exe.is_empty() && hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit()));
     if ext == "pf" {
+        if !pf_shape || (path_known && !path_lower.contains("prefetch")) {
+            return None;
+        }
         let exe = prefetch_executable(&rec.name);
         if r & FILE_DELETE != 0 {
             return Some(("deleted", format!("Prefetch file deleted: {} ({})", rec.name, exe)));
@@ -316,12 +322,15 @@ mod tests {
         data.extend(record(102, 61, ft, FILE_CREATE | CLOSE, 0x20, "kernel32.dll"));
         data.extend(record(103, 62, ft, DATA_TRUNCATION | CLOSE, 0x20, "Security.evtx"));
         data.extend(record(104, 60, ft, FILE_CREATE | CLOSE, 0x20, "readme.txt"));
+        // not Prefetch files: a `.pf` outside the folder, and one without the hash
+        data.extend(record(105, 60, ft, DATA_EXTEND | CLOSE, 0x20, "TOOL.EXE-0A1B2C3D.pf"));
+        data.extend(record(106, 50, ft, DATA_EXTEND | CLOSE, 0x20, "NOTES.pf"));
         let mut dirs = HashMap::new();
         dirs.insert(50u64, "Windows\\Prefetch".to_string());
         dirs.insert(60u64, "Users\\bob\\Downloads".to_string());
         dirs.insert(61u64, "Windows\\System32".to_string());
         let res = parse_buffer(&data, "$J", "H", &dirs);
-        assert_eq!(res.records, 6);
+        assert_eq!(res.records, 8);
         let kinds: Vec<&str> = res.events.iter().map(|e| e.artifact.as_str()).collect();
         assert_eq!(kinds, vec!["ntfs:usn:prefetch_created", "ntfs:usn:prefetch_updated", "ntfs:usn:file_create", "ntfs:usn:log_cleared"]);
         assert_eq!(res.events[0].processname, "CMD.EXE");

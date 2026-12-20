@@ -115,6 +115,11 @@ const CRON: &[&str] = &["cron", "crond", "anacron", "atd"];
 
 const SCRATCH_DIRS: &[&str] = &["/tmp/", "/dev/shm/", "/var/tmp/", "/run/user/"];
 
+/// A shell or an interpreter, whatever version its name carries (`python3.10`, `perl5.34`).
+fn is_linux_shell(name: &str) -> bool {
+    LINUX_SHELLS.contains(&name) || LINUX_SHELLS.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
+}
+
 fn in_list(name: &str, list: &[&str]) -> bool {
     list.contains(&name)
 }
@@ -286,7 +291,7 @@ pub fn run(events: &[Event], tree: &ProcessTree) -> Vec<Finding> {
             } else {
                 // Linux: parents are resolved names or nothing.
                 let parent_is_server = LINUX_SERVERS.iter().any(|s| parent.starts_with(s));
-                if parent_is_server && in_list(&child, LINUX_SHELLS) {
+                if parent_is_server && is_linux_shell(&child) {
                     out.push(finding(
                         events, tree, i, "GEN-WEBSERVER-SHELL", 95, "T1505.003",
                         format!("{} launched {}", parent, child),
@@ -306,7 +311,7 @@ pub fn run(events: &[Event], tree: &ProcessTree) -> Vec<Finding> {
         // Linux service accounts spawning shells, whether or not the parent resolved.
         if !win {
             let user = e.subject_username.to_ascii_lowercase();
-            if in_list(&user, LINUX_SERVICE_ACCOUNTS) && in_list(&child, LINUX_SHELLS) {
+            if in_list(&user, LINUX_SERVICE_ACCOUNTS) && is_linux_shell(&child) {
                 let parent_is_server = LINUX_SERVERS.iter().any(|s| parent.starts_with(s));
                 if !parent_is_server {
                     out.push(finding(
@@ -394,6 +399,16 @@ fn finding_related(events: &[Event], tree: &ProcessTree, i: usize, rule: &'stati
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_interpreter_is_one_whatever_version_its_name_carries() {
+        for n in ["python3.10", "perl5.34", "python3", "bash", "ruby3.2"] {
+            assert!(super::is_linux_shell(n), "{n}");
+        }
+        for n in ["sshd", "pythonista", "3.10"] {
+            assert!(!super::is_linux_shell(n), "{n}");
+        }
+    }
+
     use super::*;
     use crate::parsers::evtx::ProcMeta;
 

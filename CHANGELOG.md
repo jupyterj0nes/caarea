@@ -18,6 +18,12 @@
 - **The hunt no longer says "ran" of what did not run.** The name and folder rules read `processname` as a program: the package of an installer event, the destination of a BITS download and the page of a web request the server refused (a 404 for a name a scanner made up) are not one, and are left out of those rules. `..` in a path is not a hidden folder.
 - **An archive cannot fill the staging disk.** An entry is written up to the size the archive gives for it and no further, and is not started when that size does not fit in what the disk has free (Linux and macOS; half a gigabyte is always left). A sparse tar entry or a compressed run of zeros a few bytes long could claim terabytes.
 - **`--to-agentc00pr FOLDER`** (with `--ui-timeline`, and `--agentc00pr-name` for a new case) takes timelines to a case of agentc00pr and opens its window on them from the command line, as the window's `agentc00pr` button does.
+- **`--tz -05:00` works** (a zone west of UTC was read as an unknown option; the window could not run a case with one).
+- **No timestamp outside the years 1601–9999.** A field of all ones, or milliseconds read as seconds, gave rows dated `+30828-…`, wider than every other timestamp and sorted before all of them; such a value is now no time.
+- **A timeline that was written whole is not thrown away** when it cannot take the place of the old one (open in another program): it stays in `<output>.writing` and the error names it.
+- Hunt: `md5sum` is not the kernel thread `md` (and `jbd2/…`, `ext4-rsv-conversion`, `zswap-shrink` are recognised now); `watchdog` and `watchdogd` are also real daemons and left the list; `python3.10`, `perl5.34` count as interpreters under a web server or a service account; the files of `C:\Windows\Installer` itself are not "random names".
+- USN journal: only a file named `PROGRAM-XXXXXXXX.pf`, in the Prefetch folder when the path is known, says a program ran.
+- PCA: the exit code was written twice.
 - Defender 1008 is an action that failed, not a detection. `regsvr32 -i:` (with a dash) and `url.dll,OpenURLA` fire as their `/i:` and `OpenURL` forms do.
 
 ### Four hunt rules no longer fire on what Windows and administrators do

@@ -600,8 +600,8 @@ pub const LINUX_SYSTEM_BINARIES: &[&str] = &[
 /// Names only the kernel gives its threads. A userland process with one of these names
 /// that comes from an `execve` or a path is pretending.
 pub const KERNEL_THREAD_NAMES: &[&str] = &[
-    "kthreadd", "kworker", "ksoftirqd", "migration", "rcu_sched", "rcu_bh", "rcu_gp", "rcu_par_gp", "rcu_preempt", "rcu_tasks", "kswapd", "kcompactd", "watchdog",
-    "watchdogd", "khugepaged", "kblockd", "jbd2", "ext4-rsv-conversion", "cpuhp", "kdevtmpfs", "oom_reaper", "writeback", "kintegrityd", "kauditd", "khungtaskd",
+    "kthreadd", "kworker", "ksoftirqd", "migration", "rcu_sched", "rcu_bh", "rcu_gp", "rcu_par_gp", "rcu_preempt", "rcu_tasks", "kswapd", "kcompactd",
+    "khugepaged", "kblockd", "jbd2", "ext4-rsv-conversion", "cpuhp", "kdevtmpfs", "oom_reaper", "writeback", "kintegrityd", "kauditd", "khungtaskd",
     "kstrp", "ksmd", "scsi_eh", "scsi_tmf", "ata_sff", "mm_percpu_wq", "slub_flushwq", "netns", "kthrotld", "acpi_thermal_pm", "md", "edac-poller", "devfreq_wq",
     "kswapd0", "zswap-shrink", "kworker/u", "irq/", "idle_inject", "cryptd", "ipv6_addrconf", "kstrp", "charger_manager", "ttm_swap", "kmpath_rdacd", "kaluad",
 ];
@@ -610,9 +610,15 @@ pub const KERNEL_THREAD_NAMES: &[&str] = &[
 /// numbering removed (`[kworker/0:1]`, `kworker/u8:2-events`).
 pub fn is_kernel_thread_name(name: &str) -> bool {
     let n = name.trim().trim_start_matches('[').trim_end_matches(']');
-    let n = n.split(|c: char| c == '/' || c == ':' || c == '-' || c.is_ascii_digit()).next().unwrap_or(n);
-    let n = n.trim();
-    !n.is_empty() && KERNEL_THREAD_NAMES.iter().any(|k| k.trim_end_matches('/') == n)
+    // the numbering the kernel adds comes after `/` or `:` (`ksoftirqd/0`, `jbd2/sda1-8`)
+    // or is a number at the end (`kswapd0`, `scsi_eh_1`). A digit inside a name is part of
+    // it: `md5sum` is not `md`.
+    let n = n.split(['/', ':']).next().unwrap_or(n).trim();
+    let bare = n.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches('_');
+    !n.is_empty() && KERNEL_THREAD_NAMES.iter().any(|k| {
+        let k = k.trim_end_matches('/');
+        k == n || (!bare.is_empty() && k == bare)
+    })
 }
 
 /// Edit distance with adjacent transpositions counted as one (optimal string alignment),
@@ -797,6 +803,13 @@ mod tests {
         assert!(is_kernel_thread_name("ksoftirqd/3"));
         assert!(!is_kernel_thread_name("sshd"));
         assert!(!is_kernel_thread_name("kwrite"));
+        // a digit inside a name is part of it; the kernel's numbering is at the end or after `/`
+        for user in ["md5sum", "watchdog", "watchdogd", "kworker2go"] {
+            assert!(!is_kernel_thread_name(user), "{user}");
+        }
+        for kernel in ["jbd2/sda1-8", "[ext4-rsv-conversion]", "kswapd0", "scsi_eh_1", "kworker/u8:2-events", "zswap-shrink", "edac-poller", "md"] {
+            assert!(is_kernel_thread_name(kernel), "{kernel}");
+        }
         assert_eq!(lookalike_of(Os::Windows, "svch0st.exe"), Some(("svchost.exe", "homoglyph")));
         assert_eq!(lookalike_of(Os::Windows, "isass.exe"), Some(("lsass.exe", "homoglyph")));
         assert_eq!(lookalike_of(Os::Windows, "scvhost.exe"), Some(("svchost.exe", "one edit away")));
