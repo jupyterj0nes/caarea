@@ -202,7 +202,7 @@ impl LinuxHosts {
     }
 }
 
-pub(crate) fn lower_components(path: &Path) -> Vec<String> {
+fn lower_components(path: &Path) -> Vec<String> {
     crate::utils::path_parts(path).iter().map(|c| c.to_lowercase()).collect()
 }
 
@@ -239,12 +239,10 @@ pub fn is_cron_definition(path: &Path) -> bool {
 
 /// True for systemd unit files under a `systemd/system` (or `systemd/user`) directory.
 fn is_systemd_unit(path: &Path, filename: &str) -> bool {
-    let comps = lower_components(path);
-    // a drop-in (`x.service.d/override.conf`) changes what the unit runs
-    let drop_in = filename.ends_with(".conf") && comps.len() >= 2 && comps[comps.len() - 2].ends_with(".service.d");
-    if !filename.ends_with(".service") && !drop_in {
+    if !filename.ends_with(".service") {
         return false;
     }
+    let comps = lower_components(path);
     comps.windows(2).any(|w| w[0] == "systemd" && (w[1] == "system" || w[1] == "user"))
 }
 
@@ -322,7 +320,6 @@ pub fn is_linux_artifact(path: &Path) -> bool {
         || (f.ends_with(".timer") && (f.starts_with("stamp-") || lower_components(path).windows(2).any(|w| w[0] == "systemd" && (w[1] == "system" || w[1] == "user"))))
         || is_cron_definition(path)
         || is_systemd_unit(path, f)
-        || persistence::startup_kind(path).is_some()
         || f == "running_processes_full_paths.txt"
 }
 
@@ -580,12 +577,6 @@ pub fn process_linux_file_tz(path: &Path, hostname: &str, tz: &HostTimezone) -> 
     }
     if filename.ends_with(".timer") && lower_components(path).windows(2).any(|w| w[0] == "systemd" && (w[1] == "system" || w[1] == "user")) {
         return persistence::parse_timer_unit(path, hostname);
-    }
-
-    // 9d. The other places a host is told to run something: at jobs, rc.local,
-    // ld.so.preload, profile.d, desktop autostart, forced commands of SSH keys, udev rules
-    if let Some(kind) = persistence::startup_kind(path) {
-        return persistence::parse_startup_file(path, hostname, kind);
     }
 
     // 10. Scheduled Cron Jobs (etc/crontab, etc/cron.d/*, var/spool/cron/*)

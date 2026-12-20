@@ -56,9 +56,6 @@ Every `.evtx` in a folder is parsed and filtered by provider and event id, so re
 | `.lesshst`, `.viminfo` | commands run from `less` (`linux:pager:*`), files edited |
 | `dpkg.log`, `apt/history.log`, `dnf.rpm.log`, `yum.log`, `pacman.log`, `zypp/history`, UAC rpm query | package installs, and the exact `apt`, `pacman` and `zypper` command lines with the user who ran them |
 | `/etc/crontab`, `/etc/cron.d/*`, `/var/spool/cron/**`, systemd `.service` and `.timer` units, `/var/lib/systemd/timers/stamp-*` | scheduled jobs, services, timers and when each timer last fired |
-| `at` jobs (`/var/spool/at/*`, `/var/spool/cron/atjobs/*`) | the command queued, the uid that queued it | the row is the time the job is to run, which its file name carries |
-| `/etc/rc.local`, `/etc/ld.so.preload`, `/etc/profile.d/*.sh`, `/etc/cron.{hourly,daily,weekly,monthly}/*`, `/etc/udev/rules.d/*.rules` (`RUN+=`), systemd drop-ins (`x.service.d/*.conf`) | what the host is told to run at boot, in every program, in every login shell, by the clock, when a device appears | the row is the file's last write |
-| `~/.config/autostart/*.desktop`, `/etc/xdg/autostart/*.desktop`, `~/.ssh/authorized_keys` (`command="..."`) | what starts with the desktop session; what a key runs when it logs in | the row is the file's last write |
 | Core dumps: `systemd-coredump` in the journal (`COREDUMP_EXE`, `COREDUMP_CMDLINE`, signal, uid, PID) and in text syslog | a process that died on a signal: it ran | |
 | `wtmp`, `btmp`, `utmp` | logins, logouts, boots, failed logins |
 | Docker `config.v2.json`, containerd task `config.json`, podman `containers.json` | containers created, started and finished: image, command, user, PID |

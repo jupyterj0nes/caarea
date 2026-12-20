@@ -8,15 +8,13 @@
 - Under a command line that carries `-EncodedCommand`, the side panel shows the script decoded, with its own copy button.
 - Choosing a host with no process start no longer closes the window, and "Go to the worst" reaches its row with a host chosen (from the review).
 
-### Linux: everything else the host is told to run, and processes that dumped core
+### Linux: processes that dumped core, units started in text syslog
 
-- **`at` jobs** (`/var/spool/at`, `/var/spool/cron/atjobs`): the command queued and the uid, at the time the job is to run (the file name carries it).
-- **`/etc/rc.local`**, **`/etc/ld.so.preload`** (a library loaded into every program), **`/etc/profile.d/*.sh`**, the scripts of **`/etc/cron.{hourly,daily,weekly,monthly}`**, **udev rules** with `RUN+=`, **systemd drop-ins** (`x.service.d/override.conf`, which change what a unit runs).
-- **Desktop autostart** (`~/.config/autostart`, `/etc/xdg/autostart`) and **forced commands of SSH keys** (`command="..."` in `authorized_keys`: what runs when that key logs in).
 - **Core dumps**: `systemd-coredump` in the journal (executable, command line, signal, uid, PID of the process that died) and in text syslog.
 - **Text syslog**: units started by systemd (`Started ...`), as the journal already gave.
+- A `sudo` that was refused says so, and its row is named after the command.
 
-A disk image stages these files as a folder gives them.
+What a host is configured to run (`at` jobs, `rc.local`, `ld.so.preload`, shell profiles, autostart, SSH forced commands, udev rules) is persistence: [faramir](https://github.com/jupyterj0nes/faramir) reads it. caarea keeps to what ran.
 
 ### New sources: PowerShell transcripts, .NET usage logs, six registry traces
 
