@@ -788,7 +788,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let candidate = row_tails.iter().filter(|t| t.hunt == hunt::HUNT_CANDIDATE).count();
         log_message(silent, &format!("🔎 Hunt: {} findings saved to: {} ({} timeline rows judged: {} significant, {} candidate)", findings.len(), hunt_output, judged, significant, candidate));
         let rules: Vec<serde_json::Value> = hunt::summary(&findings).into_iter().map(|(rule, n)| serde_json::json!({"rule": rule, "n": n})).collect();
-        progress::emit("hunt", serde_json::json!({"findings": findings.len(), "judged": judged, "significant": significant, "candidate": candidate, "rules": rules, "output": hunt_csv.clone().unwrap_or_else(|| kept_in.to_string_lossy().to_string())}));
+        progress::emit("hunt", serde_json::json!({"findings": findings.len(), "judged": judged, "significant": significant, "candidate": candidate, "rules": rules, "output": hunt_csv.clone().unwrap_or_else(|| kept_in.file.to_string_lossy().to_string())}));
         for (rule, n) in hunt::summary(&findings) {
             log_message(silent, &format!("   {:<28} {}", rule, n));
         }

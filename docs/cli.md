@@ -90,20 +90,20 @@ The CSV is written at the end of the run, in one piece; an existing file is not 
 
 ## What is kept of a timeline: one file
 
-Everything caarea remembers of a timeline `DIR/WS01.csv` is in one file next to it, never in several:
+Everything caarea remembers of a timeline `DIR/WS01.csv` is in one file, never in several. Where that file is depends on whether the timeline is inside a case of agentc00pr:
 
-- `DIR/WS01.agentc00pr`, when that file exists (agentc00pr keeps the case there): caarea writes under the key `"caarea"` and touches no other key.
-- Otherwise `DIR/WS01.caarea`. A timeline named `WS01.caarea.csv` uses `WS01.caarea` too (the name is never doubled); when `WS01.csv` and `WS01.caarea.csv` are both in the folder, the file says which one it is of under `"timeline"`, the plain name keeps `WS01.caarea` and the other one uses `WS01.caarea.caarea`.
+- Inside a case: one file for the whole case, `<case folder>/case.agentc00pr`, and nothing next to the timeline. A timeline is inside a case when a folder above it holds a `case.json`; the nearest one is the case. `AGENTC00PR_CASE` plays no part in this. The file is `{"agentc00pr_file": 2, "timelines": {"processed/WS01/caarea/WS01.csv": {"caarea": {...}}}}`: the key of a timeline is its path from the case folder with forward slashes, and caarea writes only its own object there. Other top-level keys, other timelines and the objects of other tools stay as found. caarea never writes `case.json`.
+- Outside a case: `DIR/WS01.caarea` next to the timeline. A timeline named `WS01.caarea.csv` uses `WS01.caarea` too (the name is never doubled); when `WS01.csv` and `WS01.caarea.csv` are both in the folder, the file says which one it is of under `"timeline"`, the plain name keeps `WS01.caarea` and the other one uses `WS01.caarea.caarea`.
 
 Under its own keys it holds the case (`evidence`, `settings`, `last_run`), how the window was left (`window`), the process table of `--process-tree` (`procs`) and the findings of `--hunt` (`hunt`). The two tables are the same CSV text a file would hold, deflated and written as base64, with the timeline content they were computed from (`of`: file name, row count and a mark made of the time, artifact and PID of every row; verdicts and notes do not change it). A table whose mark is not the one of the timeline that is open is not used: the window says `W-STATE-06` and guesses the tree from names.
 
 Measured on a synthetic timeline of two million rows (510 MB, 600,077 process starts): the process table is 30.1 MB as CSV and 11.0 MB in the file; it is packed in 0.9 s at the end of the run, read back and unpacked in 0.1 s; writing another key into the same file takes 8 ms.
 
-The file is written by reading it, changing one key and replacing it through a temporary file with a name of its own (`WS01.caarea.caarea-tmp-<pid>-<n>`), again if another program changed it meanwhile. Keys caarea does not know are kept at every level. A file that cannot be read as JSON is never overwritten.
+The file is written by reading it, changing one key and replacing it through a temporary file with a name of its own (`WS01.caarea.caarea-tmp-<pid>-<n>`, `case.agentc00pr.caarea-tmp-<pid>-<n>`), again if another program changed it meanwhile. Keys caarea does not know are kept at every level. A file that cannot be read as JSON is never overwritten.
 
 ```console
 $ caarea --state WS01.csv
-Kept in: WS01.caarea
+Kept in: WS01.caarea (the timeline is in no agentc00pr case: no folder above it holds a case.json; caarea's own file, next to the timeline)
   procs          1453 process(es) of --process-tree (8196 bytes packed), of the timeline as it is now
   timeline       the timeline it is of: WS01.csv
 $ caarea --state WS01.csv --state-part procs --state-output WS01.procs.csv
@@ -119,7 +119,7 @@ $ caarea --state WS01.csv --state-part procs --state-output WS01.procs.csv
 | `--state-part <NAME>` | With `--state`: print that part (`procs` and `hunt` as CSV, the rest as JSON). |
 | `--state-output <FILE>` | With `--state-part`: write the part to this file (not replaced without `--overwrite`). |
 
-Files of older versions are taken in once: a `<stem>.caarea` when `<stem>.agentc00pr` appears, a `<stem>.procs.csv` that has a line for exactly every row that starts a process, a `<stem>.hunt.csv` whose findings are all rows of the timeline. Each is copied in, read back, and only then removed. One that does not fit the timeline is left where it is and said (`W-STATE-06`).
+Files of older versions are taken in once: inside a case, a `<stem>.caarea` (or its doubled name) and caarea's key of a per-timeline `<stem>.agentc00pr` next to the timeline go into `case.agentc00pr`; outside a case that key goes into `<stem>.caarea`. Everywhere, a `<stem>.procs.csv` that has a line for exactly every row that starts a process, a `<stem>.hunt.csv` whose findings are all rows of the timeline. Each is copied in, read back, and only then removed. One that does not fit the timeline is left where it is and said (`W-STATE-06`).
 
 ## Codes
 

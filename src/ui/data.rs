@@ -907,6 +907,16 @@ pub fn span(secs: f64) -> String {
 fn process_table_of(timeline: &Path, print: &crate::state::Print, fits: &dyn Fn(&str) -> bool) -> (Option<String>, Vec<String>) {
     use crate::state;
     let mut notes = Vec::new();
+    // inside a case of agentc00pr nothing of caarea's stays next to the timeline: a file of
+    // before is taken into the file of the case now, checked and removed (a folder that
+    // cannot be written leaves it where it is, and it is read there)
+    if state::case_home(timeline).is_some() {
+        if let Err(e) = state::settle(timeline) {
+            if !e.to_string().contains(state::E_WRITE) {
+                notes.push(e.to_string());
+            }
+        }
+    }
     match state::read_all(timeline) {
         Ok(Some(object)) => match state::table_for(&object, "procs", print) {
             Ok(Some(text)) => return (Some(text), notes),
@@ -2109,17 +2119,19 @@ mod tests {
             assert!(t.notes[0].starts_with("[W-STATE-06]") && t.notes[0].contains("t.procs.csv"), "{:?}", t.notes);
             assert_eq!(files_of(&d2), ["t.csv", "t.procs.csv"], "left where it is, nothing made");
         }
-        // under agentc00pr's file the table goes into caarea's key of it
-        let d3 = tmp("oldagent");
-        let p3 = four_starts(&d3, "t.csv", 3);
-        write(&d3, "t.procs.csv", TABLE);
-        write(&d3, "t.agentc00pr", "{\"agentc00pr_file\": 1, \"masstin\": {\"views\": []}}");
+        // inside a case of agentc00pr the table goes into the file of the case, and nothing
+        // is left next to the timeline
+        let d3 = tmp("oldcase");
+        write(&d3, "case.json", "{}");
+        let host = d3.join("processed").join("WS01").join("caarea");
+        std::fs::create_dir_all(&host).unwrap();
+        let p3 = four_starts(&host, "t.csv", 3);
+        write(&host, "t.procs.csv", TABLE);
         let t = Timeline::read(&p3).unwrap();
         assert!(!t.hosts[0].guessed);
-        assert_eq!(files_of(&d3), ["t.agentc00pr", "t.csv"]);
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d3.join("t.agentc00pr")).unwrap()).unwrap();
-        assert_eq!(v["caarea"]["procs"]["count"], 4);
-        assert_eq!(v["masstin"], serde_json::json!({"views": []}));
+        assert_eq!(files_of(&host), ["t.csv"]);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d3.join("case.agentc00pr")).unwrap()).unwrap();
+        assert_eq!(v["timelines"]["processed/WS01/caarea/t.csv"]["caarea"]["procs"]["count"], 4);
         for d in [dir, d2, d3] {
             let _ = std::fs::remove_dir_all(&d);
         }

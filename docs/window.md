@@ -49,7 +49,7 @@ A run over a case that already has a timeline (more evidence added, other option
 
 ## The case: `<name>.caarea`
 
-A JSON file next to the timeline it names (`<name>.csv`): the one file caarea keeps for that timeline (under the key `"caarea"` of `<name>.agentc00pr` when agentc00pr keeps the case there; see "What is kept of a timeline" in [cli.md](cli.md)). It holds the process table and the findings of the last run, packed, and the evidence by path, the options, what the last run gave, and how the window was left (view, host, filters). It holds no rows; the timeline is the CSV. It is written to a temporary file that then replaces the original, and keys caarea does not know are kept as they are. Opening a timeline that has a case next to it opens the case. `Evidence...` goes back to the evidence and options at any time: add more, carve this time, read again.
+A JSON file next to the timeline it names (`<name>.csv`): the one file caarea keeps for that timeline (for a timeline inside a case of agentc00pr there is no such file next to it: the case is kept in the `case.agentc00pr` of that case, under the timeline's path; see "What is kept of a timeline" in [cli.md](cli.md)). It holds the process table and the findings of the last run, packed, and the evidence by path, the options, what the last run gave, and how the window was left (view, host, filters). It holds no rows; the timeline is the CSV. It is written to a temporary file that then replaces the original, and keys caarea does not know are kept as they are. Opening a timeline that has a case next to it opens the case. `Evidence...` goes back to the evidence and options at any time: add more, carve this time, read again.
 
 ## The timeline
 

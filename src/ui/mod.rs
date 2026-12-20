@@ -506,7 +506,7 @@ impl App {
             shot_done: Arc::new(AtomicBool::new(false)),
         };
         if let Some(file) = &start.case {
-            // (the case may be in agentc00pr's file of its timeline by now)
+            // (the case may be in the file of the agentc00pr case its timeline is inside of by now)
             let file = case::locate(file);
             if file.is_file() {
                 app.open_case(&file);
@@ -580,7 +580,7 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        if let Some(c) = paths.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(case::EXTENSION) || e.eq_ignore_ascii_case(crate::state::AGENT_EXT))) {
+        if let Some(c) = paths.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(case::EXTENSION) || (e.eq_ignore_ascii_case(crate::state::AGENT_EXT) && p.file_name().is_some_and(|n| !n.eq_ignore_ascii_case(crate::state::CASE_FILE))))) {
             self.open_case(&c.clone());
             return;
         }
@@ -1566,7 +1566,7 @@ impl App {
             "filters": self.clauses.iter().map(|c| c.spec()).collect::<Vec<_>>(),
         });
         if let Some(c) = self.case.as_mut() {
-            if c.other.get("window") != Some(&now) && c.file.is_file() {
+            if c.other.get("window") != Some(&now) && c.is_kept() {
                 c.other.insert("window".to_string(), now);
                 let _ = c.save();
             }
@@ -2121,7 +2121,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.spacing_mut().item_spacing.x = 5.0;
                     ui.label(caption("CASE"));
-                    ui.label(egui::RichText::new(short(&c.name, 28)).font(theme::strong(13.0)).color(theme::WOOL)).on_hover_text(c.file.display().to_string());
+                    ui.label(egui::RichText::new(short(&c.name, 28)).font(theme::strong(13.0)).color(theme::WOOL)).on_hover_text(c.kept());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.checkbox(&mut self.motion, "Motion").on_hover_text("The stars, the dust, the scent on the trail, the pictures of a run. Off, the window is still and sleeps");
@@ -2384,7 +2384,7 @@ impl App {
                         let name = self.case.as_ref().or(self.case_to_be.as_ref()).map(|c| c.name.clone()).unwrap_or_default();
                         ui.label(egui::RichText::new(if new_case { format!("A new case: {}", name) } else { format!("Case {}", name) }).font(theme::sans(24.0)).color(theme::WOOL));
                         if let Some(c) = self.case.as_ref().or(self.case_to_be.as_ref()) {
-                            ui.colored_label(theme::FAINT, format!("kept in {} · its timeline is {}", c.file.display(), c.timeline));
+                            ui.colored_label(theme::FAINT, format!("kept in {} · its timeline is {}", c.kept(), c.timeline));
                         }
                         ui.add_space(14.0);
 
@@ -4371,26 +4371,51 @@ mod tests {
         assert_eq!(kept["procs"]["count"], 30);
         assert_eq!(kept["evidence"][0]["path"], "/ev/a.E01");
 
-        // under the file of agentc00pr: the CSV and that file, caarea's part under its key
+        // inside a case of agentc00pr: next to the timeline exactly the CSV, and caarea's
+        // part in the one file of the case (a case and a process table of before are taken in)
         let d3 = dir("session_agent");
-        let csv = timeline(&d3, "acme.csv", 30, "\n");
-        let mut case = Case::new(&d3.join("acme.caarea"));
-        case.save().unwrap();
-        std::fs::write(d3.join("acme.agentc00pr"), r#"{"agentc00pr_file": 1, "masstin": {"views": [1]}}"#).unwrap();
-        let mut w = Win::open(StartOptions { case: Some(d3.join("acme.caarea")), ..Default::default() });
+        std::fs::write(d3.join("case.json"), r#"{"name": "acme"}"#).unwrap();
+        std::fs::write(d3.join("case.agentc00pr"), r#"{"agentc00pr_file": 2, "timelines": {"processed/WS01/masstin/logons.csv": {"masstin": {"views": [1]}}}}"#).unwrap();
+        let host = d3.join("processed").join("WS01").join("caarea");
+        std::fs::create_dir_all(&host).unwrap();
+        let csv = timeline(&host, "acme.csv", 30, "\n");
+        std::fs::write(host.join("acme.procs.csv"), format!("row,parent_row,parent_state,ppid,exit,session\n{}", (0..30).map(|i| format!("{},,unknown,0,,0x1a\n", i)).collect::<String>())).unwrap();
+        std::fs::write(host.join("acme.caarea"), r#"{"caarea_case": 1, "name": "acme", "timeline": "acme.csv", "evidence": [{"path": "/ev/a.E01", "is_dir": false, "status": "read"}]}"#).unwrap();
+        let mut w = Win::open(StartOptions { timelines: vec![csv.clone()], ..Default::default() });
         w.settle();
         assert_eq!(w.app.t.rows.len(), 30);
+        assert!(w.app.case.as_ref().is_some_and(|c| c.home.is_some()), "the case of the timeline, from the file of the agentc00pr case");
+        w.app.do_action(Action::Clause(Clause::new(Some("process"), "whoami", false)), None);
+        w.settle();
         w.key(egui::Key::Num3);
+        w.app.do_action(Action::Select(3), None);
+        w.app.do_action(Action::Verdict(3, "malicious"), None);
+        w.written();
         w.step = 0.5;
         for _ in 0..12 {
             w.frame();
         }
         drop(w);
-        assert_eq!(names(&d3), ["acme.agentc00pr", "acme.csv"]);
-        let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d3.join("acme.agentc00pr")).unwrap()).unwrap();
-        assert_eq!(kept["caarea"]["window"]["view"], "hunt");
-        assert_eq!(kept["masstin"], serde_json::json!({"views": [1]}));
-        let _ = csv;
+        assert_eq!(names(&host), ["acme.csv"], "next to the timeline: exactly the CSV");
+        assert_eq!(names(&d3), ["case.agentc00pr", "case.json", "processed"]);
+        assert_eq!(std::fs::read_to_string(d3.join("case.json")).unwrap(), r#"{"name": "acme"}"#, "case.json is never written");
+        let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d3.join("case.agentc00pr")).unwrap()).unwrap();
+        let ours = &kept["timelines"]["processed/WS01/caarea/acme.csv"]["caarea"];
+        assert_eq!(ours["window"]["view"], "hunt");
+        assert_eq!(ours["window"]["filters"], serde_json::json!(["contains=process:whoami"]));
+        assert_eq!(ours["procs"]["count"], 30);
+        assert_eq!(ours["evidence"][0]["path"], "/ev/a.E01");
+        assert_eq!(kept["timelines"]["processed/WS01/masstin/logons.csv"], serde_json::json!({"masstin": {"views": [1]}}));
+        // a timeline alone inside a case (no case of caarea's): the CSV, and nothing made for it
+        let bare = timeline(&host, "bare.csv", 12, "\n");
+        let mut w = Win::open(StartOptions { timelines: vec![bare], ..Default::default() });
+        w.settle();
+        w.key(egui::Key::Num2);
+        for _ in 0..12 {
+            w.frame();
+        }
+        drop(w);
+        assert_eq!(names(&host), ["acme.csv", "bare.csv"]);
         for d in [d, d2, d3] {
             let _ = std::fs::remove_dir_all(&d);
         }

@@ -120,28 +120,39 @@ fn a_run_leaves_the_timeline_and_one_file_and_the_parts_come_out_on_request() {
 }
 
 #[test]
-fn under_the_file_of_agentc00pr_a_run_writes_caareas_key_and_no_file_of_its_own() {
+fn inside_a_case_of_agentc00pr_a_run_writes_the_one_file_of_the_case_and_nothing_next_to_the_timeline() {
     let d = folder("agent");
     evidence(&d, 1_762_160_400);
-    let (out, ev) = (d.join("WS01.caarea.csv"), d.join("ev"));
-    let agent = d.join("WS01.caarea.agentc00pr");
-    std::fs::write(&agent, r#"{"agentc00pr_file": 1, "agentc00pr": {"case": "/cases/acme"}, "masstin": {"views": [1]}}"#).unwrap();
-    let (ok, said, err) = caarea(&["-d", ev.to_str().unwrap(), "-o", out.to_str().unwrap(), "--process-tree", "-m", "linux", "--silent"]);
+    std::fs::write(d.join("case.json"), r#"{"name": "acme"}"#).unwrap();
+    std::fs::write(d.join("case.agentc00pr"), r#"{"agentc00pr_file": 2, "timelines": {"processed/WS01/masstin/logons.csv": {"masstin": {"views": [1]}}}}"#).unwrap();
+    let host = d.join("processed").join("WS01").join("caarea");
+    std::fs::create_dir_all(&host).unwrap();
+    let (out, ev) = (host.join("WS01.caarea.csv"), d.join("ev"));
+    let (ok, said, err) = caarea(&["-d", ev.to_str().unwrap(), "-o", out.to_str().unwrap(), "--process-tree", "--hunt", "-m", "linux", "--silent"]);
     assert!(ok, "{said}{err}");
-    assert_eq!(names(&d), ["WS01.caarea.agentc00pr", "WS01.caarea.csv"]);
-    let v = json(&agent);
-    assert_eq!(v["caarea"]["procs"]["count"], 3);
-    assert_eq!(v["caarea"]["timeline"], "WS01.caarea.csv");
-    assert_eq!(v["masstin"], serde_json::json!({"views": [1]}));
-    assert_eq!(v["agentc00pr"], serde_json::json!({"case": "/cases/acme"}));
+    assert_eq!(names(&host), ["WS01.caarea.csv"], "next to the timeline: exactly the CSV");
+    let v = json(&d.join("case.agentc00pr"));
+    let ours = &v["timelines"]["processed/WS01/caarea/WS01.caarea.csv"]["caarea"];
+    assert_eq!(ours["procs"]["count"], 3);
+    assert_eq!(ours["timeline"], "WS01.caarea.csv");
+    assert_eq!(v["timelines"]["processed/WS01/masstin/logons.csv"], serde_json::json!({"masstin": {"views": [1]}}));
+    assert_eq!(std::fs::read_to_string(d.join("case.json")).unwrap(), r#"{"name": "acme"}"#);
+    // --state says which of the two places, and why; the parts come out of it the same
     let (ok, said, _) = caarea(&["--state", out.to_str().unwrap()]);
-    assert!(ok && said.contains("\"caarea\" key of agentc00pr's file"), "{said}");
-    // without agentc00pr's file the name is not doubled
-    std::fs::remove_file(&agent).unwrap();
-    let (ok, _, _) = caarea(&["-d", ev.to_str().unwrap(), "-o", out.to_str().unwrap(), "--process-tree", "-m", "linux", "--silent", "--overwrite"]);
+    assert!(ok && said.contains("case.agentc00pr") && said.contains("inside the agentc00pr case") && said.contains("processed/WS01/caarea/WS01.caarea.csv"), "{said}");
+    let (ok, table, _) = caarea(&["--state", out.to_str().unwrap(), "--state-part", "procs"]);
+    assert!(ok && table.starts_with("row,parent_row,parent_state,ppid,exit,session"), "{table}");
+    // the same run outside a case: caarea's own file, the name not doubled, and no case file
+    let plain = folder("agent_outside");
+    let out = plain.join("WS01.caarea.csv");
+    let (ok, _, _) = caarea(&["-d", ev.to_str().unwrap(), "-o", out.to_str().unwrap(), "--process-tree", "-m", "linux", "--silent"]);
     assert!(ok);
-    assert_eq!(names(&d), ["WS01.caarea", "WS01.caarea.csv"]);
-    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(names(&plain), ["WS01.caarea", "WS01.caarea.csv"]);
+    let (ok, said, _) = caarea(&["--state", out.to_str().unwrap()]);
+    assert!(ok && said.contains("in no agentc00pr case"), "{said}");
+    for dir in [d, plain] {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

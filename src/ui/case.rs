@@ -1,7 +1,7 @@
 //! The case: what it is made of (its evidence, how it is read) and how the window was left.
 //! It is caarea's object in the one file of its timeline (`crate::state`): `<name>.caarea`
-//! next to `<name>.csv`, or the `"caarea"` key of `<name>.agentc00pr` when agentc00pr made
-//! that file. JSON, written through a temporary file. The timeline is in the nineteen
+//! next to `<name>.csv`, or, for a timeline inside a case of agentc00pr, its object in the
+//! `case.agentc00pr` of that case (and nothing next to the timeline). JSON, written through a temporary file. The timeline is in the nineteen
 //! columns every tool of the family opens. A key caarea does not know (another tool's, a
 //! later version's) is kept as it is, at the top of the object, inside its settings and
 //! inside each piece of evidence. Another program (a run, agentc00pr, a second window) may
@@ -179,6 +179,10 @@ pub struct Case {
     strangers: Vec<(usize, Value)>,
     /// The file as it was when it was read or last written; null for a case not written yet.
     on_disk: Value,
+    /// Where it is kept when that is the file of a case of agentc00pr (`case.agentc00pr`,
+    /// under its timeline): `file` is then only the name it would have next to the
+    /// timeline, and no such file is made.
+    pub home: Option<state::Home>,
 }
 
 /// What to write when the file may have changed since it was read: of each key, ours when
@@ -265,7 +269,31 @@ impl Case {
             other: Map::new(),
             strangers: Vec::new(),
             on_disk: Value::Null,
+            home: None,
         }
+    }
+
+    /// Where the case is kept, for a message: its file, or the file of the agentc00pr case
+    /// and the timeline's key in it.
+    pub fn kept(&self) -> String {
+        self.home.as_ref().map_or_else(|| self.file.display().to_string(), |h| h.to_string())
+    }
+
+    /// Whether the case has been written anywhere yet.
+    pub fn is_kept(&self) -> bool {
+        self.home.as_ref().is_some_and(|h| state::read_at(h).ok().flatten().is_some()) || self.file.is_file()
+    }
+
+    /// The case kept in the file of an agentc00pr case under the timeline that would have
+    /// `file` as its own file next to it (`acme.caarea` -> `acme.csv`, `acme.caarea.csv`).
+    fn in_case_file(file: &Path) -> Option<(state::Home, Map<String, Value>)> {
+        let mut doubled = file.as_os_str().to_owned();
+        doubled.push(".csv");
+        [file.with_extension("csv"), PathBuf::from(doubled)].into_iter().find_map(|timeline| {
+            let home = state::case_home(&timeline)?;
+            let map = state::read_at(&home).ok().flatten()?;
+            map.contains_key("caarea_case").then_some((home, map))
+        })
     }
 
     pub fn folder(&self) -> PathBuf {
@@ -285,13 +313,19 @@ impl Case {
         self.evidence.iter().any(|e| e.path.eq_ignore_ascii_case(path))
     }
 
-    /// Reads the case kept in a file: the whole of a `.caarea`, the `"caarea"` key of a
-    /// `.agentc00pr`.
+    /// Reads the case named by a file: the whole of a `.caarea`, the `"caarea"` key of a
+    /// per-timeline `.agentc00pr` of before, or, when there is no such file and its timeline
+    /// is inside a case of agentc00pr, what the file of that case holds for the timeline.
     pub fn load(file: &Path) -> Result<Case, String> {
-        if !file.is_file() {
-            return Err(format!("{}: there is no such file", file.display()));
-        }
-        let Some(mut map) = state::read_object(file).map_err(|e| e.to_string())? else { return Err(format!("{}: not a case of caarea (caarea keeps nothing in it yet)", file.display())) };
+        let (mut map, home) = if file.is_file() {
+            let Some(map) = state::read_object(file).map_err(|e| e.to_string())? else { return Err(format!("{}: not a case of caarea (caarea keeps nothing in it yet)", file.display())) };
+            (map, None)
+        } else {
+            match Case::in_case_file(file) {
+                Some((home, map)) => (map, Some(home)),
+                None => return Err(format!("{}: there is no such file", file.display())),
+            }
+        };
         match map.get("caarea_case").and_then(|x| x.as_u64()) {
             Some(n) if n <= FORMAT => {}
             Some(n) => return Err(format!("[{}] {}: written by a later caarea (case format {}), this one reads {}", state::E_LATER, file.display(), n, FORMAT)),
@@ -301,6 +335,7 @@ impl Case {
             map.remove(key);
         }
         let mut case = Case::new(file);
+        case.home = home;
         case.take(&map);
         case.on_disk = Value::Object(map);
         Ok(case)
@@ -365,23 +400,35 @@ impl Case {
     fn in_its_place(&self) -> bool {
         let timeline = self.timeline_path();
         let same = |p: &Path| p.parent() == self.file.parent() && p.file_name().map(|n| n.to_string_lossy().to_lowercase()) == self.file.file_name().map(|n| n.to_string_lossy().to_lowercase());
-        [Some(state::own_path(&timeline)), state::doubled_path(&timeline), Some(state::agent_path(&timeline))].into_iter().flatten().any(|p| same(&p))
+        [Some(state::own_path(&timeline)), state::doubled_path(&timeline), Some(state::old_agent_path(&timeline))].into_iter().flatten().any(|p| same(&p))
     }
 
     /// Writes the case: to a file beside it, then in its place. The file is read again
     /// first: what another program wrote into it since this window read it stays, and the
     /// case takes it in; what this window changed is written over it. It goes where the one
-    /// file of its timeline is: under the `"caarea"` key of agentc00pr's file when that is
-    /// there (a `.caarea` of before is taken into it, checked, and removed). A file that
+    /// file of its timeline is: the `case.agentc00pr` of the agentc00pr case the timeline is
+    /// inside of, when it is (a `.caarea` of before is taken into it, checked, and removed). A file that
     /// does not read is not written over (`E-STATE-01`): the case stays in this window.
     pub fn save(&mut self) -> Result<(), String> {
         let ours = self.json();
-        if self.in_its_place() {
-            self.file = state::settle(&self.timeline_path()).map_err(|e| e.to_string())?;
-        }
+        let home = if self.in_its_place() {
+            let timeline = self.timeline_path();
+            let home = state::settle(&timeline).map_err(|e| e.to_string())?;
+            if home.in_case() {
+                // inside a case of agentc00pr: its one file, and nothing next to the timeline
+                self.file = state::own_path(&timeline);
+                self.home = Some(home.clone());
+            } else {
+                self.file = home.file.clone();
+                self.home = None;
+            }
+            home
+        } else {
+            state::Home::own(&self.file)
+        };
         let base = self.on_disk.clone();
         let written = std::cell::RefCell::new(Value::Null);
-        state::update_object(&self.file, &|m| {
+        state::update_at(&home, &|m| {
             // the tables of a run are not the case's: they go back as they are found
             let tables: Vec<(String, Value)> = TABLES.iter().filter_map(|k| m.remove(*k).map(|v| (k.to_string(), v))).collect();
             let theirs = Value::Object(std::mem::take(m));
@@ -431,32 +478,30 @@ pub fn case_of_timeline(timeline: &Path) -> Option<PathBuf> {
     same(&case.timeline_path(), timeline).then_some(file)
 }
 
-/// The file that holds caarea's part of a timeline now, when one does: agentc00pr's when
-/// caarea has a key in it, else its own under the right name or the doubled one.
+/// The file a case of this timeline is named by now, when caarea keeps something of it:
+/// the file it is in, or, for a timeline inside a case of agentc00pr, the name its own
+/// file would have (no such file is there: [`Case::load`] reads the file of the case).
 fn kept_in(timeline: &Path) -> Option<PathBuf> {
-    let agent = state::agent_path(timeline);
-    if state::read_object(&agent).ok().flatten().is_some() {
-        return Some(agent);
-    }
-    [Some(state::own_path(timeline)), state::doubled_path(timeline)].into_iter().flatten().find(|p| state::read_object(p).ok().flatten().is_some_and(|m| state::is_of(&m, timeline)))
+    let (home, _) = state::held(timeline).ok().flatten()?;
+    Some(if home.in_case() { state::own_path(timeline) } else { home.file })
 }
 
-/// Where a case named by its file is kept now. The file named is the answer unless the
-/// case moved: into agentc00pr's file of its timeline (a `.caarea` still beside it is taken
-/// in first, checked and removed), or from the doubled name to the right one.
+/// The name a case named by its file goes by now. The file named is the answer unless the
+/// case moved: into the file of the agentc00pr case its timeline is inside of (a `.caarea`
+/// still next to the timeline is taken in first, checked and removed), or from the doubled
+/// name to the right one.
 pub fn locate(file: &Path) -> PathBuf {
     if state::is_agent_file(file) {
         return file.to_path_buf();
     }
     let timeline = Case::load(file).map(|c| c.timeline_path()).unwrap_or_else(|_| file.with_extension("csv"));
-    let agent = state::agent_path(&timeline);
-    if agent.is_file() {
-        if file.is_file() {
-            // (a failure leaves both files as they were, and the case opens from its own)
+    if let Some(home) = state::case_home(&timeline) {
+        if file.is_file() && [Some(state::own_path(&timeline)), state::doubled_path(&timeline)].into_iter().flatten().any(|p| p == file) {
+            // (a failure leaves the file as it was, and the case opens from it)
             let _ = state::settle(&timeline);
         }
-        if state::read_object(&agent).ok().flatten().is_some_and(|m| m.contains_key("caarea_case")) {
-            return agent;
+        if !file.is_file() && state::read_at(&home).ok().flatten().is_some_and(|m| m.contains_key("caarea_case")) {
+            return state::own_path(&timeline);
         }
     }
     if !file.is_file() {
@@ -616,73 +661,106 @@ mod tests {
         v
     }
 
+    /// A case of agentc00pr: its `case.json`, and the folder caarea's timeline of a host is in.
+    fn agent_case(tag: &str) -> (PathBuf, PathBuf) {
+        let d = dir(tag);
+        std::fs::write(d.join(state::CASE_MARK), r#"{"name": "acme"}"#).unwrap();
+        let tool = d.join("processed").join("WS01").join("caarea");
+        std::fs::create_dir_all(&tool).unwrap();
+        (d, tool)
+    }
+
+    const SLOT: &str = "processed/WS01/caarea/acme.csv";
+
     #[test]
-    fn with_the_file_of_agentc00pr_the_case_is_its_caarea_key_and_no_file_of_its_own() {
-        let d = dir("agent");
-        let agent = d.join("acme.agentc00pr");
-        std::fs::write(&agent, r#"{"agentc00pr_file": 1, "agentc00pr": {"case": "/cases/acme"}, "faramir": {"k": [1]}}"#).unwrap();
-        // a new case asked for as acme.caarea goes into agentc00pr's file of acme.csv
-        let asked = d.join("acme.caarea");
+    fn inside_a_case_of_agentc00pr_the_case_is_in_its_one_file_and_nothing_is_next_to_the_timeline() {
+        let (d, tool) = agent_case("agent");
+        let file = d.join(state::CASE_FILE);
+        std::fs::write(&file, r#"{"agentc00pr_file": 2, "unknown": 7, "timelines": {"processed/WS01/caarea/acme.csv": {"faramir": {"k": [1]}}}}"#).unwrap();
+        // a new case asked for as acme.caarea goes into the file of the agentc00pr case
+        let asked = tool.join("acme.caarea");
         assert_eq!(locate(&asked), asked, "nothing of caarea's is there yet: the name asked for");
         let mut c = Case::new(&asked);
+        assert!(!c.is_kept());
         c.evidence.push(Evidence::new("/ev/a.E01", false));
         c.other.insert("window".into(), json!({"view": "hunt"}));
         c.save().unwrap();
-        assert_eq!(c.file, agent);
-        assert_eq!(names(&d), ["acme.agentc00pr"], "no acme.caarea is made");
-        let v = on_disk(&agent);
-        assert_eq!(v["caarea"]["evidence"][0]["path"], "/ev/a.E01");
-        assert_eq!(v["caarea"]["timeline"], "acme.csv");
-        assert_eq!((&v["faramir"], &v["agentc00pr"]), (&json!({"k": [1]}), &json!({"case": "/cases/acme"})));
-        // asked for by either name, by its timeline, it is found there
-        assert_eq!(locate(&asked), agent);
-        assert_eq!(case_of_timeline(&d.join("acme.csv")), Some(agent.clone()));
+        assert_eq!(c.home, Some(state::Home { file: file.clone(), slot: Some(SLOT.to_string()) }));
+        assert!(c.is_kept() && c.kept().contains(state::CASE_FILE) && c.kept().contains(SLOT), "{}", c.kept());
+        assert_eq!(names(&tool), Vec::<String>::new(), "no acme.caarea is made");
+        assert_eq!(names(&d), [state::CASE_FILE, state::CASE_MARK, "processed"]);
+        let v = on_disk(&file);
+        let ours = &v["timelines"][SLOT];
+        assert_eq!(ours["caarea"]["evidence"][0]["path"], "/ev/a.E01");
+        assert_eq!(ours["caarea"]["timeline"], "acme.csv");
+        assert_eq!((&ours["faramir"], &v["unknown"]), (&json!({"k": [1]}), &json!(7)));
+        // asked for by the name it would have, or by its timeline, it is found there
+        assert_eq!(locate(&asked), asked);
+        assert_eq!(case_of_timeline(&tool.join("acme.csv")), Some(asked.clone()));
         let mut back = Case::load(&locate(&asked)).unwrap();
-        assert_eq!((back.name.as_str(), back.evidence.len(), back.timeline_path()), ("acme", 1, d.join("acme.csv")));
-        // another tool writes its key meanwhile; this window saves: both stay
-        let mut theirs = on_disk(&agent);
-        theirs["masstin"] = json!({"views": [2]});
-        theirs["caarea"]["settings"]["later_option"] = json!(3);
-        std::fs::write(&agent, theirs.to_string()).unwrap();
+        assert_eq!((back.name.as_str(), back.evidence.len(), back.timeline_path()), ("acme", 1, tool.join("acme.csv")));
+        assert!(back.home.is_some());
+        // another tool writes its object meanwhile; this window saves: both stay
+        let mut theirs = on_disk(&file);
+        theirs["timelines"][SLOT]["masstin"] = json!({"views": [2]});
+        theirs["timelines"][SLOT]["caarea"]["settings"]["later_option"] = json!(3);
+        std::fs::write(&file, theirs.to_string()).unwrap();
         back.settings.carve = true;
         back.save().unwrap();
-        let v = on_disk(&agent);
-        assert_eq!(v["masstin"], json!({"views": [2]}));
-        assert_eq!((&v["caarea"]["settings"]["later_option"], &v["caarea"]["settings"]["carve"]), (&json!(3), &json!(true)));
-        assert_eq!(names(&d), ["acme.agentc00pr"]);
+        let v = on_disk(&file);
+        assert_eq!(v["timelines"][SLOT]["masstin"], json!({"views": [2]}));
+        assert_eq!((&v["timelines"][SLOT]["caarea"]["settings"]["later_option"], &v["timelines"][SLOT]["caarea"]["settings"]["carve"]), (&json!(3), &json!(true)));
+        assert_eq!(names(&tool), Vec::<String>::new());
+        // a file of the case that does not read is not written over: the case stays in the window
+        std::fs::write(&file, "{\"timelines\": ").unwrap();
+        back.settings.carve = false;
+        assert!(back.save().unwrap_err().contains(state::E_CORRUPT));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"timelines\": ");
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn a_case_of_before_is_taken_into_the_file_of_agentc00pr_when_it_is_opened() {
+    fn a_case_of_before_next_to_a_timeline_of_an_agentc00pr_case_is_taken_into_its_file() {
+        // made before the folder was a case of agentc00pr
         let d = dir("adopt");
-        let own = d.join("acme.caarea");
+        let tool = d.join("processed").join("WS01").join("caarea");
+        std::fs::create_dir_all(&tool).unwrap();
+        let own = tool.join("acme.caarea");
         let mut c = Case::new(&own);
         c.evidence.push(Evidence::new("/ev/a.E01", false));
         c.other.insert("later".into(), json!({"deep": [1, {"x": 2}]}));
         c.save().unwrap();
-        assert_eq!(c.file, own);
+        assert_eq!((c.file.clone(), c.home.clone()), (own.clone(), None));
         let before = on_disk(&own);
-        let agent = d.join("acme.agentc00pr");
-        std::fs::write(&agent, r#"{"agentc00pr_file": 1, "masstin": {"a": 1}}"#).unwrap();
+        std::fs::write(d.join(state::CASE_MARK), "{}").unwrap();
         // opened by the name it had: taken in, read back, the file of before removed
-        assert_eq!(locate(&own), agent);
-        assert_eq!(names(&d), ["acme.agentc00pr"]);
-        let v = on_disk(&agent);
-        assert_eq!(v["caarea"], before, "every key as it was, the unknown ones at every depth");
-        assert_eq!(v["masstin"], json!({"a": 1}));
-        // the case that was open in a window when agentc00pr made its file: its next save goes there
+        assert_eq!(locate(&own), own);
+        assert_eq!(names(&tool), Vec::<String>::new());
+        assert_eq!(on_disk(&d.join(state::CASE_FILE))["timelines"][SLOT]["caarea"], before, "every key as it was, the unknown ones at every depth");
+        assert_eq!(Case::load(&own).unwrap().evidence.len(), 1);
+        // the case that was open in a window when the folder became a case: its next save goes there
         let d2 = dir("adopt_open");
         let own = d2.join("acme.caarea");
         let mut open = Case::new(&own);
         open.save().unwrap();
-        std::fs::write(d2.join("acme.agentc00pr"), r#"{"agentc00pr_file": 1}"#).unwrap();
+        std::fs::write(d2.join(state::CASE_MARK), "{}").unwrap();
         open.settings.carve = true;
         open.save().unwrap();
-        assert_eq!(open.file, d2.join("acme.agentc00pr"));
-        assert_eq!(names(&d2), ["acme.agentc00pr"]);
-        assert_eq!(on_disk(&d2.join("acme.agentc00pr"))["caarea"]["settings"]["carve"], true);
-        for d in [d, d2] {
+        assert!(open.home.is_some());
+        assert_eq!(names(&d2), [state::CASE_FILE, state::CASE_MARK]);
+        assert_eq!(on_disk(&d2.join(state::CASE_FILE))["timelines"]["acme.csv"]["caarea"]["settings"]["carve"], true);
+        // a per-timeline file of agentc00pr's, of the layout tried before, outside a case:
+        // the case in it opens, and its next save puts it in caarea's own file
+        let d3 = dir("adopt_old_agent");
+        std::fs::write(d3.join("acme.agentc00pr"), r#"{"agentc00pr_file": 1, "caarea": {"caarea_case": 1, "name": "acme", "timeline": "acme.csv", "evidence": [{"path": "/ev/b.E01"}]}, "masstin": {"a": 1}}"#).unwrap();
+        assert_eq!(case_of_timeline(&d3.join("acme.csv")), Some(d3.join("acme.agentc00pr")));
+        let mut old = Case::load(&d3.join("acme.agentc00pr")).unwrap();
+        assert_eq!(old.evidence[0].path, "/ev/b.E01");
+        old.save().unwrap();
+        assert_eq!(old.file, d3.join("acme.caarea"));
+        assert_eq!(names(&d3), ["acme.agentc00pr", "acme.caarea"]);
+        assert_eq!(on_disk(&d3.join("acme.agentc00pr")), json!({"agentc00pr_file": 1, "masstin": {"a": 1}}));
+        for d in [d, d2, d3] {
             let _ = std::fs::remove_dir_all(&d);
         }
     }
