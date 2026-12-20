@@ -145,7 +145,11 @@ pub fn parse_syslog_file(file_path: &Path, default_computer: &str, tz: &HostTime
                     c["user"].trim().to_string(),
                     c["target"].trim().to_string(),
                     match sudo_refusal(msg) {
-                        Some(why) => format!("[sudo refused: {}] {}", why, c["cmd"].trim()),
+                        Some(why) => {
+                            // the program is the command's, not the first word of the note
+                            about = Some((c["cmd"].split_whitespace().next().unwrap_or("").to_string(), caps.name("pid").and_then(|m| m.as_str().parse().ok()).unwrap_or(0)));
+                            format!("[sudo refused: {}] {}", why, c["cmd"].trim())
+                        }
                         None => c["cmd"].trim().to_string(),
                     },
                     "sudo",
@@ -253,6 +257,7 @@ mod tests {
         assert_eq!((events[0].artifact.as_str(), events[0].processname.as_str()), ("linux:syslog:systemd_started", "Daily apt download activities"));
         assert_eq!((events[1].artifact.as_str(), events[1].processname.as_str(), events[1].pid, events[1].subject_username.as_str()), ("linux:syslog:coredump", "exploit_poc", 4567, "1000"));
         assert_eq!(events[2].commandline.as_deref(), Some("[sudo refused: user not in sudoers] /usr/bin/cat /etc/shadow"));
+        assert_eq!(events[2].processname, "/usr/bin/cat");
         assert_eq!((events[3].subject_username.as_str(), events[3].commandline.as_deref()), ("alice", Some("/usr/bin/id -u")));
     }
 
