@@ -49,7 +49,7 @@ A run over a case that already has a timeline (more evidence added, other option
 
 ## The case: `<name>.caarea`
 
-A small JSON file next to the timeline it names (`<name>.csv`, with `<name>.procs.csv` and `<name>.hunt.csv`): the evidence by path, the options, what the last run gave, and how the window was left (view, host, filters). It holds no rows; the timeline is the CSV. It is written to a temporary file that then replaces the original, and keys caarea does not know are kept as they are. Opening a timeline that has a case next to it opens the case. `Evidence...` goes back to the evidence and options at any time: add more, carve this time, read again.
+A JSON file next to the timeline it names (`<name>.csv`): the one file caarea keeps for that timeline (under the key `"caarea"` of `<name>.agentc00pr` when agentc00pr keeps the case there; see "What is kept of a timeline" in [cli.md](cli.md)). It holds the process table and the findings of the last run, packed, and the evidence by path, the options, what the last run gave, and how the window was left (view, host, filters). It holds no rows; the timeline is the CSV. It is written to a temporary file that then replaces the original, and keys caarea does not know are kept as they are. Opening a timeline that has a case next to it opens the case. `Evidence...` goes back to the evidence and options at any time: add more, carve this time, read again.
 
 ## The timeline
 
@@ -108,7 +108,7 @@ caarea --ui --ui-timeline case.csv --ui-event "2026-10-28T20:19:57,,cmd.exe,SRV0
 
 ## The process tree needs the process table
 
-The CSV names the parent of a process but not its PID, so it cannot say which of ten `svchost.exe` started a row. `--process-tree` writes, next to the timeline, `<output>.procs.csv`: for each row that starts a process, the row of its parent as the hunt's tree resolved it, whether that parent had already exited, the parent PID, the exit time when the logs give one, and the logon session the process ran in (`session`: the logon ID of Windows, the `ses` of auditd). A run from the window always writes it. Without it the tree is guessed from names and the window says so.
+The CSV names the parent of a process but not its PID, so it cannot say which of ten `svchost.exe` started a row. `--process-tree` keeps, in the one file next to the timeline (part `procs`; `--process-tree-output` also writes it as a CSV): for each row that starts a process, the row of its parent as the hunt's tree resolved it, whether that parent had already exited, the parent PID, the exit time when the logs give one, and the logon session the process ran in (`session`: the logon ID of Windows, the `ses` of auditd). A run from the window always writes it. Without it the tree is guessed from names and the window says so.
 
 ## Options
 
@@ -133,13 +133,27 @@ The CSV names the parent of a process but not its PID, so it cannot say which of
 | `--ui-rule ID` | Open the hunt on that rule of yours. |
 | `--ui-fire` | Fire your rules once the timeline has opened. |
 | `--ui-sources` | The tracks of the timeline opened into every source of execution. |
-| `--ui-still` | No motion: the same picture, nothing moves, and the window sleeps. Also the `Motion` box. |
+| `--ui-still` | No motion: the same picture, nothing moves, and the window draws a frame only when something changes. Also the `Motion` box. It is how the window opens when the CPU draws it. |
+| `--ui-motion` | Keep motion on where the window turns it off by itself: drawn by the CPU, and after frames that were slow for a while (`W-DRAW-03`). |
+| `--ui-shot-size WxH` | With `--ui-renderer picture`: the size drawn, in points (default `1500x940`, from `640x480` to `7680x4320`). `1920x1080` with `--ui-shot-scale 2` is a 3840 x 2160 picture. |
 | `--ui-renderer glow\|software\|picture` | `glow` draws on the GPU; `software` on the CPU, for a remote desktop or a machine without a usable GPU. Chosen by itself when not given. `picture` opens no window: the same frames are drawn in memory until the picture `--ui-shot` asks for is written, for a host with no screen (a server over SSH, a build machine). `--ui-shot-scale 2` doubles its pixels (3000 x 1880). |
 | `--ui-shot <PNG>` `--ui-shot-after <SECONDS>` | Save a picture of the window and close. Without the seconds, the picture waits for the run to end. |
 
 ## `--progress-json`
 
 What the window reads is there for any other program: with `--progress-json` a run prints one JSON object a line on standard output and nothing else (`start`, `inventory`, `image_start`, `image_done`, `carve_start`, `carve_progress`, `target_start`, `family`, `target_done`, `reading_done`, `hunting`, `hunt`, `writing`, `end`, `error`), each with `t`, the seconds since the start.
+
+## How it is drawn
+
+With no `--ui-renderer`, the machine decides: the CPU draws on a remote desktop and where there is no GPU driver, OpenGL elsewhere. When OpenGL cannot open the window, one line says so (`W-DRAW-01`) and the same command is started again with `CAAREA_UI_RENDERER=software`; the first process waits and ends with the exit code of the second. A process can make one window-system loop in its life, so the CPU window cannot open in the process where OpenGL failed. With `--ui-renderer glow` nothing else is tried (`E-DRAW-02`).
+
+Drawn by the CPU the window opens still: every moving frame would be rasterised whole. With motion on, 24 frames in a row more than 80 ms apart turn it off and say so once (`W-DRAW-03`). A window with nothing going on asks for no frame, and one behind another window does not move. A frame draws the rows in sight only: over 250,000 rows it costs what it costs over 400 (a test holds it to that).
+
+Keys are shortcuts only when no text is being typed, no dialog or menu is open and no Ctrl, Alt or Command is held: `Ctrl+F` does not fire the rules. `Escape` under a dialog closes the dialog and nothing else. Shift is part of `Shift+N` alone.
+
+In a table narrower than 1000 points (a 1280 window with the side panel) the FOUND column is left out and the time keeps its full width; the panel at the right says how the row was found. In a short window the story and the tracks are moved by a bar of their own and leave the table five rows.
+
+A timeline that would take more memory than is free (about twice its size on disk) is not read (`E-LOAD-01`). A mark made on a second timeline while a run writes the first goes into its file at once.
 
 ## What it does not do yet
 

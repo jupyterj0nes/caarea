@@ -31,7 +31,7 @@ The run closes with the rows that deserve reading first, up to five: the stronge
 
 ## The findings table
 
-The detailed findings go to a second CSV next to the timeline (`host.hunt.csv`, or `--hunt-output`), one row per rule hit, ranked by catalogue score:
+The detailed findings are kept in the one file next to the timeline (`host.caarea`, part `hunt`; `caarea --state host.csv --state-part hunt` prints them) and, with `--hunt-output`, also written as a CSV, one row per rule hit, ranked by catalogue score:
 
 ```text
 rank, significant, p_value, q_value, score, level, rarity, signature, pattern, mitre, title,
@@ -90,7 +90,7 @@ Before the rules run, CAAREA rebuilds the process tree of every host from the cr
 
 The tree also completes the timeline where the parser could only give a number: auditd and `pacct` rows show `/usr/bin/sudo (PID: 12493)` instead of `PID: 12493`, and Security 4688 from Windows 7 / 2008 R2 / 2012, which has no `ParentProcessName`, gets the creator's name the same way. A resolved name always keeps its `(PID: n)` so it can be told from one the log wrote. Rows outside a `--toi` window still feed the tree; they just report nothing.
 
-`--process-tree` writes that tree next to the timeline as `<output>.procs.csv`, a line for every row that starts a process: `row`, `parent_row`, `parent_state`, `ppid`, `exit` and `session`, the logon session the process ran in (the logon ID of Security 4688, the target's when the event names one, and of Sysmon 1; the `ses` of auditd). The window draws its tree and its logon sessions from it.
+`--process-tree` keeps that tree in the one file next to the timeline (part `procs`; `--process-tree-output` also writes it as a CSV), a line for every row that starts a process: `row`, `parent_row`, `parent_state`, `ppid`, `exit` and `session`, the logon session the process ran in (the logon ID of Security 4688, the target's when the event names one, and of Sysmon 1; the `ses` of auditd). The window draws its tree and its logon sessions from it.
 
 ## Rules of your own, in the window
 

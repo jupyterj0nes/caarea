@@ -16,8 +16,12 @@ caarea [OPTIONS] --output <PATH>
       --tz <ZONE>             Time zone of the Linux hosts for zone-less logs (default: detected)
       --carve                 Also scan raw bytes (images, live volumes, pagefiles, blobs) for structures
                               no file system points to; off by default, reads the whole image
-      --hunt                  Run the process hunt over the timeline; findings in <output>.hunt.csv
-      --hunt-output <PATH>    Destination CSV for the findings
+      --hunt                  Run the process hunt over the timeline; findings kept in the one file
+                              next to it (<output stem>.caarea, part `hunt`)
+      --hunt-output <PATH>    Also write the findings as a CSV at this path
+      --process-tree          Keep which row started which in the same file (part `procs`)
+      --process-tree-output <PATH>  Also write that table as a CSV at this path
+      --state <CSV>           Say what is kept of a timeline and where (--state-part, --state-output)
       --stage-dir <PATH>      Keep the artifacts extracted from images, live volumes and archives here
       --follow-links          Follow the links and junctions that lead out of a folder given with -d
       --overwrite             Replace the output file if it exists
@@ -78,8 +82,61 @@ None of this changes the output: files are listed and sorted first, parsed in th
 
 ## The window
 
-`--process-tree` writes `<output>.procs.csv` next to the timeline: which row started which. `--ui` opens the window, and so does a double click on the binary: evidence is dropped on it (or given with `-d` / `-f`), a case (`--ui-case <name>.caarea`) keeps it with the options of the run, and the timeline is read there (`--ui-timeline`, `--ui-view`, `--ui-host`, `--ui-filter contains=COLUMN:TEXT`, `--ui-event` for rows named by agentc00pr, `--ui-row`, `--ui-session`, `--ui-rule`, `--ui-fire`, `--ui-sources`, `--ui-still`, `--ui-renderer`, `--ui-shot`). `-o` is not required with it. `--progress-json` prints the run as one JSON object a line, for a program that drives caarea. A build with `--no-default-features` has no window. [The window →](window.md)
+`--process-tree` keeps, in the one file next to the timeline (see below), which row started which. `--ui` opens the window, and so does a double click on the binary: evidence is dropped on it (or given with `-d` / `-f`), a case (`--ui-case <name>.caarea`) keeps it with the options of the run, and the timeline is read there (`--ui-timeline`, `--ui-view`, `--ui-host`, `--ui-filter contains=COLUMN:TEXT`, `--ui-event` for rows named by agentc00pr, `--ui-row`, `--ui-session`, `--ui-rule`, `--ui-fire`, `--ui-sources`, `--ui-still`, `--ui-motion`, `--ui-renderer`, `--ui-shot`, `--ui-shot-size`). `-o` is not required with it. `--progress-json` prints the run as one JSON object a line, for a program that drives caarea. A build with `--no-default-features` has no window. [The window →](window.md)
 
 ## What comes back
 
 The CSV is written at the end of the run, in one piece; an existing file is not touched unless `--overwrite` is given. The same holds for the findings and for the process table. An option that cannot do what it says stops the run with its name: a `--start-time`, `--end-time` or `--toi-window` that cannot be read, `--toi` given with `--start-time` or `--end-time`, `--hunt-output` without `--hunt`. `--hunt-from` and `--hunt-to` give the hunt a span of its own: it reports only what happened between them (from when the attacker could have been in), while every row stays in the timeline and what ran before still builds the process tree. `--hunt` writes a second CSV next to it (`<output>.hunt.csv` unless `--hunt-output` names it). The console prints what was found per source and, with `--hunt`, how many rows were judged, which rules fired and the rows that deserve reading first with the reason in words; `-s` keeps only errors. Nothing is ever written into the evidence: archives and images are unpacked to a per-run temporary folder that is removed afterwards, or kept where `--stage-dir` says.
+
+## What is kept of a timeline: one file
+
+Everything caarea remembers of a timeline `DIR/WS01.csv` is in one file next to it, never in several:
+
+- `DIR/WS01.agentc00pr`, when that file exists (agentc00pr keeps the case there): caarea writes under the key `"caarea"` and touches no other key.
+- Otherwise `DIR/WS01.caarea`. A timeline named `WS01.caarea.csv` uses `WS01.caarea` too (the name is never doubled); when `WS01.csv` and `WS01.caarea.csv` are both in the folder, the file says which one it is of under `"timeline"`, the plain name keeps `WS01.caarea` and the other one uses `WS01.caarea.caarea`.
+
+Under its own keys it holds the case (`evidence`, `settings`, `last_run`), how the window was left (`window`), the process table of `--process-tree` (`procs`) and the findings of `--hunt` (`hunt`). The two tables are the same CSV text a file would hold, deflated and written as base64, with the timeline content they were computed from (`of`: file name, row count and a mark made of the time, artifact and PID of every row; verdicts and notes do not change it). A table whose mark is not the one of the timeline that is open is not used: the window says `W-STATE-06` and guesses the tree from names.
+
+Measured on a synthetic timeline of two million rows (510 MB, 600,077 process starts): the process table is 30.1 MB as CSV and 11.0 MB in the file; it is packed in 0.9 s at the end of the run, read back and unpacked in 0.1 s; writing another key into the same file takes 8 ms.
+
+The file is written by reading it, changing one key and replacing it through a temporary file with a name of its own (`WS01.caarea.caarea-tmp-<pid>-<n>`), again if another program changed it meanwhile. Keys caarea does not know are kept at every level. A file that cannot be read as JSON is never overwritten.
+
+```console
+$ caarea --state WS01.csv
+Kept in: WS01.caarea
+  procs          1453 process(es) of --process-tree (8196 bytes packed), of the timeline as it is now
+  timeline       the timeline it is of: WS01.csv
+$ caarea --state WS01.csv --state-part procs --state-output WS01.procs.csv
+```
+
+| Option | |
+| :--- | :--- |
+| `--process-tree` | Compute the process table and keep it in the one file (part `procs`). |
+| `--process-tree-output <PATH>` | Also write the process table as a CSV at this path. Implies `--process-tree`. |
+| `--hunt` | Run the hunt; the findings are kept in the one file (part `hunt`). |
+| `--hunt-output <PATH>` | Also write the findings as a CSV at this path. |
+| `--state <CSV>` | Say which file holds what is kept of this timeline and what is in it. No evidence is read. |
+| `--state-part <NAME>` | With `--state`: print that part (`procs` and `hunt` as CSV, the rest as JSON). |
+| `--state-output <FILE>` | With `--state-part`: write the part to this file (not replaced without `--overwrite`). |
+
+Files of older versions are taken in once: a `<stem>.caarea` when `<stem>.agentc00pr` appears, a `<stem>.procs.csv` that has a line for exactly every row that starts a process, a `<stem>.hunt.csv` whose findings are all rows of the timeline. Each is copied in, read back, and only then removed. One that does not fit the timeline is left where it is and said (`W-STATE-06`).
+
+## Codes
+
+Every failure of the above, and of the drawing of the window, carries a code at the start of its line.
+
+| Code | What happened | What to do |
+| :--- | :--- | :--- |
+| `E-STATE-01` | The state file is not JSON, or not an object. It is left as it is and nothing is written. | Repair or remove the file named. |
+| `E-STATE-02` | The state file could not be written (read-only folder, disk full). The timeline CSV is written; what goes with it is not kept. | Free space or give write access, and run again. |
+| `E-STATE-03` | A file of an older version could not be taken in (copied, read back, removed). It is left where it is. | Check access to the folder. |
+| `E-STATE-04` | Another program changed the state file eight times in a row while caarea tried to write it. | Run again when the other program is done. |
+| `E-STATE-05` | `--state-part` names a part the file does not hold. | `--state CSV` lists the parts. |
+| `W-STATE-06` | A process table or findings were computed from another content of the timeline (the CSV was written again since). They are not used. | Run `--process-tree` / `--hunt` again. |
+| `E-STATE-07` | `<stem>.caarea` says it is of another timeline of the same name. It is not touched. | Open the timeline it names, or move one of the two. |
+| `W-STATE-08` | A table in the file cannot be unpacked (cut short, edited by hand). It is not used. | Run again to write it anew. |
+| `E-STATE-09` | The file was written by a later caarea, in a format this one does not read. | Use that version. |
+| `W-DRAW-01` | OpenGL could not open the window. The same command was started again drawn by the CPU (`CAAREA_UI_RENDERER=software`), and this one ends with its exit code. | Nothing; `--ui-renderer software` asks for it from the start. |
+| `E-DRAW-02` | The window could not be opened or ended with an error: OpenGL asked for by name and failed, the CPU window failed, a renderer name that is none, `--ui-shot-size` that is no size. | Leave `--ui-renderer` out, or use `software` or `picture`. |
+| `W-DRAW-03` | 24 frames in a row came more than 80 ms apart while things moved. Motion was turned off; said once. | The `Motion` box turns it on again; `--ui-motion` keeps it on. |
+| `E-LOAD-01` | The timeline would take more memory than is free (about twice its size). It is not read. | Close other programs, open a shorter timeline, or `CAAREA_UI_MEMORY_CHECK=off`. |

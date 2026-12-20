@@ -2,6 +2,16 @@
 
 ## v0.5.0 (2026-12-14)
 
+### One file for what is kept of a timeline, and a window that adapts to the machine
+
+- Everything caarea keeps of `WS01.csv` is in `WS01.caarea`, or under the key `"caarea"` of `WS01.agentc00pr` when that file exists. `<output>.procs.csv` and `<output>.hunt.csv` are no longer written by default: the process table and the findings go into that file, packed (30.1 MB of table is 11.0 MB there, read back in 0.1 s). `--process-tree-output` and `--hunt-output` still write them as CSV. `--state`, `--state-part` and `--state-output` say and print what is kept. Files of older versions are taken in, checked and removed.
+- A process table computed from another content of the timeline is no longer shown: the record says which content it is of, and the window says `W-STATE-06`.
+- When OpenGL cannot open the window the same command starts again drawn by the CPU (`W-DRAW-01`); the fall back inside the same process could not work. Drawn by the CPU the window opens still (`--ui-motion` keeps motion); slow frames turn motion off once (`W-DRAW-03`); a timeline larger than the free memory is not read (`E-LOAD-01`).
+- A key with Ctrl, Alt or Command held, or under a dialog, is no longer a shortcut. A mark on a second timeline during a run is written at once.
+- `--ui-shot-size WxH`; a picture of `--ui-demo` no longer waits fifteen minutes without `--ui-shot-after`.
+- At 1280 points the time column is read whole, the words of the hunt band wrap before the Fire button, the times under the lifetimes no longer overlap, and a short window keeps five rows of table.
+- The codes are listed in docs/cli.md ("Codes").
+
 ### The window: the rows by the keyboard, an encoded command decoded
 
 - The arrows, or `J` and `K`, select the row below and the row above; `Shift+N` goes to the flagged row before, as `N` goes to the next.
