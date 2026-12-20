@@ -32,7 +32,7 @@ pub fn run(events: &[Event], tree: &ProcessTree) -> Vec<Finding> {
         .flat_map_iter(|i| {
             let e = &events[i];
             let mut out = Vec::new();
-            if !(tree::is_process_exit(&e.artifact) || e.processname.trim().is_empty()) {
+            if !(tree::is_process_exit(&e.artifact) || e.processname.trim().is_empty() || names_no_program(e)) {
                 match names::os_of(&e.artifact) {
                     Os::Windows => windows_rules(events, tree, i, &mut out),
                     Os::Linux => linux_rules(events, tree, i, &mut out),
@@ -41,6 +41,17 @@ pub fn run(events: &[Event], tree: &ProcessTree) -> Vec<Finding> {
             out
         })
         .collect()
+}
+
+/// A row whose `processname` is not a program that ran, so nothing is said of where it "ran
+/// from" or of how its name looks: the package of an installer event, the destination of a
+/// BITS download, the page of a web request the server refused (a 404 for a name a scanner
+/// made up is not a script on the host).
+fn names_no_program(e: &Event) -> bool {
+    if e.artifact.starts_with("evtx:msi:") || e.artifact.starts_with("evtx:bits:") {
+        return true;
+    }
+    e.artifact.starts_with("linux:web:") && e.commandline.as_deref().is_some_and(|c| c.contains("(Status: 4") || c.contains("(Status: 5"))
 }
 
 /// What the row says the file did: an NTFS row is a write, anything else a run.

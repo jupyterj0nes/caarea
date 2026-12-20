@@ -347,7 +347,8 @@ pub fn linux_family(path: &str) -> DirFamily {
         Some(i) => &p[..i],
         None => p,
     };
-    if dir.split('/').any(|c| c.len() > 1 && c.starts_with('.')) {
+    // `..` goes up a folder: it is not a folder whose name starts with a dot
+    if dir.split('/').any(|c| c.len() > 1 && c.starts_with('.') && c != "..") {
         return DirFamily::Hidden;
     }
     let rest = [
@@ -737,6 +738,7 @@ mod tests {
         assert_eq!(linux_family("/tmp/x"), DirFamily::Tmp);
         assert_eq!(linux_family("/dev/shm/x"), DirFamily::DevShm);
         assert_eq!(linux_family("/home/bob/.cache/x"), DirFamily::Hidden);
+        assert_ne!(linux_family("/setup/setup-/../../log.jsp"), DirFamily::Hidden);
         assert_eq!(linux_family("/var/www/html/x"), DirFamily::Var);
         assert_eq!(linux_family("/usr/local/sbin/sshd"), DirFamily::UsrLocal);
         assert_eq!(linux_family("sudo"), DirFamily::Bare);
