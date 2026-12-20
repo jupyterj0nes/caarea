@@ -348,7 +348,7 @@ pub fn build_cli() -> Command {
                 .requires("ui_shot")
                 .help_heading("Window")
                 .value_parser(clap::value_parser!(f64))
-                .help("Seconds to wait before the picture (default 2)"),
+                .help("Seconds to wait before the picture. Not given: the picture is taken 2 seconds after what is opening has opened (the timeline read, the rows narrowed, the looks under the evidence ended, a run ended; a picture of a run shown with --ui-demo counts as opened). Given: that many seconds after the start, whatever is going on"),
         )
         .arg(
             Arg::new("ui_shot_scale")

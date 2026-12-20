@@ -410,7 +410,11 @@ fn reading(p: &Painter, rect: Rect, s: &RunState, time: f64, motion: bool) {
         let clip = p.with_clip_rect(r.shrink(8.0));
         clip.text(r.left_top() + vec2(12.0, 18.0), Align2::LEFT_CENTER, *name, theme::sans(14.0), if lit { theme::WOOL } else { theme::DIM });
         clip.text(r.left_top() + vec2(12.0, 48.0), Align2::LEFT_CENTER, if lit { thousands(f.rows) } else { "-".to_string() }, theme::mono(22.0), if lit { theme::TRAIL } else { theme::FAINT });
-        clip.text(r.left_top() + vec2(12.0, 78.0), Align2::LEFT_CENTER, *what, theme::sans(10.5), theme::FAINT);
+        // what the family reads, cut with dots where the tile ends (not in the middle of a letter)
+        let mut job = egui::text::LayoutJob::simple_singleline(what.to_string(), theme::sans(10.5), theme::FAINT);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 24.0);
+        let g = p.layout_job(job);
+        clip.galley(r.left_top() + vec2(12.0, 78.0 - g.size().y * 0.5), g, theme::FAINT);
         if now_reading && motion {
             fx::sweep(p, r.shrink(1.0), time + i as f64 * 0.7, 2.4, theme::TRAIL);
         }

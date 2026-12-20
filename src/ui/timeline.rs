@@ -222,8 +222,20 @@ impl Scroll {
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::INK).inner_margin(egui::Margin { left: 16, right: 12, top: 4, bottom: 6 })).show(ui, |ui| {
-        super::story::strip(app, ui, actions);
-        tracks(app, ui, actions);
+        // the story and the tracks take what they need, and leave the table its header and
+        // five rows at the least: in a short window with every source unfolded, they are
+        // moved by a bar of their own instead of pushing the table out of the window. (The
+        // wheel stays the tracks': it zooms them.)
+        let most = (ui.available_height() - TABLE_KEEPS).max(120.0);
+        egui::ScrollArea::vertical()
+            .id_salt("timeline_top")
+            .max_height(most)
+            .auto_shrink([false, true])
+            .scroll_source(egui::scroll_area::ScrollSource { scroll_bar: true, drag: egui::scroll_area::DragScroll::Never, mouse_wheel: false })
+            .show(ui, |ui| {
+                super::story::strip(app, ui, actions);
+                tracks(app, ui, actions);
+            });
         dates(app, ui, actions);
         ui.add_space(6.0);
         table(app, ui, actions);
@@ -738,6 +750,37 @@ const TABLE: [(&str, &str, f32); 9] = [
     ("HUNT", "hunt", 0.065),
 ];
 
+/// What the table and the dates above it keep of the height of the view: the two dates,
+/// the header and five rows.
+const TABLE_KEEPS: f32 = 34.0 + 6.0 + 28.0 + 5.0 * ROW_H + 8.0;
+
+/// The least the time column takes: the day and the clock to the millisecond are read
+/// whole (`2026-11-03 08:51:25.038`), whatever the width of the window.
+const TIME_W: f32 = 190.0;
+/// Under this width of table the FOUND column (live, carved) gives its room to the others:
+/// the detail panel says it, and a carved row keeps its line down the right edge.
+const NARROW: f32 = 1000.0;
+
+/// The columns of the table over `full` points, each with its width in points. The time is
+/// never narrower than what it says; the mark of the hunt keeps room for its plate; the
+/// rest share what is left by their shares. With one host chosen its column gives its room
+/// to the command line.
+pub fn columns(full: f32, one_host: bool) -> Vec<(&'static str, &'static str, f32)> {
+    let narrow = full < NARROW;
+    let kept: Vec<(&str, &str, f32)> = TABLE.iter().copied().filter(|c| !(one_host && c.1 == "host") && !(narrow && c.1 == "found")).collect();
+    let fixed = |name: &str, share: f32| match name {
+        "time" => Some((share * full).max(TIME_W)),
+        "hunt" => Some((share * full).clamp(64.0, 120.0)),
+        _ => None,
+    };
+    let taken: f32 = kept.iter().filter_map(|c| fixed(c.1, c.2)).sum();
+    // what the columns left out would have taken goes to the command line
+    let share = |c: &(&str, &str, f32)| if c.1 == "command" { c.2 + if one_host { 0.085 } else { 0.0 } + if narrow { 0.05 } else { 0.0 } } else { c.2 };
+    let shares: f32 = kept.iter().filter(|c| fixed(c.1, c.2).is_none()).map(share).sum();
+    let left = (full - taken).max(0.0);
+    kept.iter().map(|c| (c.0, c.1, fixed(c.1, c.2).unwrap_or(share(c) / shares * left))).collect()
+}
+
 /// The box a filter is typed in: a text the column must hold, or must not. Enter is Contains.
 fn text_in_column(ui: &mut egui::Ui, column: &str, id: egui::Id, actions: &mut Vec<Action>) {
     let mut text: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
@@ -793,17 +836,16 @@ fn chips(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     chips(app, ui, actions);
     let one_host = app.host.is_some();
-    // with one host chosen its column gives its room to the command line
-    let cols: Vec<(&str, &str, f32)> = TABLE.iter().filter(|c| !(one_host && c.1 == "host")).map(|&(h, n, w)| (h, n, if one_host && n == "command" { w + 0.085 } else { w })).collect();
     // the bar the rows are moved by stands at their right
     let full = ui.available_width() - BAR;
+    let cols = columns(full, one_host);
     let (head, _) = ui.allocate_exact_size(vec2(full + BAR, 28.0), Sense::hover());
     ui.painter().rect_filled(head, egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, theme::PANEL);
     let mut x = head.left();
     let mut edges = Vec::with_capacity(cols.len());
     let draft = egui::Id::unique("filter_draft");
-    for (name, column, share) in &cols {
-        let w = share * full;
+    for (name, column, w) in &cols {
+        let w = *w;
         let cell = Rect::from_min_size(pos2(x, head.top()), vec2(w - 8.0, head.height()));
         // the name of a column is a way to narrow by it
         let resp = ui.interact(cell, egui::Id::unique(("head", *column)), Sense::click());
@@ -1222,5 +1264,31 @@ mod tests {
         s.by(0.0, 100, height);
         assert_eq!(s.rows(100, height).end, 100);
         assert!(s.first < 100);
+    }
+
+    #[test]
+    fn the_time_is_read_whole_at_any_width_and_the_columns_fill_the_table() {
+        for full in [560.0f32, 700.0, 880.0, 999.0, 1000.0, 1100.0, 1500.0, 2400.0, 3600.0] {
+            for one_host in [false, true] {
+                let cols = columns(full, one_host);
+                let total: f32 = cols.iter().map(|c| c.2).sum();
+                assert!((total - full).abs() < 0.5, "{full}: the columns take {total}");
+                let w = |name: &str| cols.iter().find(|c| c.1 == name).map(|c| c.2);
+                assert!(w("time").unwrap() >= TIME_W, "{full}: time {:?}", w("time"));
+                assert!(w("hunt").unwrap() >= 64.0);
+                assert_eq!(w("host").is_some(), !one_host);
+                assert_eq!(w("found").is_some(), full >= NARROW, "{full}: FOUND is left out of a narrow table");
+                // the header of each column fits in it (10.5 pt capitals, about 7.5 points a letter)
+                for c in &cols {
+                    assert!(c.2 >= c.0.len() as f32 * 6.3 + 12.0 || full < 860.0, "{full}: {} in {}", c.0, c.2);
+                }
+                // process and command line are the widest after the time
+                assert!(w("command").unwrap() >= w("process").unwrap() && w("process").unwrap() >= w("user").unwrap());
+            }
+        }
+        // the shares of a wide table are the ones it always had
+        let wide = columns(2000.0, false);
+        assert_eq!(wide.len(), 9);
+        assert!((wide[0].2 - 356.0).abs() < 1.0);
     }
 }

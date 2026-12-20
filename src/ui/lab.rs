@@ -467,6 +467,24 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
+/// The room the Fire button takes at the right of the band, with the air around it.
+const FIRE_ROOM: f32 = 206.0;
+/// The least the time of a row that fired takes: read to the second at any width.
+const HIT_TIME_W: f32 = 166.0;
+
+/// The widths of the columns of what fired (time, host, process, creator, command, rule)
+/// over `full` points: the time whole, the rest by their shares of what is left.
+pub fn hit_columns(full: f32) -> [f32; 6] {
+    let shares = [0.2f32, 0.1, 0.14, 0.11, 0.27, 0.18];
+    let time = (shares[0] * full).max(HIT_TIME_W).min(full);
+    let rest: f32 = shares[1..].iter().sum();
+    let mut out = [time; 6];
+    for k in 1..6 {
+        out[k] = shares[k] / rest * (full - time);
+    }
+    out
+}
+
 /// What the view is, the button, and what the last fire found over time.
 fn band(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let glow = app.lab.glow(app.time);
@@ -481,6 +499,8 @@ fn band(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         };
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
+                // the button stands at the right: the words wrap before it, not under it
+                ui.set_max_width((ui.available_width() - FIRE_ROOM).max(180.0));
                 ui.label(caption("THREAT HUNT"));
                 ui.label(egui::RichText::new("Write a rule, fire it, see what it catches").font(theme::strong(19.0)).color(theme::WOOL));
                 let said = match (&app.lab.fired, busy) {
@@ -990,7 +1010,7 @@ fn results(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let selected = app.selected;
     let full = ui.available_width() - 10.0;
     // time, host, process, creator, command, rule
-    let shares = [0.2, 0.1, 0.14, 0.11, 0.27, 0.18];
+    let widths = hit_columns(full - 12.0);
     #[cfg(test)]
     let mut drawn: Vec<(egui::Pos2, usize)> = Vec::new();
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -1020,8 +1040,7 @@ fn results(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             let mut x = rect.left() + 12.0;
             let time: String = r.ts.replace('T', " ").trim_end_matches('Z').chars().take(19).collect();
             let texts: [(String, Color32); 6] = [(time, theme::WOOL), (r.host.to_string(), theme::DIM), (r.name().to_string(), color), (super::timeline::data_name(&r.parent).to_string(), theme::DIM), (short(&r.cmd, 300).replace(['\n', '\r'], " "), theme::mix(theme::WOOL, theme::DIM, 0.25)), (rule.clone(), color)];
-            for ((text, c), share) in texts.iter().zip(shares) {
-                let w = share * (full - 12.0);
+            for ((text, c), w) in texts.iter().zip(widths) {
                 super::timeline::cell_text(&p, pos2(x, mid), w - 12.0, text, *c);
                 x += w;
             }

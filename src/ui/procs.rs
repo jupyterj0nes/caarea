@@ -903,14 +903,45 @@ fn lifetimes(app: &mut App, ui: &mut egui::Ui, host_ix: usize, actions: &mut Vec
             fx::sweep(p, lanes, app.time, 9.0, theme::TRAIL);
         }
         let axis_y = lanes.bottom() + axis_h * 0.5;
-        for k in 0..=4 {
+        let mut said_at: Vec<(f32, f32)> = Vec::new();
+        // the first time (with its day) and the last are always said; the ones between only
+        // where they have room, so that no two are written one over the other
+        let mut taken = (f32::NEG_INFINITY, f32::INFINITY);
+        for k in [0, 4, 2, 1, 3] {
             let f = k as f32 / 4.0;
             let s = from + (to - from) * f as f64;
-            let align = if k == 0 { Align2::LEFT_CENTER } else if k == 4 { Align2::RIGHT_CENTER } else { Align2::CENTER_CENTER };
-            p.text(pos2(lanes.left() + lanes.width() * f, axis_y), align, data::clock(s, k == 0), theme::mono(11.0), theme::DIM);
+            let g = p.layout_no_wrap(data::clock(s, k == 0), theme::mono(11.0), theme::DIM);
+            let x = lanes.left() + lanes.width() * f;
+            let left = match k {
+                0 => x,
+                4 => x - g.size().x,
+                _ => x - g.size().x * 0.5,
+            };
+            let right = left + g.size().x;
+            match k {
+                0 => taken.0 = right,
+                4 => {
+                    if left < taken.0 + 10.0 {
+                        continue;
+                    }
+                    taken.1 = left;
+                }
+                _ => {
+                    if !axis_free(&said_at, left, right) || left < taken.0 + 10.0 || right > taken.1 - 10.0 {
+                        continue;
+                    }
+                }
+            }
+            said_at.push((left, right));
+            p.galley(pos2(left, axis_y - g.size().y * 0.5), g, theme::DIM);
         }
         p.text(pos2(top.x + 6.0, axis_y), Align2::LEFT_CENTER, format!("UTC · {}", data::span(to - from)), theme::sans(11.0), theme::FAINT);
     });
+}
+
+/// Whether a text from `left` to `right` stands clear of the ones already written.
+fn axis_free(said: &[(f32, f32)], left: f32, right: f32) -> bool {
+    said.iter().all(|&(a, b)| right + 10.0 <= a || left >= b + 10.0)
 }
 
 #[cfg(test)]

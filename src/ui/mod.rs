@@ -944,6 +944,8 @@ impl App {
             self.say(notes.join("; "), bad);
         } else if rows == 0 && self.case.is_some() && !l.add {
             self.say("the evidence was read and no execution was found in it: nothing caarea reads, or a span of time with nothing in it", true);
+        } else if rows == 0 && !l.add && !said {
+            self.say("this timeline has no rows: only its header line is in the file", true);
         } else if !said {
             self.say(format!("{} rows {}", rites::thousands(rows as u64), if l.add { "added" } else { "opened" }), false);
         }
@@ -2000,7 +2002,8 @@ impl App {
         // a picture of the window, once what opens has opened
         if let Some(path) = self.shot.clone() {
             // with no moment given, the picture waits for what is going on to end
-            let settled = self.start.shot_after.is_some() || (!self.busy() && self.scans.is_empty() && self.run_state.is_none());
+            // (the picture of a run that `--ui-demo` shows stays for good: it is what is asked for)
+            let settled = self.start.shot_after.is_some() || self.start.demo.is_some() || (!self.busy() && self.scans.is_empty() && self.run_state.is_none());
             if settled && self.shot_ready_at.is_none() {
                 self.shot_ready_at = Some(self.time);
             }
@@ -2815,15 +2818,16 @@ impl App {
 
 /// Bytes of memory the table takes for each byte of timeline read: a row holds its texts
 /// (the ones that repeat, once) and the numbers it is found by. Measured on a synthetic
-/// timeline of two million rows: 0.9 to 1.2 with the trees; taken with room to spare.
-const MEMORY_PER_BYTE: f64 = 1.5;
+/// timeline of two million rows (510 MB of file, 838 MB at the peak): 1.65; taken with
+/// room to spare.
+const MEMORY_PER_BYTE: f64 = 2.0;
 
 /// `1280x720` as the two numbers it says; an error names what it should be.
 pub fn shot_size(text: &str) -> Result<(f32, f32), String> {
     let parts: Vec<f32> = text.split(['x', 'X', '*']).filter_map(|p| p.trim().parse::<f32>().ok()).collect();
     match parts.as_slice() {
         [w, h] if (640.0..=7680.0).contains(w) && (480.0..=4320.0).contains(h) && text.split(['x', 'X', '*']).count() == 2 => Ok((*w, *h)),
-        _ => Err(format!("--ui-shot-size '{}' is not a size: WIDTHxHEIGHT in points, from 640x480 to 7680x4320 (1280x720)", text)),
+        _ => Err(format!("[{}] --ui-shot-size '{}' is not a size: WIDTHxHEIGHT in points, from 640x480 to 7680x4320 (1280x720)", E_DRAW_WINDOW, text)),
     }
 }
 
@@ -4261,7 +4265,7 @@ mod tests {
         assert_eq!(fits_in_memory(1 << 30, None, 0), Ok(()), "a system that does not tell is not asked");
         assert_eq!(fits_in_memory(1 << 30, Some(8 << 30), 0), Ok(()));
         let e = fits_in_memory(4 << 30, Some(2 << 30), 0).unwrap_err();
-        assert!(e.starts_with("[E-LOAD-01]") && e.contains("4.0 GB") && e.contains("6.0 GB") && e.contains("2.0 GB are free"), "{e}");
+        assert!(e.starts_with("[E-LOAD-01]") && e.contains("4.0 GB") && e.contains("8.0 GB") && e.contains("2.0 GB are free"), "{e}");
         assert_eq!(shot_size("1280x720"), Ok((1280.0, 720.0)));
         assert_eq!(shot_size("1920X1080"), Ok((1920.0, 1080.0)));
         for bad in ["1280", "axb", "100x100", "9000x9000", "1280x720x2", ""] {
@@ -4403,6 +4407,159 @@ mod tests {
         assert!(said.starts_with("[W-STATE-06]") && bad, "{said}");
         assert!(w.app.t.hosts.iter().all(|h| h.guessed), "the tree is guessed from names");
         assert!(d.join("t.procs.csv").is_file(), "the file of the other run is left where it is");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// A synthetic timeline of `n` rows as a run writes one: eight hosts, a third of the
+    /// rows process starts, the rest registry and file traces, two hundred programs, command
+    /// lines that mostly differ, a row in three hundred flagged by the hunt.
+    #[cfg(unix)]
+    fn large_timeline(path: &Path, n: usize) {
+        use std::io::Write;
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path).unwrap());
+        writeln!(w, "{}", HEADER).unwrap();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let artifacts = ["evtx:4688", "evtx:4688", "evtx:sysmon:1", "registry:bam", "registry:userassist", "prefetch", "amcache", "srum:app", "ntfs:usn", "evtx:4104"];
+        let folders = ["C:\\Windows\\System32", "C:\\Program Files\\Vendor\\App", "C:\\Users\\alice\\AppData\\Local\\Temp", "C:\\ProgramData\\Tools", "C:\\Windows\\SysWOW64"];
+        let start = 1_762_000_000u64;
+        for i in 0..n {
+            let r = next();
+            let secs = start + (i as u64 * 86_400 * 30) / n as u64;
+            let t = chrono::DateTime::from_timestamp(secs as i64, ((r >> 40) % 1_000_000) as u32 * 1000).unwrap().format("%Y-%m-%dT%H:%M:%S%.6fZ");
+            let host = format!("WS{:02}", r % 8 + 1);
+            let artifact = artifacts[(r >> 8) as usize % artifacts.len()];
+            let exe = format!("{}\\prog{:03}.exe", folders[(r >> 16) as usize % folders.len()], (r >> 24) % 200);
+            let parent = format!("{}\\prog{:03}.exe", folders[(r >> 30) as usize % folders.len()], (r >> 36) % 200);
+            let hunt = if r % 300 == 7 { "\"candidate\",35,\"rule PATH-SCRATCH: a program run from a scratch folder\"" } else { ",," };
+            writeln!(w, "\"{}\",\"{}\",\"{}\",4688,\"live\",\"\",\"\",\"{}\",\"{}\",\"EXAMPLE\\user{}\",\"\",{},\"{} --job {} --out C:\\work\\run{}.log\",\"Security.evtx\",{},,", t, host, artifact, exe, parent, (r >> 44) % 40, 400 + (r >> 50) % 9000, exe, r % 100_000, i % 5000, hunt).unwrap();
+        }
+        w.flush().unwrap();
+    }
+
+    #[cfg(unix)]
+    fn peak_memory_mb() -> f64 {
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+        // (bytes on macOS, kilobytes on Linux)
+        if cfg!(target_os = "macos") { u.ru_maxrss as f64 / 1048576.0 } else { u.ru_maxrss as f64 / 1024.0 }
+    }
+
+    /// The numbers of a large timeline, printed: time to the first frame with its rows, time
+    /// to narrow them three ways, what a frame costs, the memory at its peak. Not run with
+    /// the others: `CAAREA_MEASURE_ROWS=2000000 cargo test --release --lib measure_a_large -- --ignored --nocapture`.
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn measure_a_large_timeline() {
+        let n: usize = std::env::var("CAAREA_MEASURE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000_000);
+        let d = dir("measure");
+        let csv = d.join("big.csv");
+        large_timeline(&csv, n);
+        let size = std::fs::metadata(&csv).unwrap().len();
+        eprintln!("MEASURE rows {} · file {:.0} MB", n, size as f64 / 1048576.0);
+        let ms = |since: std::time::Instant| since.elapsed().as_secs_f64() * 1000.0;
+        let began = std::time::Instant::now();
+        let mut w = Win::open(StartOptions { timelines: vec![csv.clone()], ..Default::default() });
+        w.until("the rows", |a| a.loading.is_none() && a.settled() && !a.t.rows.is_empty());
+        w.frame();
+        eprintln!("MEASURE first frame with the rows shown: {:.0} ms · peak memory {:.0} MB", ms(began), peak_memory_mb());
+        let frame = |w: &mut Win| {
+            let mut best = f64::MAX;
+            for _ in 0..60 {
+                let began = std::time::Instant::now();
+                w.frame();
+                best = best.min(ms(began));
+            }
+            best
+        };
+        eprintln!("MEASURE a frame of the timeline: {:.2} ms", frame(&mut w));
+        let narrow = |w: &mut Win, what: &str| {
+            let began = std::time::Instant::now();
+            w.app.refilter();
+            w.until("the rows narrowed", |a| a.settled());
+            eprintln!("MEASURE narrowed by {}: {:.0} ms · {} rows shown", what, ms(began), w.app.shown.len());
+        };
+        w.app.clauses = vec![Clause::new(Some("command"), "run42.log", false)];
+        narrow(&mut w, "a filter on the command column");
+        w.app.clauses.clear();
+        w.app.search = "prog117.exe".into();
+        narrow(&mut w, "Find over every column");
+        w.app.search.clear();
+        w.app.flagged_only = true;
+        narrow(&mut w, "Only flagged");
+        w.app.flagged_only = false;
+        narrow(&mut w, "nothing (every row again)");
+        w.app.do_action(Action::View(View::Processes), None);
+        w.frame();
+        eprintln!("MEASURE a frame of the processes: {:.2} ms", frame(&mut w));
+        eprintln!("MEASURE peak memory at the end: {:.0} MB", peak_memory_mb());
+        drop(w);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The process table of a large timeline in the one file: how large the file is, how
+    /// long it takes to write and to read back. `cargo test --release --lib
+    /// measure_the_process_table -- --ignored --nocapture`.
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn measure_the_process_table_of_a_large_timeline() {
+        use crate::state;
+        let n: usize = std::env::var("CAAREA_MEASURE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000_000);
+        let d = dir("measure_table");
+        let csv = d.join("big.csv");
+        large_timeline(&csv, n);
+        let ms = |since: std::time::Instant| since.elapsed().as_secs_f64() * 1000.0;
+        let began = std::time::Instant::now();
+        let print = state::Print::of_file(&csv).unwrap();
+        eprintln!("MEASURE the mark of the timeline content ({} rows): {:.0} ms", print.rows, ms(began));
+        // a line for each row that starts a process, as --process-tree writes them
+        let (t, _) = Timeline::load(&[csv.clone()]);
+        let mut lines = Vec::new();
+        let mut last: Option<usize> = None;
+        for (i, r) in t.rows.iter().enumerate() {
+            if crate::hunt::tree::is_process_start(&r.artifact) {
+                let exit = if i % 10 < 7 { format!("{}", &r.ts) } else { String::new() };
+                lines.push(match last {
+                    Some(p) if i % 4 != 0 => format!("{},{},found,{},{},0x{:x}", i, p, 400 + i % 9000, exit, 0x1a000 + i % 60),
+                    _ => format!("{},,unknown,{},{},0x{:x}", i, 400 + i % 9000, exit, 0x1a000 + i % 60),
+                });
+                last = Some(i);
+            }
+        }
+        drop(t);
+        let plain: usize = lines.iter().map(|l| l.len() + 1).sum();
+        let began = std::time::Instant::now();
+        let record = state::table_record(&print, &csv, crate::hunt::tree::PROCESS_TABLE_HEADER, &lines).unwrap();
+        let packed = ms(began);
+        let began = std::time::Instant::now();
+        state::set(&csv, "procs", record).unwrap();
+        let file = std::fs::metadata(d.join("big.caarea")).unwrap().len();
+        eprintln!("MEASURE process table: {} processes · {:.1} MB as CSV · {:.1} MB in the one file · packed in {:.0} ms, written in {:.0} ms", lines.len(), plain as f64 / 1048576.0, file as f64 / 1048576.0, packed, ms(began));
+        let began = std::time::Instant::now();
+        let object = state::read_all(&csv).unwrap().unwrap();
+        let text = state::table_for(&object, "procs", &print).unwrap().unwrap();
+        eprintln!("MEASURE process table read back and unpacked: {:.0} ms ({} lines)", ms(began), text.lines().count() - 1);
+        // the window state written beside it: what a save of the case costs with the table there
+        let began = std::time::Instant::now();
+        state::set(&csv, "window", serde_json::json!({"view": "processes", "host": "WS01", "filters": []})).unwrap();
+        eprintln!("MEASURE another key written into the same file: {:.0} ms", ms(began));
+        // and the whole timeline opened with it
+        let began = std::time::Instant::now();
+        let (t, errors) = Timeline::load(&[csv.clone()]);
+        assert!(errors.is_empty() && t.notes.is_empty(), "{:?} {:?}", errors, t.notes);
+        assert!(!t.hosts[0].guessed);
+        eprintln!("MEASURE timeline read with its process table: {:.0} ms · peak memory {:.0} MB", ms(began), peak_memory_mb());
+        // CAAREA_MEASURE_KEEP=1 leaves the files, to time the command itself on them
+        if std::env::var_os("CAAREA_MEASURE_KEEP").is_some() {
+            eprintln!("MEASURE kept: {}", csv.display());
+            return;
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }
