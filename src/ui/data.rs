@@ -933,7 +933,7 @@ fn process_table_of(timeline: &Path, print: &crate::state::Print, fits: &dyn Fn(
         return (None, notes);
     }
     match state::adopt_table(timeline, "procs", &old, print) {
-        Ok(true) => notes.push(format!("{} is now the `procs` part of {}: the file of before is removed", old.display(), state::home_of(timeline).display())),
+        Ok(true) => notes.push(format!("{} is now the `procs` part of {}: the file of before is removed", old.display(), state::tables_place(timeline))),
         Ok(false) => {}
         // a folder that cannot be written (evidence mounted read-only): the old file serves
         Err(e) if e.to_string().contains(state::E_WRITE) => {}
@@ -975,7 +975,7 @@ fn adopt_old_findings(t: &Timeline, timeline: &Path, print: &crate::state::Print
         return Some(format!("[{}] {} holds the findings of another content of the timeline (an older run left it): it is left where it is. Remove it, or write the timeline again with --hunt", state::W_STALE, old.display()));
     }
     match state::adopt_table(timeline, "hunt", &old, print) {
-        Ok(true) => Some(format!("{} is now the `hunt` part of {}: the file of before is removed", old.display(), state::home_of(timeline).display())),
+        Ok(true) => Some(format!("{} is now the `hunt` part of {}: the file of before is removed", old.display(), state::tables_place(timeline))),
         Ok(false) => None,
         Err(e) if e.to_string().contains(state::E_WRITE) => None,
         Err(e) => Some(e.to_string()),
@@ -2130,8 +2130,12 @@ mod tests {
         let t = Timeline::read(&p3).unwrap();
         assert!(!t.hosts[0].guessed);
         assert_eq!(files_of(&host), ["t.csv"]);
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d3.join("case.agentc00pr")).unwrap()).unwrap();
-        assert_eq!(v["timelines"]["processed/WS01/caarea/t.csv"]["caarea"]["procs"]["count"], 4);
+        // (a table is not what the file of the case is for: it is in the cache of the case)
+        assert!(!d3.join("case.agentc00pr").exists());
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d3.join("cache").join("caarea").join("processed").join("WS01").join("caarea").join("t.csv.json")).unwrap()).unwrap();
+        assert_eq!(v["procs"]["count"], 4);
+        let again = Timeline::read(&p3).unwrap();
+        assert!(!again.hosts[0].guessed && again.notes.is_empty(), "read from the cache the next time: {:?}", again.notes);
         for d in [dir, d2, d3] {
             let _ = std::fs::remove_dir_all(&d);
         }

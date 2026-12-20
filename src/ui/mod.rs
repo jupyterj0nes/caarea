@@ -4397,13 +4397,16 @@ mod tests {
         }
         drop(w);
         assert_eq!(names(&host), ["acme.csv"], "next to the timeline: exactly the CSV");
-        assert_eq!(names(&d3), ["case.agentc00pr", "case.json", "processed"]);
+        assert_eq!(names(&d3), ["cache", "case.agentc00pr", "case.json", "processed"]);
         assert_eq!(std::fs::read_to_string(d3.join("case.json")).unwrap(), r#"{"name": "acme"}"#, "case.json is never written");
         let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d3.join("case.agentc00pr")).unwrap()).unwrap();
         let ours = &kept["timelines"]["processed/WS01/caarea/acme.csv"]["caarea"];
         assert_eq!(ours["window"]["view"], "hunt");
         assert_eq!(ours["window"]["filters"], serde_json::json!(["contains=process:whoami"]));
-        assert_eq!(ours["procs"]["count"], 30);
+        assert!(ours.get("procs").is_none(), "the process table is not in the file of the case");
+        let cached: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d3.join("cache").join("caarea").join("processed").join("WS01").join("caarea").join("acme.csv.json")).unwrap()).unwrap();
+        assert_eq!(cached["procs"]["count"], 30);
+        assert!(std::fs::metadata(d3.join("case.agentc00pr")).unwrap().len() < 2000, "what is remembered is small");
         assert_eq!(ours["evidence"][0]["path"], "/ev/a.E01");
         assert_eq!(kept["timelines"]["processed/WS01/masstin/logons.csv"], serde_json::json!({"masstin": {"views": [1]}}));
         // a timeline alone inside a case (no case of caarea's): the CSV, and nothing made for it
@@ -4580,6 +4583,33 @@ mod tests {
         assert!(errors.is_empty() && t.notes.is_empty(), "{:?} {:?}", errors, t.notes);
         assert!(!t.hosts[0].guessed);
         eprintln!("MEASURE timeline read with its process table: {:.0} ms · peak memory {:.0} MB", ms(began), peak_memory_mb());
+        // the same timeline inside a case of agentc00pr: what goes into the one file of the
+        // case, and what into its cache
+        let case = d.join("case");
+        let host = case.join("processed").join("WS01").join("caarea");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(case.join("case.json"), "{}").unwrap();
+        let inside = host.join("big.csv");
+        std::fs::hard_link(&csv, &inside).unwrap();
+        let record = state::table_record(&print, &inside, crate::hunt::tree::PROCESS_TABLE_HEADER, &lines).unwrap();
+        let began = std::time::Instant::now();
+        state::set(&inside, "procs", record).unwrap();
+        let wrote = ms(began);
+        let mut c = Case::new(&host.join("big.caarea"));
+        c.evidence.push(case::Evidence::new("/ev/WS01.E01", false));
+        c.other.insert("window".into(), serde_json::json!({"view": "processes", "host": "WS01", "filters": ["contains=command:-enc", "not-contains=host:SRV01"]}));
+        c.save().unwrap();
+        let began = std::time::Instant::now();
+        state::set(&inside, "window", serde_json::json!({"view": "timeline", "host": "WS01", "filters": []})).unwrap();
+        let key = ms(began);
+        let whole = std::fs::metadata(case.join("case.agentc00pr")).unwrap().len();
+        let object = serde_json::to_string_pretty(&serde_json::Value::Object(state::read_at(&state::home_of(&inside)).unwrap().unwrap())).unwrap().len();
+        let cache = std::fs::metadata(state::cache_path(&inside).unwrap()).unwrap().len();
+        eprintln!("MEASURE inside a case: caarea's object in case.agentc00pr {} bytes (the file {} bytes) · the cache file {:.1} MB · table written in {:.0} ms · a key written into the case file in {:.1} ms", object, whole, cache as f64 / 1048576.0, wrote, key);
+        let began = std::time::Instant::now();
+        let object = state::read_all(&inside).unwrap().unwrap();
+        let text = state::table_for(&object, "procs", &print).unwrap().unwrap();
+        eprintln!("MEASURE inside a case: process table read from the cache and unpacked: {:.0} ms ({} lines)", ms(began), text.lines().count() - 1);
         // CAAREA_MEASURE_KEEP=1 leaves the files, to time the command itself on them
         if std::env::var_os("CAAREA_MEASURE_KEEP").is_some() {
             eprintln!("MEASURE kept: {}", csv.display());

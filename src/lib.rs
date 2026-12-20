@@ -1,4 +1,5 @@
 pub mod carve;
+pub mod casefile;
 mod cli;
 pub mod hunt;
 pub mod ingest;
@@ -352,6 +353,26 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     // What is kept of a timeline, with no evidence read: where, what, and one part of it out.
     if let Some(csv) = matches.get_one::<String>("state") {
+        if let Some(add) = matches.get_one::<String>("state_add") {
+            // (hidden: the tests of the file routine, several processes at once)
+            let parts: Vec<&str> = add.splitn(3, ':').collect();
+            let (tool, key, times) = match parts.as_slice() {
+                [tool, key, times] => (*tool, *key, times.parse::<u64>().map_err(|_| format!("--state-add '{}': TIMES is not a number", add))?),
+                _ => return Err(format!("--state-add '{}' is not TOOL:KEY:TIMES", add).into()),
+            };
+            let mut busy = 0u64;
+            for _ in 0..times {
+                // a file held for five seconds is said and tried again: the count is of writings made
+                while let Err(e) = state::add_one(Path::new(csv), tool, key) {
+                    if !e.to_string().contains(state::E_BUSY) {
+                        return Err(e.into());
+                    }
+                    busy += 1;
+                }
+            }
+            println!("{} writings made, {} waits that ended busy", times, busy);
+            return Ok(());
+        }
         return state_command(Path::new(csv), matches.get_one::<String>("state_part").map(|s| s.as_str()), matches.get_one::<String>("state_output").map(|s| s.as_str()), matches.get_flag("overwrite"));
     }
     if matches.get_many::<String>("ui_timeline").is_some() && !matches.get_flag("ui") {
@@ -738,7 +759,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let timeline_path = Path::new(output);
     let process_lines = process_tree.then(|| hunt::tree::process_table(&sorted_timeline));
     let finding_lines = findings.as_deref().map(hunt::findings_lines);
-    let mut kept_in = state::home_of(timeline_path);
+    let kept_in = state::tables_place(timeline_path);
     if process_lines.is_some() || finding_lines.is_some() {
         let _t = Phase::start("keep the tables with the timeline");
         let print = state::Print::of_file(timeline_path)?;
@@ -750,7 +771,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             Some(lines) => Some(state::table_record(&print, timeline_path, hunt::FINDINGS_HEADER, lines)?),
             None => None,
         };
-        kept_in = state::change(timeline_path, &|m| {
+        state::change(timeline_path, &|m| {
             for (key, record) in [("procs", &procs), ("hunt", &found)] {
                 match record {
                     Some(r) => m.insert(key.to_string(), r.clone()),
@@ -762,7 +783,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // the files of before, now inside the one file
         for (key, old) in &old_tables {
             match std::fs::remove_file(old) {
-                Ok(()) => log_message(silent, &format!("🧹 {} was written by an older caarea: its table is now the `{}` part of {}, and the file is removed", old.display(), key, kept_in.display())),
+                Ok(()) => log_message(silent, &format!("🧹 {} was written by an older caarea: its table is now the `{}` part of {}, and the file is removed", old.display(), key, kept_in)),
                 Err(e) => log_message(silent, &format!("⚠️ [{}] {} could not be removed ({}): it is of a run before and nothing reads it", state::E_ADOPT, old.display(), e)),
             }
         }
@@ -771,7 +792,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
 
     if let Some(lines) = &process_lines {
-        log_message(silent, &format!("🌳 Process table: {} processes kept in: {} (part `procs`)", lines.len(), kept_in.display()));
+        log_message(silent, &format!("🌳 Process table: {} processes kept in: {} (part `procs`)", lines.len(), kept_in));
         if let Some(path) = &procs_csv {
             hunt::tree::export_process_table(lines, path)?;
             log_message(silent, &format!("🌳 Process table also written as CSV to: {}", path));
@@ -782,19 +803,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if let Some(path) = &hunt_csv {
             hunt::export_findings(&findings, path)?;
         }
-        let hunt_output = hunt_csv.clone().unwrap_or_else(|| format!("{} (part `hunt`; as a CSV with --hunt-output, or later with --state {} --state-part hunt --state-output FILE)", kept_in.display(), output));
+        let hunt_output = hunt_csv.clone().unwrap_or_else(|| format!("{} (part `hunt`; as a CSV with --hunt-output, or later with --state {} --state-part hunt --state-output FILE)", kept_in, output));
         let judged = row_tails.iter().filter(|t| !t.is_empty()).count();
         let significant = row_tails.iter().filter(|t| t.hunt == hunt::HUNT_SIGNIFICANT).count();
         let candidate = row_tails.iter().filter(|t| t.hunt == hunt::HUNT_CANDIDATE).count();
         log_message(silent, &format!("🔎 Hunt: {} findings saved to: {} ({} timeline rows judged: {} significant, {} candidate)", findings.len(), hunt_output, judged, significant, candidate));
         let rules: Vec<serde_json::Value> = hunt::summary(&findings).into_iter().map(|(rule, n)| serde_json::json!({"rule": rule, "n": n})).collect();
-        progress::emit("hunt", serde_json::json!({"findings": findings.len(), "judged": judged, "significant": significant, "candidate": candidate, "rules": rules, "output": hunt_csv.clone().unwrap_or_else(|| kept_in.file.to_string_lossy().to_string())}));
+        progress::emit("hunt", serde_json::json!({"findings": findings.len(), "judged": judged, "significant": significant, "candidate": candidate, "rules": rules, "output": hunt_csv.clone().unwrap_or_else(|| kept_in.clone())}));
         for (rule, n) in hunt::summary(&findings) {
             log_message(silent, &format!("   {:<28} {}", rule, n));
         }
         if !top_lines.is_empty() && !silent {
             println!();
-            println!("   The rows that deserve reading first (every hit, one per line, in {}):", hunt_csv.clone().unwrap_or_else(|| format!("the `hunt` part of {}", kept_in.display())));
+            println!("   The rows that deserve reading first (every hit, one per line, in {}):", hunt_csv.clone().unwrap_or_else(|| format!("the `hunt` part of {}", kept_in)));
             println!();
             for line in &top_lines {
                 println!("{}", line);

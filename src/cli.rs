@@ -136,6 +136,14 @@ pub fn build_cli() -> Command {
                 .help("Say where caarea keeps what it remembers of this timeline and what that holds, one line a part, and exit. No evidence is read and nothing is changed. The first line says which of two places is used and why. Outside a case of agentc00pr: BASE.caarea next to the timeline, BASE being NAME without a .caarea at its end (WS01.caarea.csv -> WS01.caarea). Inside one (the nearest folder above the timeline that holds a case.json is the case): the one file of the case, CASE/case.agentc00pr, under timelines[\"<path of the CSV from the case folder>\"].caarea, and nothing next to the timeline. A BASE.caarea or a NAME.agentc00pr an older version left next to the timeline is read where it is and moved there, checked and removed, the next time caarea writes. Its parts: the case made in the window (caarea_case, name, created, settings, evidence, last_run), window (view, host and filters the window was left on), agentc00pr (the case it was taken to), procs (the process table of --process-tree) and hunt (the findings of --hunt). Example: caarea --state WS01.csv. Exit code 1 when that file is there and cannot be read (E-STATE-01) or belongs to another timeline (E-STATE-07)"),
         )
         .arg(
+            Arg::new("state_add")
+                .long("state-add")
+                .value_name("TOOL:KEY:TIMES")
+                .requires("state")
+                .hide(true)
+                .help("For the tests of the file routine: add one, TIMES times, to the number KEY of the object of TOOL kept for the timeline of --state, each addition a writing of its own (read, change, write under the lock). With several processes doing it at once, the number at the end is the sum of all of them: no writing is lost. Prints how many writings it made"),
+        )
+        .arg(
             Arg::new("state_part")
                 .long("state-part")
                 .value_name("NAME")
