@@ -2,6 +2,12 @@
 
 ## v0.5.0 (2026-12-14)
 
+### The window: the rows by the keyboard, an encoded command decoded
+
+- The arrows, or `J` and `K`, select the row below and the row above; `Shift+N` goes to the flagged row before, as `N` goes to the next.
+- Under a command line that carries `-EncodedCommand`, the side panel shows the script decoded, with its own copy button.
+- Choosing a host with no process start no longer closes the window, and "Go to the worst" reaches its row with a host chosen (from the review).
+
 ### Linux: everything else the host is told to run, and processes that dumped core
 
 - **`at` jobs** (`/var/spool/at`, `/var/spool/cron/atjobs`): the command queued and the uid, at the time the job is to run (the file name carries it).

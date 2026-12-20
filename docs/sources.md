@@ -2,7 +2,7 @@
 
 [← README](../README.md)
 
-Every source below lands in the same fifteen-column CSV ([the format](csv-format.md)). Windows and Linux evidence can sit in the same run: a KAPE zip from the file server and a UAC tarball from the web server end up in one timeline, sorted together, each row stamped with its host.
+Every source below lands in the same nineteen-column CSV ([the format](csv-format.md)). Windows and Linux evidence can sit in the same run: a KAPE zip from the file server and a UAC tarball from the web server end up in one timeline, sorted together, each row stamped with its host.
 
 ## Windows
 
@@ -27,7 +27,7 @@ Every source below lands in the same fifteen-column CSV ([the format](csv-format
 | WER `Report.wer` | crashed program, module, exception, PID | `ReportArchive` and `ReportQueue` |
 | Defender `MPLog-*.log`, `MPDetection-*.log` | processes the engine scanned on behalf of (with PID), the process each behaviour-monitoring report names (image and PID), detections | a behaviour-monitoring row is dated by the block's own `ProcessCreationTime`, when the process started; the report's name, signature and its own time (host clock) are in the command line |
 | PCA `PcaAppLaunchDic.txt`, `PcaGeneralDb*.txt` (Windows 11) | program launches with time, exit code | |
-| SRUM `SRUDB.dat` | per application and user: runs with start and duration (app timeline, Windows 10 1709+ clients), CPU time and bytes read / written per hour, network bytes per hour (data usage and the newer SDP tables), network connectivity spans; up to 60 days back | pure-Rust ESE reader, dirty databases read as far as their pages allow |
+| SRUM `SRUDB.dat` | per application and user: runs with start and duration (app timeline, Windows 10 1709+ clients), CPU time and bytes read / written per hour, network bytes per hour (data usage); up to 60 days back. Not read: network connectivity, energy, push notifications and the SDP tables | pure-Rust ESE reader, dirty databases read as far as their pages allow |
 | Jump Lists (`*.automaticDestinations-ms`, `*.customDestinations-ms`) and `Recent\*.lnk` | which application opened which target and when, access counts, command-line arguments, origin machine | shortcut rows take the shortcut's own file time; well-known AppIDs are named |
 | Windows Timeline `ActivitiesCache.db` | applications opened (with the document or URI) and the seconds each one held the focus, per account, about 30 days back; rows still queued in `ActivityOperation` included | SQLite read from a scratch copy with its write-ahead log, the evidence is never written |
 | WMI repository `OBJECTS.DATA` | permanent event subscriptions: `CommandLineEventConsumer`, `ActiveScriptEventConsumer`, `__EventFilter`, bindings; instances found by class name in the raw pages, so deleted ones still in page slack come back | row time is the stamp on the instance record (the WMI service start preceding the write, so a lower bound), the file time when the record header cannot be located |

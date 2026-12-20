@@ -1743,9 +1743,32 @@ impl App {
                 actions.extend(self.story.chapters[next].open());
             }
             if ctx.input(|i| i.key_pressed(egui::Key::N)) {
-                // the next row the hunt flagged, after the one selected
-                let from = self.selected.and_then(|s| self.shown.iter().position(|&r| r == s)).map(|p| p + 1).unwrap_or(0);
-                if let Some(&row) = self.shown.iter().skip(from).find(|&&r| self.t.rows[r].flagged()) {
+                // the next row the hunt flagged, after the one selected; with Shift, the one before
+                let at = self.selected.and_then(|s| self.shown.iter().position(|&r| r == s));
+                let found = if ctx.input(|i| i.modifiers.shift) {
+                    let until = at.unwrap_or(self.shown.len());
+                    self.shown[..until].iter().rev().find(|&&r| self.t.rows[r].flagged())
+                } else {
+                    self.shown.iter().skip(at.map(|p| p + 1).unwrap_or(0)).find(|&&r| self.t.rows[r].flagged())
+                };
+                if let Some(&row) = found {
+                    actions.push(Action::Select(row));
+                    actions.push(Action::ScrollTo(row));
+                }
+            }
+            if self.view == View::Timeline && !self.shown.is_empty() {
+                // the row below and the row above the one selected: the arrows, or J and K
+                let down = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::J));
+                let up = ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::K));
+                if down || up {
+                    let at = self.selected.and_then(|s| self.shown.iter().position(|&r| r == s));
+                    let to = match (at, down) {
+                        (Some(p), true) => (p + 1).min(self.shown.len() - 1),
+                        (Some(p), false) => p.saturating_sub(1),
+                        (None, true) => 0,
+                        (None, false) => self.shown.len() - 1,
+                    };
+                    let row = self.shown[to];
                     actions.push(Action::Select(row));
                     actions.push(Action::ScrollTo(row));
                 }
@@ -2398,7 +2421,7 @@ impl App {
                     ui.add(egui::Label::new(egui::RichText::new("Click a row, a dot of the tracks or a process to read it whole here.").color(theme::DIM)).wrap());
                 });
                 ui.add_space(18.0);
-                for (key, what) in [("N", "the next row the hunt flagged"), ("C", "the next chapter of the story"), ("Right click", "ask about a cell, mark the row"), ("Drag", "on the tracks: keep a span of time"), ("Esc", "let go of the row, then the filters")] {
+                for (key, what) in [("N", "next flagged row; Shift: previous"), ("J K", "the row below, the row above"), ("C", "the next chapter of the story"), ("Right click", "ask about a cell, mark the row"), ("Drag", "on the tracks: keep a span of time"), ("Esc", "let go of the row, then the filters")] {
                     ui.horizontal(|ui| {
                         ui.add_space(10.0);
                         keycap(ui, key);
@@ -2462,6 +2485,23 @@ impl App {
                         ui.add(egui::Label::new(egui::RichText::new(shown).font(theme::mono(12.0)).color(theme::WOOL)).wrap());
                     });
                     ui.add_space(8.0);
+                    // what an encoded PowerShell command runs, decoded
+                    if let Some(script) = crate::hunt::command::decoded(&r.cmd) {
+                        ui.horizontal(|ui| {
+                            ui.label(caption("DECODED (-EncodedCommand)"));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(egui::Button::new(egui::RichText::new("copy").font(theme::sans(11.0)).color(theme::DIM)).frame(false)).on_hover_text("Copy the decoded script").clicked() {
+                                    actions.push(Action::Copy(script.clone()));
+                                }
+                            });
+                        });
+                        egui::Frame::new().fill(theme::INK_DEEP).stroke(Stroke::new(1.0, theme::BROOM)).corner_radius(8).inner_margin(egui::Margin::symmetric(11, 9)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let shown: String = script.chars().take(2400).collect();
+                            ui.add(egui::Label::new(egui::RichText::new(shown).font(theme::mono(12.0)).color(theme::WOOL)).wrap());
+                        });
+                        ui.add_space(8.0);
+                    }
                 }
                 let field = |ui: &mut egui::Ui, name: &str, value: &str, color: Color32| {
                     if value.is_empty() {
@@ -3132,6 +3172,27 @@ mod tests {
         w.settle();
         assert!(w.app.message.as_ref().is_some_and(|(text, _, _)| text.ends_with("rows in that span")), "{:?}", w.app.message);
         assert_eq!(w.app.shown.first(), Some(&60));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_arrows_and_j_k_walk_the_rows_shown() {
+        let d = dir("keys");
+        let file = timeline(&d, "t.csv", 300, "\n");
+        let mut w = Win::open(StartOptions { timelines: vec![file], ..Default::default() });
+        w.settle();
+        let shown = w.app.shown.clone();
+        assert!(shown.len() > 3);
+        w.key(egui::Key::ArrowDown);
+        assert_eq!(w.app.selected, Some(shown[0]), "with no row selected, down is the first");
+        w.key(egui::Key::J);
+        w.key(egui::Key::ArrowDown);
+        assert_eq!(w.app.selected, Some(shown[2]));
+        w.key(egui::Key::K);
+        assert_eq!(w.app.selected, Some(shown[1]));
+        w.key(egui::Key::ArrowUp);
+        w.key(egui::Key::ArrowUp);
+        assert_eq!(w.app.selected, Some(shown[0]), "it stops at the first");
         let _ = std::fs::remove_dir_all(&d);
     }
 
