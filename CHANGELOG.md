@@ -2,6 +2,37 @@
 
 ## v0.5.0 (2026-12-14)
 
+### A review of the whole code: what it found and what was fixed
+
+Every part of the code was read against the formats it parses and against evidence written to break it. Fixed, each with a test:
+
+**Evidence that writes outside the staging folder.** A file name inside a disk image was joined to the staging folder as it came. An NTFS index holds whatever was written to it, so an entry of `Windows\System32\Tasks` called `..\..\x` or `/home/u/.zshenv` was written wherever it said. Names with a separator, a drive or `..` are now skipped, in NTFS, ext4 and XFS; a mount point of `/etc/fstab` with `..` in it is not a mount point.
+
+**Evidence that stops the run.** A Prefetch file whose compressed stream declares a match of 4 GB (memory), a QCOW2 header whose backing-file offset wraps (panic), a collector archive that declares a size of 2^62 (memory), a damaged `PcaGeneralDb` line (panic), and a long file name in Cyrillic or Chinese under `--hunt` (panic in the clean reference's masking).
+
+**Rows that were lost.**
+- The registry hives of a profile whose name holds `.log` (`j.logan_NTUSER.DAT`) were taken for transaction logs and skipped.
+- An `audit.log` written with `name_format` (every line starts `node=<host>`) gave no rows, parsed or carved.
+- A `.zsh_history` without `EXTENDED_HISTORY` (the default of zsh) gave no rows; one with it lost every line of a command after the first, and every command with a non-ASCII character.
+- `@reboot` and `@daily` lines of `/etc/crontab` and `/etc/cron.d`.
+- sudo lines with `GROUP=`, `TSID=` or `ENV=` between `USER=` and `COMMAND=`.
+- The command history of vim on a host in English; the stamps of a tcsh history, which came out as commands.
+
+**Rows that said the wrong thing.**
+- `ExecStart=/usr/bin/env X=1 /tmp/evil --c2=1.2.3.4` was cut at the second `=`.
+- The `COMMAND=` of sudo in the journal was cut at the first ` ; ` or `]` of the command itself.
+- A sudo that was **refused** (not in sudoers, command not allowed, wrong password) looked like one that ran: it now starts `[sudo refused: <why>]`.
+- A scheduled task with several actions kept only the last: the row is named after the first and its command line carries all of them.
+- Every Office TrustRecord took the time of its key and was called "Macro Execution Enabled". Each now takes its own time, and says whether content was enabled or the document was only opened for editing.
+- A SHA-1 from Syscache that begins with zeros lost them; the one from Amcache kept the `0000` in front of it.
+
+**The hunt.**
+- A program under `C:\Program Files (x86)\` lost its name (cut at ` (`), so 32-bit Office, Edge and Acrobat starting a shell fired no rule.
+- Command-line rules: `-window hidden` and every other prefix of `-WindowStyle`; `net user /add name`; a service whose image is `%SystemRoot%\System32\cmd.exe` or under `SysWOW64`; `-DisableRealtimeMonitoring:$true`, `net stop windefend`; `sh -c "$(curl …)"`, `curl … | sudo -E bash -`. No longer fired by `reg save` of a subkey of `HKLM\SYSTEM`, nor by a line appended to a log with `>>`.
+- The built-in clean reference of Linux lost the rows that were specific to the host it was measured on.
+
+**The window.** Choosing a host with no process start after looking at the tree of another closed the window; "Go to the worst" did not reach its row when a host was chosen.
+
 ### The window: a double click, evidence dropped on it, a case, the timeline
 
 A timeline was read in a spreadsheet, and built on the command line. caarea now has a window, as masstin and faramir do (egui; part of the default build, `--no-default-features` leaves it out). A double click opens it; from a shell caarea is still the command line, and `caarea --ui` opens the window.

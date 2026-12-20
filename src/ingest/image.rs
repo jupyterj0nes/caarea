@@ -88,6 +88,14 @@ pub fn is_image_entry_name(name: &str) -> bool {
 }
 
 /// The first segment of an image set, by its name alone.
+/// Whether a name read from a file system inside the evidence can be joined to the staging
+/// folder and stay in it. An NTFS index holds whatever UTF-16 was written to it: a name
+/// with a separator, a drive or `..` in it (`..\..\x`, `/home/u/.zshenv`) would be written
+/// wherever it says, with the content the image chose.
+pub(crate) fn name_stays_inside(name: &str) -> bool {
+    !(name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']))
+}
+
 fn is_supported_image_name(path: &Path) -> bool {
     let filename = match path.file_name() {
         Some(n) => n.to_string_lossy().to_lowercase(),
@@ -691,6 +699,9 @@ fn dump_tree_matching<R: Read + Seek>(
     while let Some(Ok(entry)) = entries.next(reader) {
         if let Some(Ok(key)) = entry.key() {
             let name = key.name().to_string_lossy().to_string();
+            if !name_stays_inside(&name) {
+                continue;
+            }
             if name == "." || name == ".." || name.starts_with('$') {
                 continue;
             }
@@ -736,6 +747,9 @@ fn dump_user_files<R: Read + Seek>(
     while let Some(Ok(entry)) = entries.next(reader) {
         if let Some(Ok(key)) = entry.key() {
             let name = key.name().to_string_lossy().to_string();
+            if !name_stays_inside(&name) {
+                continue;
+            }
             if name != "." && name != ".." && !name.starts_with('$') && key.is_directory() {
                 user_dirs.push((name, entry.file_reference()));
             }
@@ -806,6 +820,9 @@ fn dump_files_matching<R: Read + Seek>(
     while let Some(Ok(entry)) = entries.next(reader) {
         if let Some(Ok(key)) = entry.key() {
             let name = key.name().to_string_lossy().to_string();
+            if !name_stays_inside(&name) {
+                continue;
+            }
             if !key.is_directory() && name.to_lowercase().ends_with(ext_suffix) {
                 dump_one(ntfs, entry.file_reference(), reader, &dest.join(&name), &format!("{}/{}", shown, name), hive, st);
             }
@@ -827,6 +844,9 @@ fn dump_registry_config_files<R: Read + Seek>(ntfs: &ntfs::Ntfs, dir: &ntfs::Ntf
     while let Some(Ok(entry)) = entries.next(reader) {
         if let Some(Ok(key)) = entry.key() {
             let name = key.name().to_string_lossy().to_string();
+            if !name_stays_inside(&name) {
+                continue;
+            }
             let upper = name.to_uppercase();
 
             let matches = target_stems.iter().any(|&stem| {
@@ -856,6 +876,9 @@ fn dump_user_hives<R: Read + Seek>(ntfs: &ntfs::Ntfs, users_dir: &ntfs::NtfsFile
     while let Some(Ok(entry)) = entries.next(reader) {
         if let Some(Ok(key)) = entry.key() {
             let name = key.name().to_string_lossy().to_string();
+            if !name_stays_inside(&name) {
+                continue;
+            }
             if name != "." && name != ".." && !name.starts_with('$') && key.is_directory() {
                 user_dirs.push((name, entry.file_reference()));
             }
@@ -886,6 +909,9 @@ fn dump_named_hives<R: Read + Seek>(ntfs: &ntfs::Ntfs, dir: &ntfs::NtfsFile, rea
     while let Some(Ok(entry)) = entries.next(reader) {
         if let Some(Ok(key)) = entry.key() {
             let fname = key.name().to_string_lossy().to_string();
+            if !name_stays_inside(&fname) {
+                continue;
+            }
             if !key.is_directory() && fname.to_uppercase().starts_with(prefix) {
                 let out_name = format!("{}_{}", username, fname);
                 dump_one(ntfs, entry.file_reference(), reader, &dest.join(&out_name), &format!("Users/{}", out_name), true, st);
@@ -1394,5 +1420,24 @@ mod tests {
         assert!(VOLUME_TREES.iter().any(|(p, _, pred)| p.ends_with(&["Programs", "StartUp"]) && pred("x.lnk")));
         // every name kept is one the parsers read
         assert!(crate::parsers::windows::wer::is_report("Report.wer") && crate::parsers::windows::jumplists::is_lnk("x.lnk"));
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::name_stays_inside;
+
+    #[test]
+    fn a_name_from_an_image_cannot_leave_the_staging_folder() {
+        for bad in ["..", ".", "", "../../x", r"..\..\Startup\x.bat", "/home/u/.zshenv", "C:evil", "a\0b"] {
+            assert!(!name_stays_inside(bad), "{bad:?}");
+            if !bad.is_empty() && !bad.contains('\0') {
+                let joined = std::path::Path::new("/stage").join(bad);
+                let _ = joined; // what the check keeps from being built
+            }
+        }
+        for good in ["Security.evtx", "NTUSER.DAT", "j.logan", "Update Task {GUID}", "CALC.EXE-77FDF17F.pf"] {
+            assert!(name_stays_inside(good), "{good:?}");
+        }
     }
 }

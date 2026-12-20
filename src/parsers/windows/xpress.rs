@@ -179,6 +179,9 @@ pub fn decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>, String> 
                 return Err(format!("match offset {} beyond the {} bytes produced", offset, out.len()));
             }
             let start = out.len() - offset;
+            // a match never needs to write past what the stream said it holds: a length
+            // field of a damaged or crafted file (up to 4 GB) is cut to what is left
+            let length = length.min(expected_len.saturating_sub(out.len()));
             for i in 0..length {
                 let b = out[start + i];
                 out.push(b);

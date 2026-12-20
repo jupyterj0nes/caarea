@@ -85,7 +85,7 @@ pub fn parse_syslog_file(file_path: &Path, default_computer: &str, tz: &HostTime
     };
 
     // "  ansible : TTY=unknown ; PWD=/home/ansible ; USER=root ; COMMAND=/bin/sed ..."
-    let sudo_re = match Regex::new(r"^\s*(?P<user>\S+)\s*:\s*(?:.*?;\s*)?USER=(?P<target>\S+)\s*;\s*COMMAND=(?P<cmd>.*)$") {
+    let sudo_re = match Regex::new(r"^\s*(?P<user>\S+)\s*:\s*(?:.*?;\s*)?USER=(?P<target>\S+)\s*;\s*(?:.*?;\s*)?COMMAND=(?P<cmd>.*)$") {
         Ok(r) => r,
         Err(_) => return events,
     };
@@ -127,7 +127,10 @@ pub fn parse_syslog_file(file_path: &Path, default_computer: &str, tz: &HostTime
                     "linux:syslog:sudo",
                     c["user"].trim().to_string(),
                     c["target"].trim().to_string(),
-                    c["cmd"].trim().to_string(),
+                    match sudo_refusal(msg) {
+                        Some(why) => format!("[sudo refused: {}] {}", why, c["cmd"].trim()),
+                        None => c["cmd"].trim().to_string(),
+                    },
                     "sudo",
                 ),
                 None => continue,
@@ -170,6 +173,23 @@ pub fn parse_syslog_file(file_path: &Path, default_computer: &str, tz: &HostTime
     }
 
     events
+}
+
+/// Why sudo did not run the command it logs, when it did not: the line of a refusal has
+/// the same `COMMAND=` as the line of a run, and only these words in front tell them apart.
+pub fn sudo_refusal(msg: &str) -> Option<&'static str> {
+    let head = msg.split("COMMAND=").next().unwrap_or(msg);
+    if head.contains("command not allowed") {
+        Some("command not allowed")
+    } else if head.contains("NOT in sudoers") {
+        Some("user not in sudoers")
+    } else if head.contains("incorrect password") {
+        Some("wrong password")
+    } else if head.contains("a password is required") {
+        Some("a password is required")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

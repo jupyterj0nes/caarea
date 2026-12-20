@@ -189,8 +189,8 @@ fn parse_header(file: &mut File, file_len: u64) -> Result<Header, String> {
         at += len.div_ceil(8) * 8;
     }
     let backing = if backing_offset != 0 && backing_len != 0 {
-        let (a, b) = (backing_offset as usize, (backing_offset + backing_len) as usize);
-        if backing_len > 1023 || b > first.len() {
+        let (a, b) = (backing_offset as usize, backing_offset.saturating_add(backing_len) as usize);
+        if backing_len > 1023 || b > first.len() || a > b {
             return Err("QCOW2 header: the backing file's name lies outside the first cluster".to_string());
         }
         Some(String::from_utf8_lossy(&first[a..b]).to_string())

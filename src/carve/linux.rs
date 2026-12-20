@@ -81,8 +81,9 @@ impl TextCarve {
     fn scan(&mut self, base: u64, block: &[u8]) {
         // audit: " msg=audit(" preceded on the same line by "type=<WORD>"
         for pos in memchr::memmem::find_iter(block, AUDIT_NEEDLE) {
-            let line_start = run_start(block, pos, 64);
-            if !block[line_start..].starts_with(b"type=") {
+            // `name_format` in auditd.conf puts `node=<host> ` in front of every line
+            let line_start = run_start(block, pos, 320);
+            if !block[line_start..].starts_with(b"type=") && !block[line_start..].starts_with(b"node=") {
                 continue;
             }
             let Some(line) = line_at(block, line_start) else { continue };

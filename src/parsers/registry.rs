@@ -69,11 +69,27 @@ pub fn is_system_hive_name(path: &Path) -> bool {
     name == "SYSTEM" || name.ends_with("_SYSTEM") || name.ends_with("-SYSTEM")
 }
 
+/// One value of Office's `TrustRecords`: the FILETIME at which the document was trusted
+/// (its first eight bytes) and what the user allowed. The last four bytes are `FF FF FF 7F`
+/// when "Enable Content" was pressed, which is what lets macros run; anything else is a
+/// document taken out of Protected View for editing.
+fn trust_record(data: &[u8]) -> (Option<u64>, &'static str) {
+    let time = data.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).filter(|&t| t != 0);
+    let what = match data.len().checked_sub(4).and_then(|at| data.get(at..)) {
+        Some([0xFF, 0xFF, 0xFF, 0x7F]) => "Trusted Document / Macro Execution Enabled",
+        Some(_) => "Trusted Document / Editing Enabled (content not enabled)",
+        None => "Trusted Document",
+    };
+    (time, what)
+}
+
 /// A transaction log or a saved copy of a hive (`SYSTEM.LOG1`, `NTUSER.DAT.LOG2`, `.SAV`): it
 /// starts with `regf` as a hive does, and belongs with its hive, which replays it.
 pub fn is_transaction_log_name(name: &str) -> bool {
     let n = name.to_uppercase();
-    n.contains(".LOG") || n.ends_with(".LOG1") || n.ends_with(".LOG2") || n.ends_with(".SAV")
+    // by its ending, not by `.LOG` anywhere: the hive of a profile called `j.logan` is
+    // staged as `j.logan_NTUSER.DAT`
+    n.ends_with(".LOG") || n.ends_with(".LOG1") || n.ends_with(".LOG2") || n.ends_with(".SAV")
 }
 
 /// The names a hive goes by: `SYSTEM`, `SOFTWARE`, `NTUSER.DAT`, anything `.HVE`.
@@ -667,12 +683,18 @@ pub fn parse_registry_file_with_defaults(
         let mut action_prog = String::new();
 
         if let Some(tasks::Actions::Decoded { actions, .. }) = &task.actions {
+            // a task can hold several actions: the row is named after the first program and
+            // its command line carries every one, in the order the task runs them
+            let mut every: Vec<String> = Vec::new();
             for action in actions {
                 if let tasks::Action::Exec { command, arguments, .. } = action {
-                    action_prog = command.clone();
-                    action_cmd = format!("{} {}", command, arguments);
+                    if action_prog.is_empty() {
+                        action_prog = command.clone();
+                    }
+                    every.push(format!("{} {}", command, arguments).trim().to_string());
                 }
             }
+            action_cmd = every.join(" ; ");
         }
 
         if let Some(dyn_info) = task.dynamic {
@@ -796,7 +818,8 @@ pub fn parse_registry_file_with_defaults(
                     .or_else(|| entry.get("FilePaths"))
                     .unwrap_or(&entry.key);
 
-                let sha1_str = entry.get("SHA1").or_else(|| entry.get("FileId")).unwrap_or("N/A");
+                let sha1_owned = entry.get("SHA1").or_else(|| entry.get("FileId")).map(crate::parsers::syscache::file_id_sha1);
+                let sha1_str = sha1_owned.as_deref().unwrap_or("N/A");
 
                 events.push(Event {
                     source_file: String::new(),
@@ -829,12 +852,19 @@ pub fn parse_registry_file_with_defaults(
                             ver_key.name, app_key.name
                         );
                         if let Ok(Some(tr_key)) = hive.open(&tr_path) {
-                            if let Some(timestamp) = filetime_to_iso(tr_key.last_written) {
+                            if let Some(key_time) = filetime_to_iso(tr_key.last_written) {
                                 if let Ok(values) = tr_key.values() {
                                     for val in values.into_iter().flatten() {
+                                        // each record is its own FILETIME (when the document was
+                                        // trusted) and, in its last four bytes, what was allowed
+                                        let (own_time, what) = match val.data() {
+                                            Data::Bytes(b) => trust_record(&b),
+                                            _ => (None, "Trusted Document"),
+                                        };
+                                        let timestamp = own_time.and_then(filetime_to_iso).unwrap_or_else(|| key_time.clone());
                                         events.push(Event {
                                             source_file: String::new(),
-                                            timestamp: timestamp.clone(),
+                                            timestamp,
                                             computer: computer_name.clone(),
                                             artifact: "registry:msoffice:trustrecords".to_string(),
                                             event_id: 0,
@@ -842,10 +872,7 @@ pub fn parse_registry_file_with_defaults(
                                             subject_username: user_name.clone(),
                                             target_username: user_name.clone(),
                                             processname: val.name.clone(),
-                                            commandline: Some(format!(
-                                                "Office: {}/{} Trusted Document / Macro Execution Enabled",
-                                                ver_key.name, app_key.name
-                                            )),
+                                            commandline: Some(format!("Office: {}/{} {}", ver_key.name, app_key.name, what)),
                                             parentprocessname: format!("{}.exe", app_key.name),
                                             meta: None,
                                         });
@@ -1095,6 +1122,18 @@ mod tests {
         assert_eq!(found, vec!["a_hive_under_another_name.bin", "b/SOFTWARE"]);
         assert!(is_transaction_log_name("SYSTEM.LOG1") && is_transaction_log_name("ntuser.dat.LOG2") && is_transaction_log_name("SAM.sav"));
         assert!(!is_transaction_log_name("SYSTEM") && !is_transaction_log_name("NTUSER.DAT"));
+        // the hive of a profile whose name has `.log` in it is a hive
+        assert!(!is_transaction_log_name("j.logan_NTUSER.DAT") && !is_transaction_log_name("svc.logistics_UsrClass.dat"));
+        assert!(is_transaction_log_name("j.logan_NTUSER.DAT.LOG1") && is_transaction_log_name("ntuser.dat.LOG"));
+        // a TrustRecord: its own time, and whether content was enabled
+        let mut record = 133_500_000_000_000_000u64.to_le_bytes().to_vec();
+        record.extend_from_slice(&[0u8; 12]);
+        record.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0x7F]);
+        assert_eq!(trust_record(&record), (Some(133_500_000_000_000_000), "Trusted Document / Macro Execution Enabled"));
+        let n = record.len();
+        record[n - 4..].copy_from_slice(&[1, 0, 0, 0]);
+        assert_eq!(trust_record(&record).1, "Trusted Document / Editing Enabled (content not enabled)");
+        assert_eq!(trust_record(&[1, 2]), (None, "Trusted Document"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

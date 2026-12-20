@@ -274,6 +274,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             actions.push(Action::Focus(host_ix, first));
         }
     }
+    if !host_has {
+        // the boxes laid out for another host index into its processes, not into these
+        app.procs.vis.clear();
+        app.procs.laid_for = None;
+    }
     if let Some(focus) = app.procs.focus.filter(|_| host_has) {
         let key = (host_ix, focus, app.t.hosts[host_ix].procs.len(), app.procs.wide);
         if app.procs.laid_for != Some(key) {
@@ -814,6 +819,8 @@ fn lifetimes(app: &mut App, ui: &mut egui::Ui, host_ix: usize, actions: &mut Vec
         let focus = app.procs.focus;
         let of_session = !app.procs.open_list.is_empty();
         let list: Vec<usize> = if of_session { app.procs.open_list.clone() } else { app.procs.vis.iter().filter_map(|v| v.proc_ix).collect() };
+        // never an index left over from another host
+        let list: Vec<usize> = list.into_iter().filter(|&p| p < host.procs.len()).collect();
         ui.horizontal(|ui| {
             ui.label(super::caption("LIFETIMES"));
             ui.colored_label(theme::FAINT, if of_session { "from start to exit, every process of the session" } else { "from start to exit, the processes of the tree above" });
@@ -827,7 +834,7 @@ fn lifetimes(app: &mut App, ui: &mut egui::Ui, host_ix: usize, actions: &mut Vec
         let mut from = f64::INFINITY;
         let mut to = f64::NEG_INFINITY;
         for &p_ix in &list {
-            let pr = &host.procs[p_ix];
+            let Some(pr) = host.procs.get(p_ix) else { continue };
             if pr.start.is_finite() {
                 from = from.min(pr.start);
                 to = to.max(pr.end.unwrap_or(pr.start));

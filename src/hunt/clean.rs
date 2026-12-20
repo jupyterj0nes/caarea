@@ -195,13 +195,15 @@ fn mask_token(tok: &str) -> &str {
         return "tmp<rand>";
     }
     // a GUID glued to a name: {guid}name, guidname (Defender's MpCommU folders)
-    if tok.len() > 36 && tok[..36].split('-').map(|p| p.len()).eq([8, 4, 4, 4, 12]) && tok[..36].chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+    // (`get`: byte 36 of a name in Cyrillic or Chinese can fall inside a character)
+    if tok.get(..36).is_some_and(|head| tok.len() > 36 && head.split('-').map(|p| p.len()).eq([8, 4, 4, 4, 12]) && head.chars().all(|c| c.is_ascii_hexdigit() || c == '-')) {
         return "<guid>";
     }
     // a name that ends in a long number: metadata-scripts2138094187
-    if let Some(i) = tok.rfind(|c: char| !c.is_ascii_digit()) {
-        if tok.len() - i > 6 {
-            return &tok[..i + 1];
+    if let Some((i, c)) = tok.char_indices().rev().find(|(_, c)| !c.is_ascii_digit()) {
+        let end = i + c.len_utf8();
+        if tok.len() - end >= 6 {
+            return &tok[..end];
         }
     }
     tok
@@ -242,6 +244,10 @@ mod tests {
         assert_ne!(identity("x", r"C:\Users\Public\rfupd.exe", ""), identity("x", r"C:\Users\Public\svchost.exe", ""));
         assert_eq!(identity("linux:journal:process", "/usr/bin/python3.10", "/home/bob/x.py 123456"), identity("linux:journal:process", "/usr/bin/python3.10", "/home/eve/x.py 654321"));
         assert_eq!(mask_token("4.18.26100.4-0"), "<ver>");
+        // names that are not ASCII: no slice inside a character
+        assert_eq!(mask_token("мой_документ_с_паролями_и_ключами.exe"), "мой_документ_с_паролями_и_ключами.exe");
+        assert_eq!(mask_token("报告20241220"), "报告");
+        assert_eq!(mask_token("metadata-scripts2138094187"), "metadata-scripts");
         assert_eq!(mask_token("v4.0.30319"), "v4.0.30319", "a leading letter is a name");
         assert_eq!(mask_token("1234"), "<n>");
         assert_eq!(mask_token("2"), "<n>");

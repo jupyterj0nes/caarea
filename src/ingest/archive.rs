@@ -495,8 +495,11 @@ fn unpack_cortex_online_into(zip_path: &Path, target_dir: &Path, silent: bool, f
             if !crate::ingest::triage::is_cortex_online_collector_zip(&name) {
                 continue;
             }
-            let mut bytes = Vec::with_capacity(entry.size() as usize);
-            if entry.read_to_end(&mut bytes).is_err() {
+            // the size is what the archive says of itself: it sizes nothing, and what is
+            // inflated into memory has a ceiling
+            const COLLECTOR_LIMIT: u64 = 4 << 30;
+            let mut bytes = Vec::with_capacity(entry.size().min(64 << 20) as usize);
+            if (&mut entry).take(COLLECTOR_LIMIT + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > COLLECTOR_LIMIT {
                 log_message(silent, &format!("⚠️ Warning: cannot read collector archive {name}"));
                 continue;
             }

@@ -55,12 +55,22 @@ pub fn minus_seconds(ts: &str, secs: i64) -> String {
     }
 }
 
+/// A path without the label a resolved parent carries at its end (` (PID: 12)`, ` (BITS)`).
+/// Only a label at the end goes: `C:\Program Files (x86)\...\WINWORD.EXE` has ` (` in the
+/// middle of its path and keeps all of it.
+fn without_label(p: &str) -> &str {
+    match p.rfind(" (") {
+        Some(at) if p.ends_with(')') && !p[at..].contains(['\\', '/']) => p[..at].trim(),
+        _ => p,
+    }
+}
+
 /// File name of a process path, lowercased: `C:\Windows\System32\cmd.exe` and
 /// `/usr/bin/bash` become `cmd.exe` and `bash`. A resolved parent (`bash (PID: 12)`) and the
 /// synthetic labels (`svchost.exe (BITS)`) lose their suffix. Empty for `N/A` and `PID: n`.
 pub fn base_name(path: &str) -> String {
     let p = path.trim();
-    let p = p.split(" (").next().unwrap_or(p).trim();
+    let p = without_label(p);
     if p.is_empty() || p == "N/A" || p.starts_with("PID: ") {
         return String::new();
     }
@@ -316,7 +326,7 @@ pub fn export_process_table(events: &[Event], path: &str) -> std::io::Result<usi
 /// File name as logged (case kept), for display.
 fn display_name(path: &str) -> String {
     let p = path.trim();
-    let p = p.split(" (").next().unwrap_or(p).trim();
+    let p = without_label(p);
     p.rsplit(['\\', '/']).next().unwrap_or(p).to_string()
 }
 
@@ -432,6 +442,8 @@ mod tests {
         assert_eq!(base_name(r"C:\Windows\System32\cmd.exe"), "cmd.exe");
         assert_eq!(base_name("/usr/bin/bash (PID: 12)"), "bash");
         assert_eq!(base_name("svchost.exe (BITS)"), "svchost.exe");
+        assert_eq!(base_name(r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE"), "winword.exe");
+        assert_eq!(base_name(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe (PID: 4012)"), "msedge.exe");
         assert_eq!(base_name("PID: 2686"), "");
         assert_eq!(base_name("N/A"), "");
         assert_eq!(base_name(""), "");

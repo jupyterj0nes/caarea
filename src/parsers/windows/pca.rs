@@ -20,7 +20,9 @@ pub fn is_pca_file(name: &str) -> bool {
 
 fn pca_time(s: &str) -> Option<String> {
     let t = s.trim();
-    if t.len() < 19 {
+    // `2023-05-01 09:15:42.123`: sliced by bytes, so a damaged line with anything but
+    // ASCII there is no date
+    if t.len() < 19 || !t.is_char_boundary(10) || !t.is_char_boundary(11) {
         return None;
     }
     normalize_iso(&format!("{}T{}Z", &t[..10], &t[11..]))

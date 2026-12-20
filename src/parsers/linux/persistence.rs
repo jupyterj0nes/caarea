@@ -70,10 +70,13 @@ pub fn parse_cron_table_file(file_path: &Path, computer_name: &str) -> Vec<Event
             }
         } else {
             // System cron.d format: min hour dom mon dow USER command
-            if tokens.len() >= 7 {
-                let user = tokens[5].to_string();
-                let command = tokens[6..].join(" ");
-                let process_name = tokens.get(6).unwrap_or(&"cron").to_string();
+            // `@reboot root /tmp/.x/run.sh` has no five time fields
+            let at = tokens[0].starts_with('@');
+            if tokens.len() >= 7 || (at && tokens.len() >= 3) {
+                let first = if at { 1 } else { 5 };
+                let user = tokens[first].to_string();
+                let command = tokens[first + 1..].join(" ");
+                let process_name = tokens.get(first + 1).unwrap_or(&"cron").to_string();
 
                 events.push(Event {
                     source_file: String::new(),
@@ -124,15 +127,16 @@ pub fn parse_systemd_service_file(file_path: &Path, computer_name: &str) -> Vec<
 
         let trimmed = line.trim();
         if trimmed.starts_with("ExecStart=") || trimmed.starts_with("ExecStartPre=") || trimmed.starts_with("ExecStartPost=") {
-            if let Some(cmd) = trimmed.split('=').nth(1) {
+            // everything after the first `=`: the command has its own (`--c2=1.2.3.4`)
+            if let Some((_, cmd)) = trimmed.split_once('=') {
                 exec_starts.push(cmd.trim().to_string());
             }
         } else if trimmed.starts_with("User=") {
-            if let Some(u) = trimmed.split('=').nth(1) {
+            if let Some((_, u)) = trimmed.split_once('=') {
                 user = u.trim().to_string();
             }
         } else if trimmed.starts_with("Description=") {
-            if let Some(d) = trimmed.split('=').nth(1) {
+            if let Some((_, d)) = trimmed.split_once('=') {
                 description = d.trim().to_string();
             }
         }
@@ -310,5 +314,37 @@ mod tests {
         assert_eq!(events[0].processname, "/tmp/.rcr/run_dumps.sh");
         assert_eq!(events[0].subject_username, "root");
         assert!(events[0].commandline.as_ref().unwrap().contains("/tmp/.rcr/run_dumps.sh"));
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn temp(name: &str, text: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("caarea_pers_{}_{}", std::process::id(), name));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join(name);
+        File::create(&p).unwrap().write_all(text.as_bytes()).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_reboot_line_of_cron_d_is_a_job() {
+        let p = temp("crontab", "@reboot root /tmp/.x/run.sh --quiet\n");
+        let events = parse_cron_table_file(&p, "H");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].subject_username, "root");
+        assert_eq!(events[0].processname, "/tmp/.x/run.sh");
+    }
+
+    #[test]
+    fn exec_start_keeps_what_follows_its_own_equals_signs() {
+        let p = temp("evil.service", "[Unit]\nDescription=a=b\n[Service]\nExecStart=/usr/bin/env X=1 /tmp/evil --c2=1.2.3.4\n");
+        let events = parse_systemd_service_file(&p, "H");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        assert!(events.iter().any(|e| e.commandline.as_deref().unwrap_or("").contains("/usr/bin/env X=1 /tmp/evil --c2=1.2.3.4")), "{events:?}");
     }
 }

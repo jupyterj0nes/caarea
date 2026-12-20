@@ -37,6 +37,17 @@ linux:journal:process	/usr/bin/google_osconfig_agent	/usr/bin/google_osconfig_ag
 linux:journal:process	/usr/bin/google_oslogin_nss_cache	/usr/bin/google_oslogin_nss_cache (first message: Refreshing passwd entry cache)
 linux:journal:process	/usr/bin/google_oslogin_nss_cache	/usr/bin/google_oslogin_nss_cache (first message: oslogin_cache_refresh[1154]: Refreshing passwd entry cache)
 linux:journal:process	/usr/bin/google_oslogin_nss_cache	/usr/bin/google_oslogin_nss_cache (first message: oslogin_cache_refresh[429]: Refreshing passwd entry cache)
+linux:journal:process	/usr/bin/gpasswd	gpasswd -a user adm (first message: user user added by root to group adm)
+linux:journal:process	/usr/bin/gpasswd	gpasswd -a user audio (first message: user user added by root to group audio)
+linux:journal:process	/usr/bin/gpasswd	gpasswd -a user cdrom (first message: user user added by root to group cdrom)
+linux:journal:process	/usr/bin/gpasswd	gpasswd -a user dialout (first message: user user added by root to group dialout)
+linux:journal:process	/usr/bin/gpasswd	gpasswd -a user dip (first message: user user added by root to group dip)
+linux:journal:process	/usr/bin/gpasswd	gpasswd -a user floppy (first message: user user added by root to group floppy)
+linux:journal:process	/usr/bin/gpasswd	gpasswd -a user google-sudoers (first message: user user added by root to group google-sudoers)
+linux:journal:process	/usr/bin/gpasswd	gpasswd -a user lxd (first message: user user added by root to group lxd)
+linux:journal:process	/usr/bin/gpasswd	gpasswd -a user plugdev (first message: user user added by root to group plugdev)
+linux:journal:process	/usr/bin/gpasswd	gpasswd -a user ubuntu (first message: user user added by root to group ubuntu)
+linux:journal:process	/usr/bin/gpasswd	gpasswd -a user video (first message: user user added by root to group video)
 linux:journal:process	/usr/bin/logger	logger --id=516 -t pollinate "client sent challenge to [https://entropy.ubuntu.com/]" (first message: client sent challenge to [https://entropy.ubuntu.com/])
 linux:journal:process	/usr/bin/nsupdate	/usr/bin/nsupdate -g (first message: tkey query failed: GSSAPI error: Major = Unspecified GSS failure.  Minor code may provide more information, Minor = Serv)
 linux:journal:process	/usr/bin/passwd	passwd -l ubuntu (first message: password for 'ubuntu' changed by 'root')
@@ -55,6 +66,7 @@ linux:journal:process	/usr/bin/python3.10	/usr/bin/python3.10 (first message: an
 linux:journal:process	/usr/bin/python3.10	/usr/bin/python3.10 (first message: ansible-ansible.legacy.command Invoked with _raw_params=realm list _uses_shell=True expand_argument_vars=True stdin_add_)
 linux:journal:process	/usr/bin/python3.10	/usr/bin/python3.10 (first message: ansible-ansible.legacy.command Invoked with _raw_params=sudo pam-auth-update --enable mkhomedir _uses_shell=True expand_)
 linux:journal:process	/usr/bin/python3.10	/usr/bin/python3.10 (first message: ansible-ansible.legacy.command Invoked with _raw_params=timedatectl set-local-rtc 1 --adjust-system-clock _uses_shell=Fa)
+linux:journal:process	/usr/bin/python3.10	/usr/bin/python3.10 (first message: ansible-ansible.legacy.copy Invoked with dest=/etc/krb5.conf src=/home/user/.ansible/tmp/ansible-tmp-1793707582.59452)
 linux:journal:process	/usr/bin/python3.10	/usr/bin/python3.10 (first message: ansible-ansible.legacy.setup Invoked with gather_subset=['all'] gather_timeout=10 filter=[] fact_path=/etc/ansible/facts)
 linux:journal:process	/usr/bin/python3.10	/usr/bin/python3.10 (first message: ansible-ansible.legacy.stat Invoked with path=/etc/krb5.conf follow=False get_checksum=True get_size=False checksum_algo)
 linux:journal:process	/usr/bin/python3.10	/usr/bin/python3.10 (first message: ansible-ansible.legacy.systemd Invoked with name=ssh state=restarted daemon_reload=False daemon_reexec=False scope=syste)
@@ -119,9 +131,7 @@ linux:journal:process	/usr/bin/sudo	sudo -H -S -n -u root /bin/sh -c "echo BECOM
 linux:journal:process	/usr/bin/sudo	sudo -n true (first message: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=1002))
 linux:journal:process	/usr/bin/sudo	sudo find / -xdev -print0 (first message: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=1002))
 linux:journal:process	/usr/bin/sudo	sudo find / -xdev -printf "%i\\n" (first message: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=1002))
-linux:journal:process	/usr/bin/sudo	sudo kinit administrator (first message: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0))
 linux:journal:process	/usr/bin/sudo	sudo pam-auth-update --enable mkhomedir (first message: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0))
-linux:journal:process	/usr/bin/sudo	sudo realm join -v -U administrator leoncorp.test (first message: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=0))
 linux:journal:process	/usr/bin/sudo	sudo stat --printf "%n|%W|%Y\\n" /etc/passwd /bin/ls (first message: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=1002))
 linux:journal:process	/usr/bin/sudo	sudo tar czf - --ignore-failed-read -C / var/log etc/passwd etc/group etc/crontab etc/cron.d etc/cron.daily etc/cron.hourly etc/cron.weekly etc/cron.monthly etc/hostname etc/timezone etc/os-release var/spool/cron root/.bash_history root/.zsh_history home (first message: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=1002))
 linux:journal:process	/usr/bin/sudo	sudo xargs -0 stat --printf "0|%n|%i|%A|%u|%g|%s|%X|%Y|%Z|%W\\n" (first message: pam_unix(sudo:session): session opened for user root(uid=0) by (uid=1002))
@@ -134,6 +144,8 @@ linux:journal:process	/usr/bin/tee	tee -a /var/log/cloud-init-output.log (first 
 linux:journal:process	/usr/bin/tee	tee -a /var/log/cloud-init-output.log (first message: Cloud-init v. 26.1-0ubuntu1~22.04.1 running 'modules:config' at Tue, 03 Nov 2026 12:21:13 +0000. Up 22.84 seconds.)
 linux:journal:process	/usr/bin/tee	tee -a /var/log/cloud-init-output.log (first message: Cloud-init v. 26.1-0ubuntu1~22.04.1 running 'modules:final' at Tue, 03 Nov 2026 10:41:06 +0000. Up 30.30 seconds.)
 linux:journal:process	/usr/bin/udevadm	/lib/systemd/systemd-udevd (first message: Using default interface naming scheme 'v249'.)
+linux:journal:process	/usr/lib/systemd/systemd	"(sd-pam)" (first message: pam_unix(systemd-user:session): session closed for user user)
+linux:journal:process	/usr/lib/systemd/systemd	"(systemd)" (first message: pam_unix(systemd-user:session): session opened for user user(uid=1001) by (uid=0))
 linux:journal:process	/usr/lib/systemd/systemd	/lib/systemd/systemd --user (first message: Queued start job for default target Main User Target.)
 linux:journal:process	/usr/lib/systemd/systemd	/sbin/init (first message: Mounted Huge Pages File System.)
 linux:journal:process	/usr/lib/systemd/systemd-journald	/lib/systemd/systemd-journald (first message: Journal started)
@@ -164,8 +176,51 @@ linux:journal:process	/usr/sbin/sshd	/usr/sbin/sshd -D (first message: Server li
 linux:journal:process	/usr/sbin/sssd	/usr/sbin/sssd -i --logger=files (first message: Starting up)
 linux:journal:process	/usr/sbin/useradd	/sbin/useradd -d /var/lib/sss -g sssd -s /usr/sbin/nologin -u 113 sssd (first message: new user: name=sssd, UID=113, GID=121, home=/var/lib/sss, shell=/usr/sbin/nologin, from=none)
 linux:journal:process	/usr/sbin/useradd	useradd --system -M -N --home /var/snap/lxd/common/lxd --shell /bin/false --gid lxd lxd (first message: new user: name=lxd, UID=998, GID=119, home=/var/snap/lxd/common/lxd, shell=/bin/false, from=none)
+linux:journal:process	/usr/sbin/useradd	useradd -m -s /bin/bash -p "*" user (first message: new group: name=user, GID=1002)
 linux:journal:process	/usr/sbin/useradd	useradd ubuntu --comment Ubuntu --groups adm audio cdrom dialout dip floppy lxd netdev plugdev sudo video --shell /bin/bash -m (first message: new group: name=ubuntu, GID=1000)
 linux:journal:process	/usr/sbin/usermod	/sbin/usermod -p "*" sssd (first message: change user 'sssd' password)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-bvuerjtyiizhvezlppoouisocriokulg (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-crduyqpntcjzggukzzixpoxgqyryyxjl (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-ctswgqjuvukuctkfcrbcwceqwdaqlzsw (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-cumzeiimsukwvggdfswadckzwrslglrj (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-dregentshhbqrfglgjaekjydefsjkjju (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-dyvryoblukfqhxyplpittmmmviqgipxe (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-epywccexzugpeswjadzxctgzmvqjdnca (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-fzcyogcwyzirwgvqgrlzhqauzorhtzhz (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-ggfdzrutlchhqixpgoifpgacyenstfmt (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-gguhccgoznimbncqrcesjcylpfkhyank (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-glelwdurtylmihadvuqgvnazbxqcsyks (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-gxtvwuwqtgsxvxughpzcdnkzzzjkqftd (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-insggjyflplgohplqmzgvfqrhdbiryes (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-jludomgemktxoarmzjsghmglejxfkvbd (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-jqyamhssztspioelceuugudubnkciici (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-kgeatktscqxjadiaclszqidktnuguagl (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-ktgfdnrvhuonehysimqjbrqmbjxcochi (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-luvxhlsrvxtoxcowxvnzthdnpehehaiq (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-lxptpgdmnretjxypgzsansywuovrurwn (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-manjwibvifxdeulgollcfetpzhymptec (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-mnmgoegsstggbjmasgfsguscqgfzpyfk (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-mtndvdibahooxuiatyrbotzhpjnbnruz (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-mwvxfnztvxuooqicrpppzgiienbczihw (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-nqyrsficxxzdhdinuhgjrxosheoquiex (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-omzmwcniruokaaffmreudnvmiozzqcpb (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-orknejcqojozfembuzmhqpxekomhxxwz (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-ozytlxyivkycqmilkiamioppiqhlantw (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-plxxdwtpvdlgzpykesfrboahnbearcwn (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-rwnzqkiqszcdgcebcvsvgpdqofgdfsth (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-szurqslcqfwnhshxeboxuxtyuoyjuyud (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-tdeiegtulknfgvmjuilwptfvtxkzlddi (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-tkwkiuofeppptstiyyfdymdofscmtnja (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-ufyzexnmywlqquvjtymwkhitortcfoqx (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-uhefhipisykiwbmwetjesqgpewwjoecx (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-urnmesbvlbazctanmxbpagxnwrimgsrn (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-wkqlqhvdwbddpyipnzsflpsjkedyjdrt (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-wojudfzwnhshcyiebdrjurpxqznenryv (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-xfyygnsfizbtgujdwicsqiplgeijebzp (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-xgqefiarrqdmuaxcyyiphjifeknaemnb (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-xxvfiyflnqvhorvxyvercdxtrkipujcz (CWD: /home/user)
+linux:journal:sudo	/bin/sh	/bin/sh -c 'echo BECOME-SUCCESS-yremiixthuxkhobulmuiljzlwilvzdqm (CWD: /home/user)
+linux:journal:sudo	/usr/sbin/pam-auth-update	/usr/sbin/pam-auth-update --enable mkhomedir (CWD: /home/user)
 linux:journal:systemd_started	Authorization Manager.	Started Authorization Manager.
 linux:journal:systemd_started	Check to see whether there is a new version of Ubuntu available.	Started Check to see whether there is a new version of Ubuntu available.
 linux:journal:systemd_started	D-Bus System Message Bus.	Started D-Bus System Message Bus.
@@ -201,6 +256,22 @@ linux:journal:systemd_started	Regular background program processing daemon.	Star
 linux:journal:systemd_started	Rule-based Manager for Device Events and Files.	Started Rule-based Manager for Device Events and Files.
 linux:journal:systemd_started	Save initial kernel messages after boot.	Started Save initial kernel messages after boot.
 linux:journal:systemd_started	Serial Getty on ttyS0.	Started Serial Getty on ttyS0.
+linux:journal:systemd_started	Session 1 of User user.	Started Session 1 of User user.
+linux:journal:systemd_started	Session 11 of User user.	Started Session 11 of User user.
+linux:journal:systemd_started	Session 13 of User user.	Started Session 13 of User user.
+linux:journal:systemd_started	Session 16 of User user.	Started Session 16 of User user.
+linux:journal:systemd_started	Session 18 of User user.	Started Session 18 of User user.
+linux:journal:systemd_started	Session 20 of User user.	Started Session 20 of User user.
+linux:journal:systemd_started	Session 22 of User user.	Started Session 22 of User user.
+linux:journal:systemd_started	Session 24 of User user.	Started Session 24 of User user.
+linux:journal:systemd_started	Session 26 of User user.	Started Session 26 of User user.
+linux:journal:systemd_started	Session 28 of User user.	Started Session 28 of User user.
+linux:journal:systemd_started	Session 3 of User user.	Started Session 3 of User user.
+linux:journal:systemd_started	Session 30 of User user.	Started Session 30 of User user.
+linux:journal:systemd_started	Session 32 of User user.	Started Session 32 of User user.
+linux:journal:systemd_started	Session 5 of User user.	Started Session 5 of User user.
+linux:journal:systemd_started	Session 7 of User user.	Started Session 7 of User user.
+linux:journal:systemd_started	Session 9 of User user.	Started Session 9 of User user.
 linux:journal:systemd_started	Snap Daemon.	Started Snap Daemon.
 linux:journal:systemd_started	System Logging Service.	Started System Logging Service.
 linux:journal:systemd_started	System Security Services Daemon.	Started System Security Services Daemon.

@@ -547,7 +547,9 @@ pub(crate) fn parse_fstab(text: &str) -> Vec<FstabEntry> {
         let mut fields = line.split_whitespace();
         let (Some(spec), Some(mount)) = (fields.next(), fields.next()) else { continue };
         let fstype = fields.next().unwrap_or("auto").to_ascii_lowercase();
-        if !mount.starts_with('/') || fstype == "swap" {
+        // a mount point is where files of that volume are staged: one with `..` in it
+        // would stage them outside the staging folder
+        if !mount.starts_with('/') || fstype == "swap" || mount.split('/').any(|part| part == "..") || mount.contains('\\') {
             continue;
         }
         // a space in a mount point is written \040
@@ -864,6 +866,10 @@ impl Walker<'_> {
                 return false;
             }
             self.left -= 1;
+            // legal in ext4 and XFS, a separator on Windows: `..\..\x` would leave staging
+            if !crate::ingest::image::name_stays_inside(&name) {
+                continue;
+            }
             let full = if full_dir == "/" { format!("/{}", name) } else { format!("{}/{}", full_dir, name) };
             match kind {
                 // a linked folder is not followed (loops, usr-merge)
@@ -2285,5 +2291,17 @@ pub(crate) mod tests {
         img[108..111].copy_from_slice(b"var");
         let mut c = std::io::Cursor::new(img);
         assert_eq!(read_identity(&mut c, 0, FsKind::Xfs), ("deadbeef-0001-0002-0003-000000000004".to_string(), "var".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod fstab_tests {
+    use super::parse_fstab;
+
+    #[test]
+    fn a_mount_point_that_climbs_out_is_not_a_mount_point() {
+        let entries = parse_fstab("UUID=1 / ext4 defaults 0 1\nUUID=2 /var/mail/../../../../../.. ext4 defaults 0 2\nUUID=3 /var ext4 defaults 0 2\n");
+        let mounts: Vec<&str> = entries.iter().map(|e| e.mount.as_str()).collect();
+        assert_eq!(mounts, vec!["/", "/var"]);
     }
 }

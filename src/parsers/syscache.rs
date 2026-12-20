@@ -30,7 +30,7 @@ pub fn events(hive: &Hive, computer: &str, _source: &str) -> Vec<Event> {
                     ("_FileId_", Data::Bytes(b)) if b.len() >= 8 => file_id = Some(u64::from_le_bytes(b[..8].try_into().unwrap())),
                     ("_Usn_", Data::Qword(q)) => usn = Some(q),
                     ("_Usn_", Data::Bytes(b)) if b.len() >= 8 => usn = Some(u64::from_le_bytes(b[..8].try_into().unwrap())),
-                    ("AeFileID", Data::String(s)) => sha1 = s.trim_start_matches('0').to_string(),
+                    ("AeFileID", Data::String(s)) => sha1 = file_id_sha1(&s),
                     ("AeProgramID", Data::String(s)) => program = s,
                     _ => {}
                 }
@@ -64,4 +64,26 @@ pub fn events(hive: &Hive, computer: &str, _source: &str) -> Vec<Event> {
         });
     }
     events
+}
+
+/// The SHA-1 inside an `AeFileID` / Amcache `FileId`: the value is `0000` and the forty
+/// digits of the hash. Only that prefix goes: a hash that begins with zeros keeps them.
+pub fn file_id_sha1(file_id: &str) -> String {
+    let s = file_id.trim();
+    match s.strip_prefix("0000") {
+        Some(rest) if rest.len() == 40 => rest.to_string(),
+        _ => s.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod file_id_tests {
+    use super::file_id_sha1;
+
+    #[test]
+    fn only_the_four_zero_prefix_is_taken_off() {
+        assert_eq!(file_id_sha1("0000398c0a0fcf96818398751238c600ead417d43113"), "398c0a0fcf96818398751238c600ead417d43113");
+        assert_eq!(file_id_sha1("000000a1b0a0fcf96818398751238c600ead417d4311"), "00a1b0a0fcf96818398751238c600ead417d4311", "a hash that begins with zeros keeps them");
+        assert_eq!(file_id_sha1("abc"), "abc");
+    }
 }

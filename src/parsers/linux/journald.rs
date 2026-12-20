@@ -30,7 +30,8 @@ fn kv<'a>(msg: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("{}=", key);
     let start = msg.find(&needle)? + needle.len();
     let rest = &msg[start..];
-    let end = rest.find(" ; ").or_else(|| rest.find(']')).unwrap_or(rest.len());
+    // COMMAND is always the last field and may hold ` ; ` and `]` of its own
+    let end = if key == "COMMAND" { rest.len() } else { rest.find(" ; ").or_else(|| rest.find(']')).unwrap_or(rest.len()) };
     Some(rest[..end].trim())
 }
 
@@ -108,7 +109,11 @@ pub fn parse_file(path: &Path, computer_hint: &str) -> Vec<Event> {
                 let command = kv(&msg, "COMMAND").unwrap_or("").to_string();
                 let target = kv(&msg, "USER").unwrap_or("root").to_string();
                 let pwd = kv(&msg, "PWD").unwrap_or("");
-                events.push(mk(ts, "linux:journal:sudo", user, target, first_token(&command), format!("{} (CWD: {})", command, pwd), format!("{} [{}]", source, "sudo")));
+                let said = match super::syslog::sudo_refusal(&msg) {
+                    Some(why) => format!("[sudo refused: {}] {} (CWD: {})", why, command, pwd),
+                    None => format!("{} (CWD: {})", command, pwd),
+                };
+                events.push(mk(ts, "linux:journal:sudo", user, target, first_token(&command), said, format!("{} [{}]", source, "sudo")));
                 continue;
             }
             "pkexec" if msg.contains("COMMAND=") => {

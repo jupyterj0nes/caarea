@@ -181,7 +181,7 @@ pub fn parse_audit_log(file_path: &Path, computer_name: &str) -> Vec<Event> {
 /// lines carved from raw bytes.
 pub fn parse_audit_lines(lines: impl Iterator<Item = String>, computer_name: &str) -> Vec<Event> {
     let mut events = Vec::new();
-    let header_re = match Regex::new(r"^type=(\w+)\s+msg=audit\((\d+)\.(\d+):(\d+)\)") {
+    let header_re = match Regex::new(r"^(?:node=\S+\s+)?type=(\w+)\s+msg=audit\((\d+)\.(\d+):(\d+)\)") {
         Ok(r) => r,
         Err(_) => return events,
     };
@@ -500,5 +500,24 @@ mod tests {
         assert_eq!(bash.subject_username, "alice");
         assert_eq!(bash.pid, 11);
         assert_eq!(bash.commandline.as_deref(), Some("bash -c echo hello >f"));
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn lines_with_a_node_prefix_are_read() {
+        let lines = [
+            r#"node=web01 type=SYSCALL msg=audit(1710766331.123:77): arch=c000003e syscall=59 success=yes exit=0 ppid=10 pid=11 auid=1000 uid=0 comm="id" exe="/usr/bin/id" SYSCALL=execve AUID="alice" UID="root""#,
+            r#"node=web01 type=EXECVE msg=audit(1710766331.123:77): argc=2 a0="id" a1="-u""#,
+        ];
+        let plain: Vec<String> = lines.iter().map(|l| l.trim_start_matches("node=web01 ").to_string()).collect();
+        let with_node = parse_audit_lines(lines.iter().map(|l| l.to_string()), "H");
+        let without = parse_audit_lines(plain.into_iter(), "H");
+        assert!(!without.is_empty(), "the lines themselves are an execve");
+        assert_eq!(with_node.len(), without.len());
+        assert_eq!(with_node[0].commandline, without[0].commandline);
     }
 }

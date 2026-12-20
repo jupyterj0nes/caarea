@@ -1976,10 +1976,9 @@ impl App {
                 let worst = self.t.flagged.iter().map(|&i| (i, &self.t.rows[i])).max_by_key(|(_, r)| (&*r.hunt == "significant", r.score.unwrap_or(0)));
                 if let Some((ix, r)) = worst {
                     if ui.button(format!("Go to the worst: {} (score {})", short(r.name(), 26), r.score.unwrap_or(0))).clicked() {
+                        // goes to the row whatever hides it, a chosen host included
                         actions.push(Action::ClearFilters);
-                        actions.push(Action::View(View::Timeline));
-                        actions.push(Action::Select(ix));
-                        actions.push(Action::ScrollTo(ix));
+                        actions.push(Action::ShowInTimeline(ix));
                         ui.close();
                     }
                     if self.t.proc_of(ix).is_some() && ui.button("Walk it in the process tree").clicked() {
