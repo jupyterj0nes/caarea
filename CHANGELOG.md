@@ -8,6 +8,13 @@
 - Under a command line that carries `-EncodedCommand`, the side panel shows the script decoded, with its own copy button.
 - Choosing a host with no process start no longer closes the window, and "Go to the worst" reaches its row with a host chosen (from the review).
 
+### A second review before 0.5.0: the way back to agentc00pr, sudo, core dumps
+
+- **To agentc00pr and back.** A timeline that agentc00pr produced itself is in its case by where it lies: caarea took it for missing (the case names it by a relative path), tried to add it again and was refused by the window that holds the case. And a row whose account is only in `subject_username` (every Sysmon 1, most 4688, 7045: a quarter of the rows of the public attack samples) was sent with that account as its user, which agentc00pr compares with the target user only: it opened with no row. Both fixed.
+- **sudo.** The command of a row is the first `COMMAND=` after `USER=`: a command line that itself held ` ; COMMAND=` hid what really ran. A reason for a refusal is sudo's first field, not a folder called `command not allowed` in `PWD=`; `NOT authorized on host` and a missing terminal are refusals too.
+- **Core dumps in the journal** were not recognised: the kernel keeps 15 characters of the name (`systemd-coredum`).
+- Defender 1008 is an action that failed, not a detection. `regsvr32 -i:` (with a dash) and `url.dll,OpenURLA` fire as their `/i:` and `OpenURL` forms do.
+
 ### Four hunt rules no longer fire on what Windows and administrators do
 
 - `CMD-REGSVR32`: `regsvr32 /s scrobj.dll` registers a library; the rule asks for `/i:` as well.

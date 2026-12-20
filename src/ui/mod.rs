@@ -1460,8 +1460,7 @@ impl App {
         let (tx, rx) = channel();
         let wake = self.wake();
         std::thread::spawn(move || {
-            let known = std::fs::read_to_string(Path::new(&folder).join("case.json")).unwrap_or_default().replace("\\\\", "\\");
-            let missing: Vec<PathBuf> = timelines.into_iter().filter(|t| !known.contains(&t.to_string_lossy().to_string())).collect();
+            let missing: Vec<PathBuf> = timelines.into_iter().filter(|t| !agentlink::in_case(&folder, t)).collect();
             let added = if missing.is_empty() && new_name.is_none() { Ok(()) } else { agentlink::add(&exe, &folder, new_name.as_deref(), &missing) };
             let result = added.and_then(|_| agentlink::open(&exe, &folder, &events)).map(|file| (folder, file));
             let _ = tx.send(result);

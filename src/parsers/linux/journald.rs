@@ -138,7 +138,8 @@ pub fn parse_file(path: &Path, computer_hint: &str) -> Vec<Event> {
                 continue;
             }
             // a process that died on a signal: systemd-coredump names it, with its command line
-            "systemd-coredump" if msg.contains("dumped core") || field(&entry, "COREDUMP_EXE").is_some() => {
+            // the kernel keeps 15 characters of a process name: `_COMM` says `systemd-coredum`
+            "systemd-coredump" | "systemd-coredum" if msg.contains("dumped core") || field(&entry, "COREDUMP_EXE").is_some() => {
                 let (name, crashed_pid) = crate::parsers::linux::syslog::dumped_core(&msg).unwrap_or_default();
                 let exe = field(&entry, "COREDUMP_EXE").filter(|e| !e.is_empty()).unwrap_or(name);
                 let cmdline = field(&entry, "COREDUMP_CMDLINE").unwrap_or_default();

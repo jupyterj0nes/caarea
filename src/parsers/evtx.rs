@@ -948,7 +948,7 @@ pub fn extract_event_value(parsed: &Value) -> Option<Event> {
                     format!("Defender setting changed: {} -> {}", if old.is_empty() { "(none)" } else { &old }, if new.is_empty() { "(none)" } else { &new })
                 }
                 5001 => "Defender real-time protection disabled".to_string(),
-                1118 | 1119 => format!("Defender action failed: {}", threat),
+                1008 | 1118 | 1119 => format!("Defender action failed: {}", threat),
                 1117 | 1007 => format!("Defender action: {}", threat),
                 _ => format!("Defender detection: {}", threat),
             };

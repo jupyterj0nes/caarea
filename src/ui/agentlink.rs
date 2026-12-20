@@ -95,11 +95,35 @@ pub fn named_in_file(path: &Path) -> Result<Vec<Named>, String> {
     Ok(text.lines().filter_map(Named::parse).collect())
 }
 
+/// A path as two ways of writing it compare: absolute, `/` between its parts, no case.
+fn norm(path: &str) -> String {
+    let p = Path::new(path);
+    let whole = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf()) };
+    whole.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+/// Whether the case of agentc00pr in this folder already has this timeline: it lies under
+/// the folder of the case (what agentc00pr's own runs wrote, which `case.json` names by a
+/// relative path), or the case names it among its evidence.
+pub fn in_case(folder: &str, timeline: &Path) -> bool {
+    let want = norm(&timeline.to_string_lossy());
+    if want.starts_with(&format!("{}/", norm(folder))) {
+        return true;
+    }
+    let Ok(text) = std::fs::read_to_string(Path::new(folder).join("case.json")) else { return false };
+    let Ok(case) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+    case.get("evidence").and_then(|e| e.as_array()).is_some_and(|evidence| {
+        evidence.iter().any(|e| ["original_path", "hunted_copy"].iter().any(|key| e.get(*key).and_then(|p| p.as_str()).is_some_and(|p| !p.is_empty() && norm(p) == want)))
+    })
+}
+
 /// A row as agentc00pr is told of it.
 pub fn event_of_row(r: &Row) -> String {
     // a field with a comma would shift the ones after it, and `-` means nothing
     let clean = |s: &str| if s.contains(',') || s.contains('\n') || s.trim() == "-" { String::new() } else { s.trim().to_string() };
-    let user: &str = if r.target_user.is_empty() { &r.user } else { &r.target_user };
+    // agentc00pr compares USER with the target user of its row and with nothing else: the
+    // subject sent in its place would name a row agentc00pr does not find
+    let user: &str = &r.target_user;
     let command = if r.cmd.contains('\n') || r.cmd.contains('\r') { String::new() } else { r.cmd.trim().to_string() };
     let time = if r.secs.is_finite() { plain_time(&r.ts) } else { String::new() };
     format!("{},{},{},{},{},{}", time, clean(user), clean(&r.process), clean(&r.host), clean(&r.artifact), command)
@@ -253,10 +277,26 @@ mod tests {
     }
 
     #[test]
+    fn a_timeline_under_the_case_or_named_by_it_is_already_in_it() {
+        let d = std::env::temp_dir().join(format!("caarea_incase_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("case/processed")).unwrap();
+        let folder = d.join("case").to_string_lossy().to_string();
+        let elsewhere = d.join("Elsewhere").join("t.csv");
+        std::fs::write(d.join("case/case.json"), serde_json::json!({"evidence": [{"original_path": elsewhere.to_string_lossy().to_uppercase()}], "runs": [{"output": "processed/ws/caarea.csv"}]}).to_string()).unwrap();
+        // what agentc00pr wrote itself is named by a relative path: it is in the case by where it lies
+        assert!(in_case(&folder, &d.join("case/processed/ws/caarea.csv")));
+        assert!(in_case(&folder, &elsewhere), "named among the evidence, whatever the case of its letters");
+        assert!(!in_case(&folder, &d.join("other.csv")));
+        assert!(!in_case(&d.join("nothing").to_string_lossy(), &d.join("other.csv")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_row_told_to_agentc00pr_names_itself_back() {
         let r = row();
         let line = event_of_row(&r);
-        assert_eq!(line, "2026-11-03 09:14:31.250000,CONTOSO\\m.ortega,C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe,WS-FIN-07.contoso.local,evtx:4688,powershell -nop -w hidden -file C:\\Users\\Public\\stage.ps1, then");
+        assert_eq!(line, "2026-11-03 09:14:31.250000,,C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe,WS-FIN-07.contoso.local,evtx:4688,powershell -nop -w hidden -file C:\\Users\\Public\\stage.ps1, then");
         let n = Named::parse(&line).unwrap();
         assert_eq!(n.command, "powershell -nop -w hidden -file C:\\Users\\Public\\stage.ps1, then", "the command keeps its commas");
         assert!(n.matches(&r));
