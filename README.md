@@ -95,6 +95,7 @@ The rules only state what a documented source states: the expected-parent and al
 | Topic | Where |
 | :--- | :--- |
 | Every source, with event ids, keys and the notes on each | [docs/sources.md](docs/sources.md) |
+| Every artifact with its reference page: where it lives, what a row proves and what it does not | [docs/artifacts.md](docs/artifacts.md) |
 | The nineteen columns in masstin's verticals, the analysis tail, how to read the CSV | [docs/csv-format.md](docs/csv-format.md) |
 | Process hunting: rules, process tree, how `hunt_score` is measured, the clean reference | [docs/hunting.md](docs/hunting.md) |
 | Carving: what is looked for in raw bytes and how a structure proves itself | [docs/carving.md](docs/carving.md) |
