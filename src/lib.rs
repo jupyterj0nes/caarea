@@ -207,6 +207,16 @@ fn resolve_time_window(
     start_time: Option<&str>,
     end_time: Option<&str>,
 ) -> Result<(Option<String>, Option<String>), String> {
+    if toi.is_some() && (start_time.is_some() || end_time.is_some()) {
+        return Err("❌ Error: --toi cannot be given with --start-time or --end-time: one says a moment and a width, the others the two ends".to_string());
+    }
+    for (name, value, is_end) in [("--start-time", start_time, false), ("--end-time", end_time, true)] {
+        if let Some(v) = value {
+            if utils::parse_toi_bound(v, is_end).is_none() {
+                return Err(format!("❌ Error: cannot parse {} value '{}' (a date such as 2026-11-03, or a date and time such as 2026-11-03T09:30:00Z)", name, v));
+            }
+        }
+    }
     if let Some(center) = toi {
         let center_dt = utils::parse_flexible_time(center)
             .ok_or_else(|| format!("❌ Error: cannot parse --toi value '{}'", center))?;
@@ -365,10 +375,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let silent = matches.get_flag("silent") || progress_json;
     let overwrite = matches.get_flag("overwrite");
     let toi = matches.get_one::<String>("toi").map(|s| s.as_str());
-    let toi_window: f64 = matches
-        .get_one::<String>("toi_window")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(24.0);
+    let toi_window: f64 = match matches.get_one::<String>("toi_window") {
+        Some(s) => s.trim().parse().map_err(|_| format!("❌ Error: cannot parse --toi-window value '{}' (a number of hours, such as 6 or 0.5)", s))?,
+        None => 24.0,
+    };
     let start_arg = matches.get_one::<String>("start_time").map(|s| s.as_str());
     let end_arg = matches.get_one::<String>("end_time").map(|s| s.as_str());
     let tz_override: Option<HostTimezone> = match matches.get_one::<String>("tz") {
@@ -410,6 +420,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .get_one::<String>("hunt_output")
         .cloned()
         .unwrap_or_else(|| hunt::default_findings_path(output));
+    if !hunt && matches.get_one::<String>("hunt_output").is_some() {
+        return Err("❌ Error: --hunt-output says where the findings go, and without --hunt there are none. Add --hunt.".into());
+    }
+    if matches.get_flag("process_tree") {
+        let table = hunt::tree::default_process_table_path(output);
+        if Path::new(&table).exists() && !overwrite {
+            return Err(format!("❌ Error: Process table file '{}' already exists. Use '--overwrite' to replace it.", table).into());
+        }
+    }
     if hunt && Path::new(&hunt_output).exists() && !overwrite {
         return Err(format!("❌ Error: Hunt output file '{}' already exists. Use '--overwrite' to replace it.", hunt_output).into());
     }
@@ -844,5 +863,9 @@ mod tests {
         assert_eq!(s2.as_deref(), Some("2025-01-01"));
         assert!(e2.is_none());
         assert!(resolve_time_window(Some("not a date"), 1.0, None, None).is_err());
+        // an end that is no date, and a moment given with an end, are said, not ignored
+        assert!(resolve_time_window(None, 24.0, Some("yesterday"), None).unwrap_err().contains("--start-time"));
+        assert!(resolve_time_window(None, 24.0, None, Some("32/13/2026")).unwrap_err().contains("--end-time"));
+        assert!(resolve_time_window(Some("2026-09-24T12:00:00Z"), 6.0, Some("2025-01-01"), None).unwrap_err().contains("--toi"));
     }
 }

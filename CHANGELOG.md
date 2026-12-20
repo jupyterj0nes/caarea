@@ -8,6 +8,10 @@
 - Under a command line that carries `-EncodedCommand`, the side panel shows the script decoded, with its own copy button.
 - Choosing a host with no process start no longer closes the window, and "Go to the worst" reaches its row with a host chosen (from the review).
 
+### Options that cannot be honoured are refused, not ignored
+
+A `--start-time` or `--end-time` that is no date ran before with no filter at all, and `--toi-window abc` ran as 24 hours. Now each stops the run with its name, as do `--toi` given with `--start-time` or `--end-time` and `--hunt-output` without `--hunt`. `--process-tree` no longer replaces an existing `<output>.procs.csv` without `--overwrite`.
+
 ### Linux: processes that dumped core, units started in text syslog
 
 - **Core dumps**: `systemd-coredump` in the journal (executable, command line, signal, uid, PID of the process that died) and in text syslog.

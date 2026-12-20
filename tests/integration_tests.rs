@@ -163,3 +163,39 @@ fn test_triage_zip_ingest() {
     drop(workspace);
     let _ = std::fs::remove_file(&temp_zip_path);
 }
+
+/// An option that cannot do what it says is refused with its name, not ignored.
+#[test]
+fn options_that_cannot_be_honoured_are_refused_by_name() {
+    let d = std::env::temp_dir().join(format!("caarea_opts_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("ev")).unwrap();
+    let out = d.join("t.csv");
+    let run = |extra: &[&str]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea"))
+            .args(["-d", d.join("ev").to_str().unwrap(), "-o", out.to_str().unwrap(), "--overwrite", "--silent"])
+            .args(extra)
+            .output()
+            .unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+    for (extra, named) in [
+        (&["--start-time", "yesterday"][..], "--start-time"),
+        (&["--end-time", "32/13/2026"][..], "--end-time"),
+        (&["--toi", "2026-11-03T09:00:00Z", "--toi-window", "abc"][..], "--toi-window"),
+        (&["--toi", "2026-11-03T09:00:00Z", "--start-time", "2026-11-01"][..], "--toi cannot"),
+        (&["--hunt-output", d.join("h.csv").to_str().unwrap()][..], "--hunt-output"),
+    ] {
+        let (ok, said) = run(extra);
+        assert!(!ok && said.contains(named), "{:?}: {}", extra, said);
+    }
+    // a process table already there is not replaced without --overwrite
+    std::fs::write(d.join("t.procs.csv"), "kept").unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea"))
+        .args(["-d", d.join("ev").to_str().unwrap(), "-o", d.join("t.csv").to_str().unwrap(), "--process-tree", "--silent"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert_eq!(std::fs::read_to_string(d.join("t.procs.csv")).unwrap(), "kept");
+    let _ = std::fs::remove_dir_all(&d);
+}
