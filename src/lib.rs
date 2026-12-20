@@ -326,6 +326,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 renderer: matches.get_one::<String>("ui_renderer").cloned(),
                 shot: matches.get_one::<String>("ui_shot").map(std::path::PathBuf::from),
                 shot_after: matches.get_one::<f64>("ui_shot_after").copied(),
+                shot_scale: matches.get_one::<f32>("ui_shot_scale").copied().unwrap_or(1.0),
             };
             return ui::run(start).map_err(|e| e.into());
         }

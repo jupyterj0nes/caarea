@@ -132,7 +132,7 @@ The CSV names the parent of a process but not its PID, so it cannot say which of
 | `--ui-fire` | Fire your rules once the timeline has opened. |
 | `--ui-sources` | The tracks of the timeline opened into every source of execution. |
 | `--ui-still` | No motion: the same picture, nothing moves, and the window sleeps. Also the `Motion` box. |
-| `--ui-renderer glow\|software` | `glow` draws on the GPU; `software` on the CPU, for a remote desktop or a machine without a usable GPU. Chosen by itself when not given. |
+| `--ui-renderer glow\|software\|picture` | `glow` draws on the GPU; `software` on the CPU, for a remote desktop or a machine without a usable GPU. Chosen by itself when not given. `picture` opens no window: the same frames are drawn in memory until the picture `--ui-shot` asks for is written, for a host with no screen (a server over SSH, a build machine). `--ui-shot-scale 2` doubles its pixels (3000 x 1880). |
 | `--ui-shot <PNG>` `--ui-shot-after <SECONDS>` | Save a picture of the window and close. Without the seconds, the picture waits for the run to end. |
 
 ## `--progress-json`

@@ -206,8 +206,8 @@ pub fn build_cli() -> Command {
                 .value_name("RENDERER")
                 .requires("ui")
                 .help_heading("Window")
-                .value_parser(["glow", "software"])
-                .help("What draws the window: glow (OpenGL) or software (the CPU: a remote desktop, a machine without a GPU). Default: decided from the machine"),
+                .value_parser(["glow", "software", "picture"])
+                .help("What draws the window: glow (OpenGL), software (the CPU: a remote desktop, a machine without a GPU) or picture (no window at all: the frames are drawn in memory until the picture --ui-shot asks for is written, for a host with no screen). Default: decided from the machine"),
         )
         .arg(
             Arg::new("ui_shot")
@@ -292,6 +292,15 @@ pub fn build_cli() -> Command {
                 .help_heading("Window")
                 .value_parser(clap::value_parser!(f64))
                 .help("Seconds to wait before the picture (default 2)"),
+        )
+        .arg(
+            Arg::new("ui_shot_scale")
+                .long("ui-shot-scale")
+                .value_name("FACTOR")
+                .requires("ui_shot")
+                .help_heading("Window")
+                .value_parser(clap::value_parser!(f32))
+                .help("With --ui-renderer picture: pixels for each point of the picture, 1 to 3 (default 1: 1500 x 940; 2 gives 3000 x 1880)"),
         )
         .arg(
             Arg::new("follow_links")

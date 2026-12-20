@@ -70,11 +70,13 @@ pub struct StartOptions {
     pub still: bool,
     /// The tracks opened into every source of execution (`--ui-sources`).
     pub sources: bool,
-    /// `glow` or `software`; decided from the machine when empty.
+    /// `glow`, `software` or `picture`; decided from the machine when empty.
     pub renderer: Option<String>,
     /// Save a picture of the window here and close.
     pub shot: Option<PathBuf>,
     pub shot_after: Option<f64>,
+    /// Pixels for each point of the picture `--ui-renderer picture` draws (`--ui-shot-scale`).
+    pub shot_scale: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2822,6 +2824,7 @@ pub fn run(start: StartOptions) -> Result<(), String> {
     match start.renderer.as_deref().unwrap_or("") {
         "glow" => gpu(start),
         "software" => software("asked for", start),
+        "picture" => picture(start),
         _ => {
             let (on_cpu, why) = softwin::should_draw_on_cpu();
             if on_cpu {
@@ -2836,6 +2839,65 @@ pub fn run(start: StartOptions) -> Result<(), String> {
                 }
             }
         }
+    }
+}
+
+/// The window with no screen at all (`--ui-renderer picture`): the same frames, drawn by the
+/// CPU into memory, until the picture `--ui-shot` asks for is written. For a server with no
+/// display, a build machine, a sandbox: wherever a window cannot open and a picture of it
+/// is still wanted.
+fn picture(start: StartOptions) -> Result<(), String> {
+    use softwin::soft::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+    if start.shot.is_none() {
+        return Err("--ui-renderer picture opens no window: it needs --ui-shot <PNG> to have something to do".to_string());
+    }
+    let scale = start.shot_scale.clamp(1.0, 3.0);
+    let size = vec2(1500.0, 940.0);
+    let (w, h) = ((size.x * scale).round() as usize, (size.y * scale).round() as usize);
+    let ctx = egui::Context::default();
+    let mut app = App::new(&ctx, format!("the CPU, no screen ({})", softwin::simd_name()), start);
+    let mut render = EguiSoftwareRender::new(ColorFieldOrder::Rgba);
+    let fill = ctx.global_style().visuals.panel_fill;
+    let mut pixels = vec![[fill.r(), fill.g(), fill.b(), 255]; w * h];
+    let began = std::time::Instant::now();
+    loop {
+        let area = Rect::from_min_size(pos2(0.0, 0.0), size);
+        let mut raw = egui::RawInput { screen_rect: Some(area), time: Some(began.elapsed().as_secs_f64()), focused: true, ..Default::default() };
+        let info = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+        info.native_pixels_per_point = Some(scale);
+        info.inner_rect = Some(area);
+        info.focused = Some(true);
+        let mut out = ctx.run_ui(raw, |ui| app.frame(ui));
+        let mut textures = std::mem::take(&mut out.textures_delta);
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        {
+            let mut target = BufferMutRef::new(&mut pixels, w, h);
+            render.render(&mut target, &prims, &textures, out.pixels_per_point);
+        }
+        // the rasteriser read the texture changes without taking them: they are done with
+        textures.clear();
+        let mut close = false;
+        if let Some(vo) = out.viewport_output.remove(&egui::ViewportId::ROOT) {
+            for command in vo.commands {
+                match command {
+                    egui::ViewportCommand::Screenshot(callback) => {
+                        let rgba: Vec<u8> = pixels.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+                        callback.complete(Arc::new(egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba)));
+                    }
+                    egui::ViewportCommand::Close => close = true,
+                    _ => {}
+                }
+            }
+        }
+        if close {
+            app.closing();
+            return Ok(());
+        }
+        if began.elapsed() > std::time::Duration::from_secs(900) {
+            app.closing();
+            return Err("the picture was not taken in fifteen minutes: what was opening did not end".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(16));
     }
 }
 
@@ -2945,6 +3007,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn the_window_is_drawn_into_a_picture_with_no_screen() {
+        let d = dir("picture");
+        let csv = timeline(&d, "t.csv", 40, "\n");
+        let png = d.join("shot.png");
+        picture(StartOptions { timelines: vec![csv.clone()], shot: Some(png.clone()), shot_after: Some(0.3), still: true, ..Default::default() }).unwrap();
+        assert_eq!(image::image_dimensions(&png).unwrap(), (1500, 940));
+        // not one flat colour: the header, the tracks and the rows are in it
+        let img = image::open(&png).unwrap().to_rgba8();
+        let first = *img.get_pixel(0, 0);
+        assert!(img.pixels().filter(|p| **p != first).count() > 20_000, "the picture is empty");
+        // twice the pixels for each point
+        let big = d.join("big.png");
+        picture(StartOptions { timelines: vec![csv], shot: Some(big.clone()), shot_after: Some(0.3), shot_scale: 2.0, still: true, ..Default::default() }).unwrap();
+        assert_eq!(image::image_dimensions(&big).unwrap(), (3000, 1880));
+        // with no picture asked for there is nothing to do, and it says so
+        assert!(picture(StartOptions::default()).unwrap_err().contains("--ui-shot"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A timeline of `n` rows on two hosts, a minute apart; every tenth row is whoami.

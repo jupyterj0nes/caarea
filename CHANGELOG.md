@@ -108,6 +108,10 @@ A symbolic link or a junction under a folder given with `-d` is followed only wh
 - Defender behaviour-monitoring blocks (`BEGIN BM telemetry` ... `END BM telemetry`) are carved, plain or compressed: the process a block names, with its PID, at its `ProcessCreationTime`. A block cut short is kept only when image, PID and creation time are in the whole lines left, and is left out when the whole block is in the run too.
 - `CAAREA_TIMING=1` splits the time of a carve by source. The aligned scan has a one-word first test: 0.8 s to 0.7 s on the two test images, with the new text carving in.
 
+### A picture of the window where there is no screen
+
+`--ui-shot` needed a window to open, so it could not run over SSH, on a build machine or in a sandbox. `--ui-renderer picture` opens none: the same frames are drawn by the CPU in memory until the picture is written, 1500 x 940, or more with `--ui-shot-scale` (2 gives 3000 x 1880). Every `--ui-*` option that says what the window opens on works with it.
+
 ### The hunt reads the command line
 
 The rules judged who started a process and where its program lives. They now read what the command says (`src/hunt/command.rs`, rule ids `CMD-`): on every source that keeps a command, Security 4688 with command-line auditing, Sysmon 1, the PowerShell logs and histories, service and task events, auditd, shell histories.
