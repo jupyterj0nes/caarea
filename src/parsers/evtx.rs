@@ -480,6 +480,22 @@ pub fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// The named pipes through which a command is run on this host from another: what each
+/// one is, for a 5145 on `IPC$`. Anything else opened on a share is not execution.
+fn remote_exec_pipe(pipe: &str) -> Option<&'static str> {
+    let p = pipe.trim_start_matches('\\').to_ascii_lowercase();
+    Some(match p.as_str() {
+        "svcctl" => "the service control manager (a service made or started remotely: PsExec, sc, smbexec)",
+        "atsvc" => "the task scheduler (a task made remotely: at, schtasks, atexec)",
+        "winreg" => "the remote registry",
+        "wkssvc" | "srvsvc" | "samr" | "lsarpc" | "netlogon" | "spoolss" | "browser" | "eventlog" | "epmapper" | "lsass" | "ntsvcs" | "netdfs" | "dnsserver" | "efsrpc" | "protected_storage" | "initshutdown" | "w32time" | "trkwks" | "msgsvc" | "plugplay" | "scerpc" | "wkssvc " => return None,
+        _ if p.starts_with("psexesvc") => "PsExec's service",
+        _ if p.starts_with("paexec") || p.starts_with("remcom") || p.starts_with("csexec") => "a PsExec clone's service",
+        _ if p.starts_with("msse-") || p.starts_with("postex_") || p.starts_with("status_") || p.starts_with("msagent_") => "a pipe name Cobalt Strike uses by default",
+        _ => return None,
+    })
+}
+
 /// Decides whether a (provider, event id) pair is an execution artifact and names it.
 pub fn classify_event(provider: &str, event_id: u64) -> Option<String> {
     let p = provider.to_ascii_lowercase();
@@ -488,6 +504,9 @@ pub fn classify_event(provider: &str, event_id: u64) -> Option<String> {
     let label = match event_id {
         // Security: process start/stop, service install, scheduled task lifecycle, audit log cleared
         4688 | 4689 | 4697..=4702 if unknown || has("security-auditing") => format!("evtx:{}", event_id),
+        // Security: a program that logs on with other credentials (runas, schtasks, psexec), a
+        // logon process registered with LSA, a named pipe of remote execution opened over SMB
+        4648 | 4611 | 5145 if has("security-auditing") => format!("evtx:{}", event_id),
         // Boot markers: the audit subsystem starting (Security) and the kernel's own start
         // (System, Kernel-General). The process tree closes every PID at a boot.
         4608 if unknown || has("security-auditing") => "evtx:4608".to_string(),
@@ -495,24 +514,53 @@ pub fn classify_event(provider: &str, event_id: u64) -> Option<String> {
         1102 if unknown || has("eventlog") => "evtx:1102".to_string(),
         // System: services and log clearing
         7045 | 7034 | 7036 if unknown || has("service control manager") => format!("evtx:{}", event_id),
+        // a service that did not start, one that died and what was done about it, a start type changed
+        7000 | 7009 | 7031 | 7040 if has("service control manager") => format!("evtx:{}", event_id),
+        // who shut the machine down, and with which program
+        1074 if p == "user32" => "evtx:1074".to_string(),
         104 if has("eventlog") => "evtx:104".to_string(),
         // Application: installers and crashes
         1033 | 1034 | 11707 | 11724 if has("msiinstaller") => format!("evtx:msi:{}", event_id),
+        // an installer transaction beginning (the package and the PID that asked), one that failed
+        1040 | 11708 if has("msiinstaller") => format!("evtx:msi:{}", event_id),
+        // a program that could not start for its side-by-side manifest: an attempt to run it
+        33 if p == "sidebyside" => "evtx:sidebyside:33".to_string(),
+        // SQL Server: a configuration option changed (xp_cmdshell)
+        15457 if p.starts_with("mssql") => "evtx:mssql:15457".to_string(),
+        // Program Compatibility Assistant and the compatibility fixes applied to a program
+        17 if has("program-compatibility-assistant") => "evtx:pca:17".to_string(),
+        500 if has("application-experience") => "evtx:appexp:500".to_string(),
+        // the spooler: a driver added, a plug-in library it could not load
+        316 | 808 if has("printservice") => format!("evtx:print:{}", event_id),
         1000 if has("application error") => "evtx:1000".to_string(),
         1001 if has("windows error reporting") => "evtx:1001".to_string(),
         // PowerShell classic, module logging and script blocks
         400 | 800 if unknown || p == "powershell" => format!("evtx:{}", event_id),
-        4103 | 4104 if unknown || has("microsoft-windows-powershell") => format!("evtx:powershell:{}", event_id),
+        // the engine stopping, and each provider it starts: both carry the host's command line
+        403 | 600 if p == "powershell" => format!("evtx:{}", event_id),
+        // PowerShell 7 logs under its own provider name, `PowerShellCore`
+        4103 | 4104 if unknown || has("microsoft-windows-powershell") || p == "powershellcore" => format!("evtx:powershell:{}", event_id),
+        // an error with its context, and the pipe every PowerShell process opens when it starts
+        4100 | 53504 if has("microsoft-windows-powershell") || p == "powershellcore" => format!("evtx:powershell:{}", event_id),
         // Run / RunOnce commands executed by the shell
         9707 | 9708 if has("shell-core") => format!("evtx:shell:{}", event_id),
         // AppLocker: EXE/DLL (8002-8004), MSI/script (8005-8007), packaged apps (8020-8022)
         8002..=8007 | 8020..=8022 if has("applocker") => format!("evtx:applocker:{}", event_id),
         // Defender: detection, action taken, suspicious behaviour
         1015 | 1116 | 1117 if has("windows defender") => format!("evtx:defender:{}", event_id),
+        // the older detection and action events, an action that failed, protection switched
+        // off, a setting changed (an exclusion added)
+        1006..=1008 | 1118 | 1119 | 5001 | 5007 if has("windows defender") => format!("evtx:defender:{}", event_id),
         // Sysmon: process create/terminate, driver load, image load, file create
         1 | 5 | 6 | 7 | 11 if has("sysmon") => format!("evtx:sysmon:{}", event_id),
+        // Sysmon, what a running process did: changed a file's creation time (2), connected
+        // (3), started a thread in another process (8), opened another process (10), wrote
+        // a named stream (15), created a pipe (17), a WMI filter, consumer or binding
+        // (19-21), asked DNS (22), deleted a file (23, 26), was tampered with (25), had an
+        // executable blocked (27), shredded (28) or detected (29)
+        2 | 3 | 8 | 10 | 15 | 17 | 19..=23 | 25..=29 if has("sysmon") => format!("evtx:sysmon:{}", event_id),
         // Task Scheduler operational log
-        100 | 102 | 106 | 107 | 108 | 118 | 119 | 129 | 140 | 141 | 200 | 201 if has("taskscheduler") => {
+        100 | 102 | 106 | 107 | 108 | 110 | 118 | 119 | 129 | 140 | 141 | 142 | 200 | 201 if has("taskscheduler") => {
             format!("evtx:taskscheduler:{}", event_id)
         }
         // WMI: provider loaded, query, permanent/temporary consumers
@@ -894,7 +942,16 @@ pub fn extract_event_value(parsed: &Value) -> Option<Event> {
             let path = fx(&["Path"]);
             let action = fx(&["Action Name", "ActionName", "Action_Name"]);
             let category = fx(&["Category Name", "CategoryName", "Category_Name"]);
-            let mut text = format!("Defender {}: {}", if event_id == 1117 { "action" } else { "detection" }, threat);
+            let mut text = match event_id {
+                5007 => {
+                    let (old, new) = (fx(&["Old Value", "OldValue"]), fx(&["New Value", "NewValue"]));
+                    format!("Defender setting changed: {} -> {}", if old.is_empty() { "(none)" } else { &old }, if new.is_empty() { "(none)" } else { &new })
+                }
+                5001 => "Defender real-time protection disabled".to_string(),
+                1118 | 1119 => format!("Defender action failed: {}", threat),
+                1117 | 1007 => format!("Defender action: {}", threat),
+                _ => format!("Defender detection: {}", threat),
+            };
             if !category.is_empty() {
                 text.push_str(&format!(" [{}]", category));
             }
@@ -945,7 +1002,7 @@ pub fn extract_event_value(parsed: &Value) -> Option<Event> {
             subject_username = f.get("User").cloned().unwrap_or_default();
             commandline = Some(format!("File created: {}", f.get("TargetFilename").map(|s| s.as_str()).unwrap_or("")));
         }
-        "evtx:taskscheduler:100" | "evtx:taskscheduler:102" | "evtx:taskscheduler:107" | "evtx:taskscheduler:108"
+        "evtx:taskscheduler:100" | "evtx:taskscheduler:102" | "evtx:taskscheduler:107" | "evtx:taskscheduler:108" | "evtx:taskscheduler:110" | "evtx:taskscheduler:142"
         | "evtx:taskscheduler:118" | "evtx:taskscheduler:119" | "evtx:taskscheduler:140" | "evtx:taskscheduler:141" => {
             processname = f.get("TaskName").cloned().unwrap_or_default();
             subject_username = first_nonempty(&f, &["UserContext", "UserName"]).cloned().unwrap_or_default();
@@ -956,7 +1013,9 @@ pub fn extract_event_value(parsed: &Value) -> Option<Event> {
                 108 => "Task triggered by event",
                 118 => "Task triggered at system start",
                 119 => "Task triggered at logon",
+                110 => "Task run by a user",
                 140 => "Task updated",
+                142 => "Task disabled",
                 _ => "Task deleted",
             };
             commandline = Some(format!("{}: {}", what, processname));
@@ -1028,6 +1087,200 @@ pub fn extract_event_value(parsed: &Value) -> Option<Event> {
             ));
             subject_username = security_user.clone().unwrap_or_default();
             parentprocessname = "svchost.exe (BITS)".to_string();
+        }
+        "evtx:403" | "evtx:600" => {
+            let text = f.get("Data").cloned().unwrap_or_default();
+            let kv = kv_lines(&text);
+            let host_app = kv.get("HostApplication").cloned().unwrap_or_default();
+            processname = host_app.split_whitespace().next().unwrap_or("powershell.exe").trim_matches('"').to_string();
+            commandline = Some(if event_id == 403 {
+                format!("PowerShell engine stopped: {}", host_app)
+            } else {
+                format!("PowerShell provider {} started: {}", kv.get("ProviderName").map(|s| s.as_str()).unwrap_or("?"), host_app)
+            });
+            subject_username = security_user.clone().unwrap_or_default();
+            parentprocessname = "powershell.exe".to_string();
+            pid = execution_pid;
+        }
+        "evtx:powershell:4100" => {
+            let ctx = kv_lines_spaced(f.get("ContextInfo").map(|s| s.as_str()).unwrap_or(""));
+            let get = |k: &str| ctx.get(k).cloned().unwrap_or_default();
+            processname = first_nonempty(&ctx, &["Script Name", "Command Name"]).cloned().unwrap_or_else(|| "PowerShell error".to_string());
+            let message = f.get("Payload").cloned().unwrap_or_default();
+            commandline = Some(format!("PowerShell error in {}: {}", get("Host Application"), message.lines().next().unwrap_or("").trim()));
+            subject_username = get("User");
+            parentprocessname = "powershell.exe".to_string();
+            pid = execution_pid;
+        }
+        "evtx:powershell:53504" => {
+            // "Windows PowerShell has started an IPC listening thread on process <pid> in AppDomain <name>"
+            pid = f.get("param1").map(|s| parse_pid(s)).unwrap_or(execution_pid);
+            processname = "powershell.exe".to_string();
+            commandline = Some(format!("PowerShell started (IPC thread, AppDomain {})", f.get("param2").map(|s| s.as_str()).unwrap_or("?")));
+            subject_username = security_user.clone().unwrap_or_default();
+        }
+        "evtx:4648" => {
+            processname = f.get("ProcessName").cloned().unwrap_or_default();
+            pid = f.get("ProcessId").map(|s| parse_pid(s)).unwrap_or(0);
+            subject_username = domain_user(f.get("SubjectDomainName"), f.get("SubjectUserName"));
+            target_username = domain_user(f.get("TargetDomainName"), f.get("TargetUserName"));
+            let server = f.get("TargetServerName").cloned().unwrap_or_default();
+            let from = f.get("IpAddress").cloned().filter(|a| !matches!(a.as_str(), "" | "-")).map(|a| format!(", from {}", a)).unwrap_or_default();
+            commandline = Some(format!("Logon with explicit credentials as {} to {}{}", target_username, if server.is_empty() { "?" } else { &server }, from));
+        }
+        "evtx:4611" => {
+            processname = f.get("LogonProcessName").cloned().unwrap_or_default();
+            subject_username = domain_user(f.get("SubjectDomainName"), f.get("SubjectUserName"));
+            commandline = Some(format!("Logon process registered with LSA: {}", processname));
+            parentprocessname = "lsass.exe".to_string();
+        }
+        "evtx:5145" => {
+            // a file share is opened thousands of times a day: only the pipes that carry
+            // remote execution are an execution artefact
+            let pipe = f.get("RelativeTargetName").cloned().unwrap_or_default();
+            let share = f.get("ShareName").cloned().unwrap_or_default();
+            let what = remote_exec_pipe(&pipe)?;
+            if !share.to_ascii_lowercase().ends_with("ipc$") {
+                return None;
+            }
+            processname = pipe.clone();
+            subject_username = domain_user(f.get("SubjectDomainName"), f.get("SubjectUserName"));
+            commandline = Some(format!("Pipe {} opened over SMB from {}: {}", pipe, f.get("IpAddress").map(|s| s.as_str()).unwrap_or("?"), what));
+            parentprocessname = "SMB".to_string();
+        }
+        "evtx:7000" | "evtx:7009" | "evtx:7031" | "evtx:7040" => {
+            let p = |k: &str| f.get(k).cloned().unwrap_or_default();
+            let (service, said) = match event_id {
+                7000 => (p("param1"), format!("Service failed to start: {}", p("param2"))),
+                7009 => (p("param2"), format!("Service did not answer the start request within {} ms", p("param1"))),
+                7031 => (p("param1"), format!("Service terminated unexpectedly ({} time(s)); recovery action after {} ms: {}", p("param2"), p("param3"), p("param5"))),
+                _ => {
+                    // start types flip all day (BITS, updates): only a service taken out
+                    // of, or put into, `disabled` says something
+                    if !p("param2").contains("disabled") && !p("param3").contains("disabled") {
+                        return None;
+                    }
+                    (p("param1"), format!("Service start type changed from {} to {}", p("param2"), p("param3")))
+                }
+            };
+            processname = service;
+            commandline = Some(said);
+            subject_username = security_user.clone().unwrap_or_default();
+            parentprocessname = "services.exe".to_string();
+        }
+        "evtx:1074" => {
+            let d = data_lines(&f);
+            // "C:\Windows\system32\winlogon.exe (HOSTNAME)", host, reason, code, type, [comment], user
+            processname = nth(&d, 0).rsplit_once(" (").map(|(a, _)| a.to_string()).unwrap_or_else(|| nth(&d, 0));
+            subject_username = d.last().cloned().unwrap_or_default();
+            commandline = Some(format!("Shutdown asked ({}): {}", nth(&d, 4), nth(&d, 2)));
+        }
+        "evtx:msi:1040" | "evtx:msi:11708" => {
+            let d = data_lines(&f);
+            if event_id == 1040 {
+                processname = nth(&d, 0);
+                pid = parse_pid(&nth(&d, 1));
+                commandline = Some(format!("MSI transaction begins: {} (client PID {})", nth(&d, 0), nth(&d, 1)));
+            } else {
+                processname = "msiexec.exe".to_string();
+                commandline = Some(format!("MSI: {}", nth(&d, 0)));
+            }
+            subject_username = security_user.clone().unwrap_or_default();
+            parentprocessname = "msiexec.exe".to_string();
+        }
+        "evtx:sidebyside:33" => {
+            let d = data_lines(&f);
+            processname = d.iter().find(|l| l.contains('\\') && !l.contains("processorArchitecture")).cloned().unwrap_or_default();
+            commandline = Some(format!("Could not start (side-by-side): dependent assembly {} not found", nth(&d, 0)));
+            subject_username = security_user.clone().unwrap_or_default();
+        }
+        "evtx:mssql:15457" => {
+            let d = data_lines(&f);
+            processname = "sqlservr.exe".to_string();
+            commandline = Some(format!("SQL Server option '{}' changed from {} to {}", nth(&d, 0), nth(&d, 1), nth(&d, 2)));
+            subject_username = security_user.clone().unwrap_or_default();
+        }
+        "evtx:pca:17" | "evtx:appexp:500" => {
+            processname = f.get("ExePath").cloned().unwrap_or_default();
+            pid = f.get("ProcessId").map(|s| parse_pid(s)).unwrap_or(0);
+            commandline = Some(if event_id == 17 {
+                format!("Program Compatibility Assistant: {}", f.get("ResolverName").map(|s| s.as_str()).unwrap_or("?"))
+            } else {
+                format!("Compatibility fix applied: {}", f.get("FixName").map(|s| s.as_str()).unwrap_or("?"))
+            });
+            subject_username = security_user.clone().unwrap_or_default();
+        }
+        "evtx:print:316" | "evtx:print:808" => {
+            if event_id == 808 {
+                processname = f.get("PluginDllName").cloned().unwrap_or_default();
+                commandline = Some(format!("The spooler could not load the plug-in (error {})", f.get("ErrorCode").map(|s| s.as_str()).unwrap_or("?")));
+            } else {
+                processname = f.get("Param1").cloned().unwrap_or_default();
+                commandline = Some(format!("Printer driver added ({}): {}", f.get("Param2").map(|s| s.as_str()).unwrap_or(""), f.get("Param4").map(|s| s.as_str()).unwrap_or("")));
+            }
+            subject_username = security_user.clone().unwrap_or_default();
+            parentprocessname = "spoolsv.exe".to_string();
+        }
+        "evtx:sysmon:8" | "evtx:sysmon:10" => {
+            processname = f.get("SourceImage").cloned().unwrap_or_default();
+            pid = f.get("SourceProcessId").map(|s| parse_pid(s)).unwrap_or(0);
+            subject_username = first_nonempty(&f, &["SourceUser", "User"]).cloned().unwrap_or_default();
+            let target = f.get("TargetImage").map(|s| s.as_str()).unwrap_or("?");
+            let target_pid = f.get("TargetProcessId").map(|s| s.as_str()).unwrap_or("?");
+            commandline = Some(if event_id == 8 {
+                format!("Thread started in another process: {} (PID {}), start address {} {}", target, target_pid, f.get("StartAddress").map(|s| s.as_str()).unwrap_or("?"), f.get("StartModule").map(|s| s.as_str()).unwrap_or(""))
+            } else {
+                format!("Process opened: {} (PID {}), access {}", target, target_pid, f.get("GrantedAccess").map(|s| s.as_str()).unwrap_or("?"))
+            });
+        }
+        "evtx:sysmon:19" | "evtx:sysmon:20" | "evtx:sysmon:21" => {
+            let g = |k: &str| f.get(k).map(|s| s.trim().trim_matches('"').replace("\\\\", "\\")).unwrap_or_default();
+            subject_username = g("User");
+            parentprocessname = "WMI".to_string();
+            let op = g("Operation");
+            match event_id {
+                19 => {
+                    processname = g("Name");
+                    commandline = Some(format!("WMI event filter {}: {} in {}", op, g("Query"), g("EventNamespace")));
+                }
+                20 => {
+                    // what the consumer runs is what gets executed
+                    let runs = g("Destination");
+                    processname = if g("Type").eq_ignore_ascii_case("Command Line") { runs.clone() } else { g("Name") };
+                    commandline = Some(format!("WMI event consumer {} ({}): {} runs {}", op, g("Type"), g("Name"), g("Destination")));
+                }
+                _ => {
+                    processname = g("Consumer");
+                    commandline = Some(format!("WMI filter bound to consumer ({}): {} -> {}", op, g("Filter"), g("Consumer")));
+                }
+            }
+        }
+        a if a.starts_with("evtx:sysmon:") && matches!(event_id, 2 | 3 | 15 | 17 | 22 | 23 | 25..=29) => {
+            processname = f.get("Image").cloned().unwrap_or_default();
+            pid = f.get("ProcessId").map(|s| parse_pid(s)).unwrap_or(0);
+            subject_username = f.get("User").cloned().unwrap_or_default();
+            let g = |k: &str| f.get(k).map(|s| s.as_str()).unwrap_or("");
+            commandline = Some(match event_id {
+                2 => format!("File creation time changed: {} from {} to {}", g("TargetFilename"), g("PreviousCreationUtcTime"), g("CreationUtcTime")),
+                3 => format!(
+                    "Network connection ({}, {}): {}:{} -> {}:{}{}",
+                    g("Protocol"),
+                    if g("Initiated") == "true" { "outbound" } else { "inbound" },
+                    g("SourceIp"),
+                    g("SourcePort"),
+                    g("DestinationIp"),
+                    g("DestinationPort"),
+                    if g("DestinationHostname").is_empty() { String::new() } else { format!(" ({})", g("DestinationHostname")) }
+                ),
+                15 => format!("Named stream written: {} ({})", g("TargetFilename"), if g("Contents").is_empty() { g("Hash") } else { g("Contents") }),
+                17 => format!("Pipe created: {}", g("PipeName")),
+                22 => format!("DNS query: {} -> {}", g("QueryName"), g("QueryResults")),
+                23 | 26 => format!("File deleted{}: {} ({})", if event_id == 23 { " and archived" } else { "" }, g("TargetFilename"), g("Hashes")),
+                25 => format!("Process image tampered with: {}", g("Type")),
+                27 => format!("Executable blocked from being written: {} ({})", g("TargetFilename"), g("Hashes")),
+                28 => format!("File shredding blocked: {} ({})", g("TargetFilename"), g("Hashes")),
+                _ => format!("Executable written: {} ({})", g("TargetFilename"), g("Hashes")),
+            });
         }
         _ => {}
     }
@@ -1258,6 +1511,49 @@ mod tests {
         assert_eq!(e.parentprocessname, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
         assert!(e.commandline.as_deref().unwrap().contains("http://evil/a.ps1"));
         assert_eq!(e.pid, 5544);
+    }
+
+    #[test]
+    fn what_a_running_process_did_and_what_was_asked_of_the_host() {
+        let ev = |provider: &str, id: u64, data: &str| extract_event(&format!(r##"{{"Event":{{{},"EventData":{}}}}}"##, system(provider, id, ""), data));
+        // Sysmon 10: who opened whom
+        let e = ev("Microsoft-Windows-Sysmon", 10, r##"{"SourceProcessId":5840,"SourceImage":"C:\\Users\\Public\\p.exe","TargetProcessId":612,"TargetImage":"C:\\Windows\\system32\\lsass.exe","GrantedAccess":"0x1010"}"##).unwrap();
+        assert_eq!((e.artifact.as_str(), e.processname.as_str(), e.pid), ("evtx:sysmon:10", "C:\\Users\\Public\\p.exe", 5840));
+        assert_eq!(e.commandline.as_deref(), Some("Process opened: C:\\Windows\\system32\\lsass.exe (PID 612), access 0x1010"));
+        // Sysmon 3
+        let e = ev("Microsoft-Windows-Sysmon", 3, r##"{"ProcessId":3008,"Image":"C:\\a.exe","User":"H\\u","Protocol":"tcp","Initiated":true,"SourceIp":"10.0.0.5","SourcePort":49947,"DestinationIp":"198.51.100.7","DestinationHostname":"","DestinationPort":443}"##).unwrap();
+        assert_eq!(e.commandline.as_deref(), Some("Network connection (tcp, outbound): 10.0.0.5:49947 -> 198.51.100.7:443"));
+        assert_eq!(e.subject_username, "H\\u");
+        // Sysmon 20: a command-line consumer is named after what it runs, a script one after itself
+        let e = ev("Microsoft-Windows-Sysmon", 20, r##"{"Operation":"Created","User":"H\\u","Name":" \"upd\"","Type":"Command Line","Destination":" \"C:\\\\Windows\\\\System32\\\\notepad.exe\""}"##).unwrap();
+        assert_eq!(e.processname, "C:\\Windows\\System32\\notepad.exe");
+        let e = ev("Microsoft-Windows-Sysmon", 20, r##"{"Operation":"Created","User":"H\\u","Name":" \"probe\"","Type":"Script","Destination":" \"var a=1\""}"##).unwrap();
+        assert_eq!(e.processname, "probe");
+        // 5145: only the pipes of remote execution, and only on IPC$
+        let pipe = |name: &str, share: &str| ev("Microsoft-Windows-Security-Auditing", 5145, &format!(r##"{{"SubjectUserName":"samir","SubjectDomainName":"3B","IpAddress":"172.16.66.25","ShareName":"{}","RelativeTargetName":"{}"}}"##, share, name));
+        let e = pipe("svcctl", "\\\\\\\\*\\\\IPC$").unwrap();
+        assert_eq!((e.artifact.as_str(), e.processname.as_str(), e.subject_username.as_str()), ("evtx:5145", "svcctl", "3B\\samir"));
+        assert!(e.commandline.as_deref().unwrap().starts_with("Pipe svcctl opened over SMB from 172.16.66.25"));
+        assert!(pipe("PSEXESVC-HOST-1234-stdin", "\\\\\\\\*\\\\IPC$").is_some());
+        assert!(pipe("srvsvc", "\\\\\\\\*\\\\IPC$").is_none() && pipe("report.docx", "\\\\\\\\*\\\\Share").is_none() && pipe("svcctl", "\\\\\\\\*\\\\C$").is_none());
+        // 4648
+        let e = ev("Microsoft-Windows-Security-Auditing", 4648, r##"{"SubjectUserName":"PC01$","SubjectDomainName":"EX","TargetUserName":"adm","TargetDomainName":"EX","TargetServerName":"dc01","ProcessId":"0x704","ProcessName":"C:\\Windows\\System32\\runas.exe","IpAddress":"-"}"##).unwrap();
+        assert_eq!((e.processname.as_str(), e.pid, e.target_username.as_str()), ("C:\\Windows\\System32\\runas.exe", 0x704, "EX\\adm"));
+        assert_eq!(e.commandline.as_deref(), Some("Logon with explicit credentials as EX\\adm to dc01"));
+        // services
+        let e = ev("Service Control Manager", 7009, r##"{"param1":"30000","param2":"yagfag"}"##).unwrap();
+        assert_eq!((e.processname.as_str(), e.commandline.as_deref()), ("yagfag", Some("Service did not answer the start request within 30000 ms")));
+        assert!(ev("Service Control Manager", 7040, r##"{"param1":"BITS","param2":"auto start","param3":"demand start","param4":"BITS"}"##).is_none());
+        let e = ev("Service Control Manager", 7040, r##"{"param1":"RemoteRegistry","param2":"disabled","param3":"auto start","param4":"RemoteRegistry"}"##).unwrap();
+        assert_eq!(e.commandline.as_deref(), Some("Service start type changed from disabled to auto start"));
+        // PowerShell 7 logs under PowerShellCore
+        assert_eq!(classify_event("PowerShellCore", 4104).as_deref(), Some("evtx:powershell:4104"));
+        // Defender: an exclusion added
+        let e = ev("Microsoft-Windows-Windows Defender", 5007, r##"{"Old Value":"","New Value":"HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths\\C:\\TOOLS = 0x0"}"##).unwrap();
+        assert_eq!(e.commandline.as_deref(), Some("Defender setting changed: (none) -> HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths\\C:\\TOOLS = 0x0"));
+        // a shutdown: the program, the kind, who
+        let e = ev("USER32", 1074, r##"{"Data":{"#text":["C:\\Windows\\system32\\shutdown.exe (HOST)","HOST","No title for this reason could be found","0x800000ff","restart","","HOST\\adm"]}}"##).unwrap();
+        assert_eq!((e.processname.as_str(), e.subject_username.as_str()), ("C:\\Windows\\system32\\shutdown.exe", "HOST\\adm"));
     }
 
     #[test]

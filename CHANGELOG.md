@@ -2,6 +2,20 @@
 
 ## v0.5.0 (2026-12-14)
 
+### Forty more event ids: what a running process did, and what was asked of the host
+
+Read from the event logs now, each mapped from real records of public attack samples and tested:
+
+- **Sysmon**: 2 (creation time changed), 3 (network connection), 8 (thread started in another process), 10 (process opened: who read LSASS), 15 (named stream), 17 (pipe created), 19 / 20 / 21 (WMI filter, consumer, binding: the consumer row is named after what it runs), 22 (DNS query), 23 / 26 (file deleted), 25 (process tampering), 27 / 28 / 29 (executable blocked, shredding blocked, executable written).
+- **Security**: 4648 (a program logging on with other credentials: runas, schtasks, PsExec), 4611 (logon process registered with LSA), 5145 only for the pipes that carry remote execution on `IPC$` (`svcctl`, `atsvc`, `winreg`, `PSEXESVC…`, the default pipe names of Cobalt Strike): a share is opened thousands of times a day and none of that is execution.
+- **Services**: 7000 and 7009 (a service that did not start: what is left of a PsExec clone whose binary is not a service), 7031 (died, and the recovery action), 7040 only when a service goes into or out of `disabled`.
+- **PowerShell**: 403, 600 (both carry the command line of the host), 4100, 53504 (a PowerShell process started, with its PID); 4103 and 4104 of PowerShell 7, which logs under the provider `PowerShellCore` and was not read.
+- **Task Scheduler**: 110 (run by a user), 142 (disabled).
+- **Defender**: 1006-1008, 1118, 1119, 5001 (protection off), 5007 (a setting changed: an exclusion added).
+- **Others**: USER32 1074 (who shut the machine down, with which program), MsiInstaller 1040 and 11708, SideBySide 33, SQL Server 15457 (`xp_cmdshell` enabled), Program Compatibility Assistant 17, Application-Experience 500, PrintService 316 and 808.
+
+A NUL byte inside a field (a `%00` decoded from a web request) is written as `\0`: it made CSV readers refuse the whole timeline.
+
 ### A review of the whole code: what it found and what was fixed
 
 Every part of the code was read against the formats it parses and against evidence written to break it. Fixed, each with a test:

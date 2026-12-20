@@ -8,15 +8,15 @@ Every source below lands in the same fifteen-column CSV ([the format](csv-format
 
 | Source | Events / keys | Notes |
 | :--- | :--- | :--- |
-| Security.evtx | 4688 process creation, 4689 process exit, 4608 startup (boot marker), 4697 service install, 4698-4702 task created / deleted / enabled / disabled / updated, 1102 audit log cleared | `DOMAIN\user`, PID from `NewProcessId`, task command pulled out of the task XML |
-| System.evtx | 7045 service installed, 7034 service crashed, 7036 service state change, 104 log cleared, Kernel-General 12 OS started (boot marker), MsiInstaller 1033/1034/11707/11724 | account from `AccountName` |
-| Application.evtx | 1000 application error, 1001 Windows Error Reporting | faulting binary, module, exception |
-| Sysmon | 1 process creation, 5 process end, 6 driver loaded, 7 image loaded, 11 file created | image, command line, parent image, user |
-| PowerShell | 400 engine start, 800 pipeline, 4103 module logging, 4104 ScriptBlock | full script block text, command invocation with parameters |
-| TaskScheduler/Operational | 100, 102, 106, 107, 108, 118, 119, 129, 140, 141, 200, 201 | started, completed, registered, triggered, launched, updated, deleted, action started / completed |
+| Security.evtx | 4688 process creation, 4689 process exit, 4608 startup (boot marker), 4697 service install, 4698-4702 task created / deleted / enabled / disabled / updated, 4648 logon with explicit credentials (the program that did it), 4611 logon process registered with LSA, 5145 a pipe of remote execution opened on `IPC$` (`svcctl`, `atsvc`, `winreg`, `PSEXESVC…`), 1102 audit log cleared | `DOMAIN\user`, PID from `NewProcessId`, task command pulled out of the task XML |
+| System.evtx | 7045 service installed, 7034 service crashed, 7036 service state change, 7000 / 7009 service that did not start, 7031 service died and its recovery action, 7040 start type changed to or from disabled, USER32 1074 shutdown asked (program, user, reason), PrintService 316 driver added / 808 plug-in the spooler could not load, 104 log cleared, Kernel-General 12 OS started (boot marker), MsiInstaller 1033/1034/11707/11724 | account from `AccountName` |
+| Application.evtx | 1000 application error, 1001 Windows Error Reporting, MsiInstaller 1040 transaction begins / 11708 installation failed, SideBySide 33 program that could not start, MSSQL 15457 option changed (`xp_cmdshell`), Program Compatibility Assistant 17, Application-Experience 500 compatibility fix applied | faulting binary, module, exception |
+| Sysmon | 1 process creation, 5 process end, 6 driver loaded, 7 image loaded, 11 file created; what a running process did: 2 creation time changed, 3 network connection, 8 thread started in another process, 10 process opened, 15 named stream written, 17 pipe created, 19 / 20 / 21 WMI filter, consumer and binding, 22 DNS query, 23 / 26 file deleted, 25 process tampering, 27 executable blocked, 28 shredding blocked, 29 executable written | image, command line, parent image, user |
+| PowerShell (Windows PowerShell and PowerShell 7, `PowerShellCore`) | 400 engine start, 403 engine stop, 600 provider start (the host's command line), 800 pipeline, 4100 error with context, 4103 module logging, 4104 ScriptBlock, 53504 IPC thread (a PowerShell process started, with its PID) | full script block text, command invocation with parameters |
+| TaskScheduler/Operational | 100, 102, 106, 107, 108, 110 (run by a user), 118, 119, 129, 140, 141, 142 (disabled), 200, 201 | started, completed, registered, triggered, launched, updated, deleted, action started / completed |
 | WMI-Activity/Operational | 5857 provider loaded, 5858 query, 5859/5860 permanent / temporary consumer, 5861 consumer bound | query text, client PID |
 | AppLocker | 8002-8007, 8020-8022 | allowed, audited, blocked executables, scripts and packaged apps |
-| Windows Defender/Operational | 1015, 1116, 1117 | threat, path, process, action |
+| Windows Defender/Operational | 1006-1008, 1015, 1116, 1117, 1118 / 1119 action failed, 5001 real-time protection disabled, 5007 setting changed (an exclusion added) | threat, path, process, action |
 | Shell-Core/Operational | 9707 / 9708 | Run / RunOnce command started / finished |
 | BITS-Client/Operational | 3, 4, 59, 60 | job created / completed, transfer started / stopped with URL |
 | Prefetch (`*.pf`) | up to eight run times per executable, run count, files loaded, volume | XP to Windows 11; the Windows 10/11 `MAM` compression is decoded in-process. Servers do not write Prefetch unless enabled |

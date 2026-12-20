@@ -277,6 +277,11 @@ pub fn is_registry_hive(buffer: &[u8]) -> bool {
 
 /// Escapes double quotes inside CSV cell according to RFC 4180
 pub fn escape_csv(val: &str) -> String {
+    // a NUL byte (a `%00` decoded from a web request, a string cut short in a log) makes
+    // many CSV readers refuse the whole file: it is written as the two characters `\0`
+    if val.contains('\0') {
+        return val.replace('\0', "\\0").replace('"', "\"\"");
+    }
     val.replace('"', "\"\"")
 }
 
