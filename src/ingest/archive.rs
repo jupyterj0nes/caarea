@@ -313,6 +313,27 @@ pub struct UnpackedArchive {
     pub unopened: Vec<(String, &'static str)>,
 }
 
+/// What is left free on the staging disk whatever an archive holds.
+const STAGING_RESERVE: u64 = 512 << 20;
+
+/// The bytes free for this user on the disk a folder is on; `None` where it cannot be asked.
+#[cfg(unix)]
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is a NUL-terminated string and `st` a zeroed statvfs of the right size.
+    if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn free_bytes(_dir: &Path) -> Option<u64> {
+    None
+}
+
 /// Writes one archive entry to `out_path`, whole or not at all: what could not be written
 /// to its end (a full disk, a damaged entry, a wrong checksum) is removed, so a truncated
 /// artifact is never parsed as a whole one. `size` is the length the archive gives for the
@@ -321,8 +342,20 @@ pub(crate) fn write_entry<R: Read>(from: &mut R, out_path: &Path, size: Option<u
     if let Some(parent) = out_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    // An entry is not written past what the archive says it holds, nor into a disk it does
+    // not fit in: a few bytes of archive can claim, or produce, terabytes (a sparse tar
+    // entry, a compressed run of zeros), and the staging disk is the analyst's.
+    if let (Some(whole), Some(free)) = (size, out_path.parent().and_then(free_bytes)) {
+        if whole > free.saturating_sub(STAGING_RESERVE) {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, format!("its {} bytes do not fit in the {} free where it would be staged", whole, free)));
+        }
+    }
     let mut out_file = File::create(out_path)?;
-    let copied = io::copy(from, &mut out_file).and_then(|n| match size {
+    let mut bounded: Box<dyn Read> = match size {
+        Some(whole) => Box::new(from.take(whole.saturating_add(1))),
+        None => Box::new(from),
+    };
+    let copied = io::copy(&mut bounded, &mut out_file).and_then(|n| match size {
         Some(whole) if n != whole => Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("{} of its {} bytes are in the archive", n, whole))),
         _ => Ok(n),
     });
@@ -1071,6 +1104,23 @@ mod tests {
         assert!(!cut.exists(), "a truncated artifact must not stay to be parsed as a whole one");
         // a stream that ends early gives no error, only fewer bytes than the archive says
         assert!(write_entry(&mut &b"half"[..], &cut, Some(4096)).is_err());
+        // an entry that holds more than it says is cut at what it says, and is not kept
+        struct Endless;
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+        }
+        assert!(write_entry(&mut Endless, &cut, Some(1000)).is_err());
+        assert!(!cut.exists());
+        // and one that says it holds more than the disk has free is not started
+        #[cfg(unix)]
+        {
+            let e = write_entry(&mut Endless, &cut, Some(u64::MAX / 2)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::StorageFull, "{e}");
+            assert!(free_bytes(cut.parent().unwrap()).is_some_and(|f| f > 0));
+        }
         assert!(!cut.exists());
         // a place that cannot be created is an error too, not a silence
         assert!(write_entry(&mut &b"x"[..], &whole.join("under-a-file"), None).is_err());
