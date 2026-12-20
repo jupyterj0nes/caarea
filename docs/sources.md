@@ -49,13 +49,17 @@ Every `.evtx` in a folder is parsed and filtered by provider and event id, so re
 | :--- | :--- |
 | `pacct` / `psacct` / `acct` | every terminated process: command, UID, PID, PPID, flags (`struct acct_v3` and legacy `struct acct`, both byte orders) |
 | `audit.log` | `USER_CMD` (sudo) and `execve` calls rebuilt from `SYSCALL` + `EXECVE` + `CWD` + `PROCTITLE`, hex decoded |
-| systemd journal (`/var/log/journal/**/*.journal`, `*.journal~`) | `sudo`, `su`, `pkexec` and cron command lines, units started by systemd, and the first message of every process that logged (PID and command line from the trusted fields). This is where Fedora, RHEL 8+, Arch and Debian 12 keep what `auth.log` used to hold |
+| systemd journal (`/var/log/journal/**/*.journal`, `*.journal~`) | `sudo` (a refused one says so), `su`, `pkexec` and cron command lines, units started by systemd, and the first message of every process that logged (PID and command line from the trusted fields). This is where Fedora, RHEL 8+, Arch and Debian 12 keep what `auth.log` used to hold |
 | `auth.log`, `secure`, `cron`, `syslog`, `messages`, `kern.log` | cron jobs, `sudo` commands, `su` switches, kernel segfaults; classic and RFC 3339 timestamps; rotated `.gz`, `.xz` and `.bz2` copies are read too |
 | `.bash_history`, `.zsh_history`, `fish_history` | shell commands (with epoch stamps when present), as `linux:shell:*` |
 | `.python_history`, `.mysql_history`, `.psql_history`, `.sqlite_history`, `.node_repl_history`, `.irb_history`, `.rediscli_history` | what was typed into the interpreter, as `linux:repl:*`: the interpreter is the process, the statement its command line |
 | `.lesshst`, `.viminfo` | commands run from `less` (`linux:pager:*`), files edited |
 | `dpkg.log`, `apt/history.log`, `dnf.rpm.log`, `yum.log`, `pacman.log`, `zypp/history`, UAC rpm query | package installs, and the exact `apt`, `pacman` and `zypper` command lines with the user who ran them |
 | `/etc/crontab`, `/etc/cron.d/*`, `/var/spool/cron/**`, systemd `.service` and `.timer` units, `/var/lib/systemd/timers/stamp-*` | scheduled jobs, services, timers and when each timer last fired |
+| `at` jobs (`/var/spool/at/*`, `/var/spool/cron/atjobs/*`) | the command queued, the uid that queued it | the row is the time the job is to run, which its file name carries |
+| `/etc/rc.local`, `/etc/ld.so.preload`, `/etc/profile.d/*.sh`, `/etc/cron.{hourly,daily,weekly,monthly}/*`, `/etc/udev/rules.d/*.rules` (`RUN+=`), systemd drop-ins (`x.service.d/*.conf`) | what the host is told to run at boot, in every program, in every login shell, by the clock, when a device appears | the row is the file's last write |
+| `~/.config/autostart/*.desktop`, `/etc/xdg/autostart/*.desktop`, `~/.ssh/authorized_keys` (`command="..."`) | what starts with the desktop session; what a key runs when it logs in | the row is the file's last write |
+| Core dumps: `systemd-coredump` in the journal (`COREDUMP_EXE`, `COREDUMP_CMDLINE`, signal, uid, PID) and in text syslog | a process that died on a signal: it ran | |
 | `wtmp`, `btmp`, `utmp` | logins, logouts, boots, failed logins |
 | Docker `config.v2.json`, containerd task `config.json`, podman `containers.json` | containers created, started and finished: image, command, user, PID |
 | `cloud-init.log`, `/var/mail/*` | user-data and `runcmd` scripts run at first boot; cron job output mails with the command in the subject |

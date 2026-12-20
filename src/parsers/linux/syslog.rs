@@ -111,7 +111,24 @@ pub fn parse_syslog_file(file_path: &Path, default_computer: &str, tz: &HostTime
         let prog = caps["prog"].to_lowercase();
         let msg = &caps["msg"];
 
+        // (the program, its PID) when the row is about another process than the one that logs
+        let mut about: Option<(String, u32)> = None;
         let (artifact, subject, target, command, parent) = match prog.as_str() {
+            // "Started Daily apt download activities." : a unit systemd started
+            "systemd" if msg.trim_start().starts_with("Started ") => {
+                let unit = msg.trim().trim_start_matches("Started ").trim_end_matches('.').to_string();
+                about = Some((unit, 0));
+                ("linux:syslog:systemd_started", String::new(), String::new(), msg.trim().to_string(), "systemd")
+            }
+            // "Process 4567 (exploit_poc) of user 1000 dumped core."
+            "systemd-coredump" => match dumped_core(msg) {
+                Some((name, crashed)) => {
+                    let user = msg.split(" of user ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("").to_string();
+                    about = Some((name, crashed));
+                    ("linux:syslog:coredump", user, String::new(), "Process dumped core".to_string(), "systemd-coredump")
+                }
+                None => continue,
+            },
             "cron" | "crond" | "anacron" => match cron_re.captures(msg) {
                 Some(c) => (
                     "linux:syslog:cron",
@@ -153,8 +170,12 @@ pub fn parse_syslog_file(file_path: &Path, default_computer: &str, tz: &HostTime
             None => continue,
         };
         let host = &caps["host"];
-        let pid: u32 = caps.name("pid").and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-        let proc_name = command.split_whitespace().next().unwrap_or(&command).to_string();
+        let mut pid: u32 = caps.name("pid").and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        let mut proc_name = command.split_whitespace().next().unwrap_or(&command).to_string();
+        if let Some((program, its_pid)) = about {
+            proc_name = program;
+            pid = its_pid;
+        }
 
         events.push(Event {
             source_file: String::new(),
@@ -173,6 +194,18 @@ pub fn parse_syslog_file(file_path: &Path, default_computer: &str, tz: &HostTime
     }
 
     events
+}
+
+/// The process a `systemd-coredump` message is about: `Process 4567 (exploit_poc) of user
+/// 1000 dumped core.` gives (`exploit_poc`, 4567).
+pub fn dumped_core(msg: &str) -> Option<(String, u32)> {
+    let rest = msg.trim().strip_prefix("Process ")?;
+    if !rest.contains("dumped core") {
+        return None;
+    }
+    let (pid, rest) = rest.split_once(" (")?;
+    let (name, _) = rest.split_once(')')?;
+    Some((name.to_string(), pid.trim().parse().ok()?))
 }
 
 /// Why sudo did not run the command it logs, when it did not: the line of a refusal has
@@ -204,6 +237,23 @@ mod tests {
             writeln!(f, "{}", l).unwrap();
         }
         temp_file
+    }
+
+    #[test]
+    fn a_unit_started_a_process_that_dumped_core_and_a_sudo_that_was_refused() {
+        let temp_file = write_temp("test_sysd", &[
+            "Sep 20 03:10:01 web01 systemd[1]: Started Daily apt download activities.",
+            "Sep 20 03:11:02 web01 systemd-coredump[4570]: Process 4567 (exploit_poc) of user 1000 dumped core.",
+            "Sep 20 03:12:03 web01 sudo:    bob : user NOT in sudoers ; TTY=pts/0 ; PWD=/home/bob ; USER=root ; COMMAND=/usr/bin/cat /etc/shadow",
+            "Sep 20 03:13:04 web01 sudo:  alice : TTY=pts/1 ; PWD=/home/alice ; USER=root ; GROUP=adm ; COMMAND=/usr/bin/id -u",
+        ]);
+        let events = parse_syslog_file(&temp_file, "TESTHOST", &HostTimezone::utc());
+        let _ = std::fs::remove_file(&temp_file);
+        assert_eq!(events.len(), 4, "{events:#?}");
+        assert_eq!((events[0].artifact.as_str(), events[0].processname.as_str()), ("linux:syslog:systemd_started", "Daily apt download activities"));
+        assert_eq!((events[1].artifact.as_str(), events[1].processname.as_str(), events[1].pid, events[1].subject_username.as_str()), ("linux:syslog:coredump", "exploit_poc", 4567, "1000"));
+        assert_eq!(events[2].commandline.as_deref(), Some("[sudo refused: user not in sudoers] /usr/bin/cat /etc/shadow"));
+        assert_eq!((events[3].subject_username.as_str(), events[3].commandline.as_deref()), ("alice", Some("/usr/bin/id -u")));
     }
 
     #[test]

@@ -236,6 +236,8 @@ pub(crate) const EXACT_FILES: &[&str] = &[
     "/etc/crontab",
     "/etc/anacrontab",
     "/etc/ld.so.preload",
+    "/etc/rc.local",
+    "/etc/rc.d/rc.local",
     "/var/run/utmp",
     "/run/utmp",
     "/var/log/wtmp",
@@ -266,6 +268,10 @@ pub(crate) const WALK_DIRS: &[&str] = &[
     "/etc/cron.monthly",
     "/var/spool/cron",
     "/var/spool/at",
+    // what else starts by itself: login shells, the desktop, devices
+    "/etc/profile.d",
+    "/etc/xdg/autostart",
+    "/etc/udev/rules.d",
     // units: the administrator's, the packages' (`/lib` is `/usr/lib` on a merged system
     // and is then skipped as a link), the ones made at run time, and the users'
     "/etc/systemd/system",

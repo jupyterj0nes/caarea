@@ -2,6 +2,16 @@
 
 ## v0.5.0 (2026-12-14)
 
+### Linux: everything else the host is told to run, and processes that dumped core
+
+- **`at` jobs** (`/var/spool/at`, `/var/spool/cron/atjobs`): the command queued and the uid, at the time the job is to run (the file name carries it).
+- **`/etc/rc.local`**, **`/etc/ld.so.preload`** (a library loaded into every program), **`/etc/profile.d/*.sh`**, the scripts of **`/etc/cron.{hourly,daily,weekly,monthly}`**, **udev rules** with `RUN+=`, **systemd drop-ins** (`x.service.d/override.conf`, which change what a unit runs).
+- **Desktop autostart** (`~/.config/autostart`, `/etc/xdg/autostart`) and **forced commands of SSH keys** (`command="..."` in `authorized_keys`: what runs when that key logs in).
+- **Core dumps**: `systemd-coredump` in the journal (executable, command line, signal, uid, PID of the process that died) and in text syslog.
+- **Text syslog**: units started by systemd (`Started ...`), as the journal already gave.
+
+A disk image stages these files as a folder gives them.
+
 ### New sources: PowerShell transcripts, .NET usage logs, six registry traces
 
 - **PowerShell transcripts** (`PowerShell_transcript.*.txt`): a row per session (user, run-as user, the host application with its whole command line, PID) and a row per command typed. A transcript writes the host's local time with no zone: the zone is worked out from the file's own last write, which is UTC and falls on the last line, and applied when it comes out as a zone can be; when it does not, the times stay as written and the row says so.

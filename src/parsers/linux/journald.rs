@@ -137,6 +137,25 @@ pub fn parse_file(path: &Path, computer_hint: &str) -> Vec<Event> {
                 events.push(mk(ts, "linux:journal:cron", user.clone(), user, first_token(&command), command, format!("{} [cron]", source)));
                 continue;
             }
+            // a process that died on a signal: systemd-coredump names it, with its command line
+            "systemd-coredump" if msg.contains("dumped core") || field(&entry, "COREDUMP_EXE").is_some() => {
+                let (name, crashed_pid) = crate::parsers::linux::syslog::dumped_core(&msg).unwrap_or_default();
+                let exe = field(&entry, "COREDUMP_EXE").filter(|e| !e.is_empty()).unwrap_or(name);
+                let cmdline = field(&entry, "COREDUMP_CMDLINE").unwrap_or_default();
+                let signal = field(&entry, "COREDUMP_SIGNAL_NAME").or_else(|| field(&entry, "COREDUMP_SIGNAL")).unwrap_or_default();
+                let user = field(&entry, "COREDUMP_UID").unwrap_or_default();
+                let mut said = "Process dumped core".to_string();
+                if !signal.is_empty() {
+                    said.push_str(&format!(" (signal {})", signal));
+                }
+                if !cmdline.is_empty() {
+                    said.push_str(&format!(": {}", cmdline));
+                }
+                let mut row = mk(ts, "linux:journal:coredump", user, String::new(), exe, said, format!("{} [systemd-coredump]", source));
+                row.pid = field(&entry, "COREDUMP_PID").and_then(|p| p.trim().parse().ok()).unwrap_or(crashed_pid);
+                events.push(row);
+                continue;
+            }
             "systemd" if msg.starts_with("Started ") || msg.starts_with("Starting ") => {
                 let unit = msg.trim_start_matches("Started ").trim_start_matches("Starting ").trim_end_matches("...").trim().to_string();
                 let manager = if uid == "0" || uid.is_empty() { "systemd (system)".to_string() } else { format!("systemd (user {})", uid) };
