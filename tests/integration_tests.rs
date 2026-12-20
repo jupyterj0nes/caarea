@@ -189,14 +189,22 @@ fn options_that_cannot_be_honoured_are_refused_by_name() {
         let (ok, said) = run(extra);
         assert!(!ok && said.contains(named), "{:?}: {}", extra, said);
     }
-    // a process table already there is not replaced without --overwrite
+    // a process table an older caarea left next to the timeline is not taken away without
+    // --overwrite, and neither is a file named for the table or for the findings
     std::fs::write(d.join("t.procs.csv"), "kept").unwrap();
-    let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea"))
-        .args(["-d", d.join("ev").to_str().unwrap(), "-o", d.join("t.csv").to_str().unwrap(), "--process-tree", "--silent"])
-        .output()
-        .unwrap();
-    assert!(!o.status.success());
-    assert_eq!(std::fs::read_to_string(d.join("t.procs.csv")).unwrap(), "kept");
+    std::fs::write(d.join("named.csv"), "kept").unwrap();
+    for extra in [&["--process-tree"][..], &["--process-tree-output", d.join("named.csv").to_str().unwrap()][..], &["--hunt", "--hunt-output", d.join("named.csv").to_str().unwrap()][..]] {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea"))
+            .args(["-d", d.join("ev").to_str().unwrap(), "-o", d.join("t.csv").to_str().unwrap(), "--silent"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{:?}", extra);
+        assert!(String::from_utf8_lossy(&o.stderr).contains("--overwrite"), "{:?}: {}", extra, String::from_utf8_lossy(&o.stderr));
+        assert_eq!(std::fs::read_to_string(d.join("t.procs.csv")).unwrap(), "kept");
+        assert_eq!(std::fs::read_to_string(d.join("named.csv")).unwrap(), "kept");
+        assert!(!d.join("t.csv").exists(), "the run stopped before it wrote anything");
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 

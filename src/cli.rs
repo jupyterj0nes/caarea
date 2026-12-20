@@ -40,7 +40,7 @@ pub fn build_cli() -> Command {
                 .long("output")
                 .value_name("PATH")
                 .help("Destination CSV timeline path")
-                .required_unless_present_any(["ui", "to_agentc00pr"]),
+                .required_unless_present_any(["ui", "to_agentc00pr", "state"]),
         )
         .arg(
             Arg::new("progress_json")
@@ -92,7 +92,7 @@ pub fn build_cli() -> Command {
         .arg(
             Arg::new("hunt")
                 .long("hunt")
-                .help("Run the process hunt over the finished timeline and write the findings next to it (<output>.hunt.csv): core processes with the wrong parent, sensitive parents creating what they never create, Office / web server / database / service shells, dead creators, duplicate lsass. Each finding carries a score, the ATT&CK technique, the process lineage and an explanation")
+                .help("Run the process hunt over the finished timeline: core processes with the wrong parent, sensitive parents creating what they never create, Office / web server / database / service shells, dead creators, duplicate lsass. Each row judged says so in its own columns (hunt, hunt_score, hunt_why). The detailed findings (one line a rule hit: score, ATT&CK technique, process lineage, explanation) are kept in the one file caarea has next to the timeline, as its `hunt` part: <output>.caarea, or the \"caarea\" key of <output>.agentc00pr when agentc00pr made that file. No <output>.hunt.csv is written; --hunt-output FILE writes them as a CSV too, and `--state <output> --state-part hunt --state-output FILE` writes them out later")
                 .action(ArgAction::SetTrue),
         )
         .arg(
@@ -113,13 +113,43 @@ pub fn build_cli() -> Command {
             Arg::new("hunt_output")
                 .long("hunt-output")
                 .value_name("PATH")
-                .help("Destination CSV for the hunt findings (default: the timeline path with .hunt before the extension)"),
+                .help("Also write the hunt findings as a CSV of their own to this file (it needs --hunt). Without it the findings are only the `hunt` part of the one file next to the timeline. An existing file is replaced only with --overwrite"),
         )
         .arg(
             Arg::new("process_tree")
                 .long("process-tree")
-                .help("Also write the process table next to the timeline (<output>.procs.csv): for every process start, the row of the process that created it and when it exited. The window (--ui) draws the tree of processes from it")
+                .help("Also work out the process table: for every row that starts a process, the row of the process that created it, whether that creator had already exited, the creator PID, when the process exited and the logon session it ran in. The window (--ui) draws the tree of processes and the logon sessions from it. It is kept in the one file caarea has next to the timeline, as its `procs` part (<output>.caarea, or the \"caarea\" key of <output>.agentc00pr), packed, with a mark of the timeline content it was worked out from: a table of another content is not used. No <output>.procs.csv is written; --process-tree-output FILE writes it as a CSV too")
                 .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("process_tree_output")
+                .long("process-tree-output")
+                .value_name("PATH")
+                .help("Also write the process table as a CSV of its own to this file (columns row, parent_row, parent_state, ppid, exit, session). It turns --process-tree on. An existing file is replaced only with --overwrite"),
+        )
+        .arg(
+            Arg::new("state")
+                .long("state")
+                .value_name("CSV")
+                .conflicts_with_all(["ui", "to_agentc00pr", "directories", "files"])
+                .help_heading("What is kept of a timeline")
+                .help("Say where caarea keeps what it remembers of this timeline and what that holds, one line a part, and exit. No evidence is read and nothing is changed. The place is one file next to the timeline: NAME.agentc00pr (under the \"caarea\" key) when agentc00pr made that file for NAME.csv, else BASE.caarea, BASE being NAME without a .caarea at its end (WS01.caarea.csv -> WS01.caarea). Its parts: the case made in the window (caarea_case, name, created, settings, evidence, last_run), window (view, host and filters the window was left on), agentc00pr (the case it was taken to), procs (the process table of --process-tree) and hunt (the findings of --hunt). Example: caarea --state WS01.csv. Exit code 1 when that file is there and cannot be read (E-STATE-01) or belongs to another timeline (E-STATE-07)"),
+        )
+        .arg(
+            Arg::new("state_part")
+                .long("state-part")
+                .value_name("NAME")
+                .requires("state")
+                .help_heading("What is kept of a timeline")
+                .help("With --state: write this part out instead of the summary. procs and hunt come out as the CSV they are (what <output>.procs.csv and <output>.hunt.csv used to hold), any other part as JSON, and `all` is the whole of what is kept as JSON. To --state-output FILE, or to the standard output without it. Example: caarea --state WS01.csv --state-part procs --state-output WS01.procs.csv. Exit code 1 (E-STATE-05) when the timeline has no such part"),
+        )
+        .arg(
+            Arg::new("state_output")
+                .long("state-output")
+                .value_name("FILE")
+                .requires("state_part")
+                .help_heading("What is kept of a timeline")
+                .help("With --state-part: the file the part is written to (`-` is the standard output). An existing file is replaced only with --overwrite"),
         )
         .arg(
             Arg::new("ui")

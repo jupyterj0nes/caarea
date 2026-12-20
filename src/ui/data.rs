@@ -1,7 +1,8 @@
 //! What the window shows: the rows of the timelines it opened, and the processes of each
 //! host as a tree. The rows are read from the CSV as it was written (the nineteen columns
-//! of `docs/csv-format.md`); the tree from the process table written next to it
-//! (`--process-tree`), or, without one, guessed from the names the rows carry.
+//! of `docs/csv-format.md`); the tree from the process table kept in the one file of the
+//! timeline (`--process-tree`, `crate::state`), or, without one, guessed from the names the
+//! rows carry.
 //!
 //! A file is read record by record and never kept whole: a row holds its texts (the ones
 //! that repeat, a host, an artifact, a process, are held once and shared) and a number made
@@ -533,6 +534,8 @@ pub struct FileInfo {
     /// The records of the file that are no rows (fewer than fourteen fields), by their place
     /// in it: the header is record 0. They are written back as they are.
     pub skipped: Vec<u64>,
+    /// Which content of the timeline was read: what a table kept with it must be of.
+    pub print: crate::state::Print,
 }
 
 #[derive(Debug, Default)]
@@ -550,6 +553,9 @@ pub struct Timeline {
     /// What the analyst wrote, by row. The one part of the table that changes once it is
     /// read: the rows are shared with the thread that filters them, and stay as they are.
     marks: RwLock<HashMap<usize, Mark>>,
+    /// What the reading has to say that is not an error: a process table that was not used
+    /// and why (each with its code), a file of before taken into the one file.
+    pub notes: Vec<String>,
 }
 
 /// Reads a CSV record by record, from a file of any size, with what is read kept only as
@@ -892,9 +898,78 @@ pub fn span(secs: f64) -> String {
     }
 }
 
-/// The process table that goes with a timeline: `host.csv` has `host.procs.csv`.
-pub fn process_table_path(timeline: &Path) -> PathBuf {
-    PathBuf::from(crate::hunt::tree::default_process_table_path(&timeline.to_string_lossy()))
+/// The process table that goes with a timeline, and what there is to say of where it came
+/// from. It is the `procs` part of the one file of the timeline, used only when it was
+/// worked out from the content read now (`print`): a table of a run before is not shown for
+/// the timeline of a later one. A `host.procs.csv` an older caarea left is still read: when
+/// it fits the rows read (`fits` says so) it is taken into the one file, read back, and
+/// removed; when it does not it is left where it is and not used.
+fn process_table_of(timeline: &Path, print: &crate::state::Print, fits: &dyn Fn(&str) -> bool) -> (Option<String>, Vec<String>) {
+    use crate::state;
+    let mut notes = Vec::new();
+    match state::read_all(timeline) {
+        Ok(Some(object)) => match state::table_for(&object, "procs", print) {
+            Ok(Some(text)) => return (Some(text), notes),
+            Ok(None) => {}
+            Err(why) => notes.push(why),
+        },
+        Ok(None) => {}
+        Err(e) => notes.push(e.to_string()),
+    }
+    let old = state::old_procs_path(timeline);
+    let Ok(text) = std::fs::read_to_string(&old) else { return (None, notes) };
+    if !fits(&text) {
+        notes.push(format!("[{}] {} is the process table of another content of the timeline (an older run left it): it is not used, and the tree is guessed from names. Remove it, or write the timeline again with --process-tree", state::W_STALE, old.display()));
+        return (None, notes);
+    }
+    match state::adopt_table(timeline, "procs", &old, print) {
+        Ok(true) => notes.push(format!("{} is now the `procs` part of {}: the file of before is removed", old.display(), state::home_of(timeline).display())),
+        Ok(false) => {}
+        // a folder that cannot be written (evidence mounted read-only): the old file serves
+        Err(e) if e.to_string().contains(state::E_WRITE) => {}
+        Err(e) => notes.push(e.to_string()),
+    }
+    (Some(text), notes)
+}
+
+/// Takes the findings an older caarea left in `host.hunt.csv` into the one file of the
+/// timeline, when each of them is of a row read now; else leaves the file where it is.
+fn adopt_old_findings(t: &Timeline, timeline: &Path, print: &crate::state::Print) -> Option<String> {
+    use crate::state;
+    let old = state::old_hunt_path(timeline);
+    let file = std::fs::File::open(&old).ok()?;
+    if state::get(timeline, "hunt").is_some() {
+        return None;
+    }
+    // every finding names the time of its row: the rows are in time order
+    let mut recs = Records::new(file);
+    let mut fields = Vec::new();
+    let (mut n, mut fit) = (0usize, true);
+    while let Ok(Some((rec, _))) = recs.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        n += 1;
+        split(rec, &mut fields);
+        if n == 1 {
+            fit = fields.len() >= 12 && text(&rec[fields[11].0..fields[11].1]) == "time_created";
+        } else {
+            let when = fields.get(11).map(|&(a, b)| text(&rec[a..b])).unwrap_or_default();
+            fit = t.rows.binary_search_by(|r| (*r.ts).cmp(&*when)).is_ok();
+        }
+        if !fit {
+            break;
+        }
+    }
+    if !fit || n == 0 {
+        return Some(format!("[{}] {} holds the findings of another content of the timeline (an older run left it): it is left where it is. Remove it, or write the timeline again with --hunt", state::W_STALE, old.display()));
+    }
+    match state::adopt_table(timeline, "hunt", &old, print) {
+        Ok(true) => Some(format!("{} is now the `hunt` part of {}: the file of before is removed", old.display(), state::home_of(timeline).display())),
+        Ok(false) => None,
+        Err(e) if e.to_string().contains(state::E_WRITE) => None,
+        Err(e) => Some(e.to_string()),
+    }
 }
 
 /// What `carry_marks` did.
@@ -927,6 +1002,7 @@ impl Timeline {
         let mut last_host: Option<(Arc<str>, u32)> = None;
         let mut skipped = Vec::new();
         let mut marks = HashMap::new();
+        let mut print = crate::state::Print::default();
         let (mut record, mut read) = (0u64, 0u64);
         while let Some((rec, breaks)) = recs.next().map_err(io)? {
             read += (rec.len() + breaks.len()) as u64;
@@ -950,6 +1026,8 @@ impl Timeline {
                 skipped.push(record - 1);
                 continue;
             }
+            let raw = |i: usize| &rec[fields[i].0..fields[i].1];
+            print.row(raw(0), raw(2), raw(11));
             let host = shared.get(0, &f(1));
             let host_ix = match &last_host {
                 Some((name, ix)) if Arc::ptr_eq(name, &host) => *ix,
@@ -1012,9 +1090,12 @@ impl Timeline {
             return Err(format!("{}: the file is empty", path.display()));
         }
         t.rows.shrink_to_fit();
-        t.files.push(FileInfo { path: path.to_path_buf(), first: 0, count: t.rows.len(), skipped });
+        t.files.push(FileInfo { path: path.to_path_buf(), first: 0, count: t.rows.len(), skipped, print });
         t.marks = RwLock::new(marks);
         t.grow_trees();
+        if let Some(said) = adopt_old_findings(&t, path, &print) {
+            t.notes.push(said);
+        }
         Ok(t)
     }
 
@@ -1092,6 +1173,7 @@ impl Timeline {
         }
         let theirs = std::mem::take(other.marks.get_mut().unwrap_or_else(|e| e.into_inner()));
         self.marks.get_mut().unwrap_or_else(|e| e.into_inner()).extend(theirs.into_iter().map(|(row, m)| (row + base_row, m)));
+        self.notes.append(&mut other.notes);
         Ok(())
     }
 
@@ -1103,7 +1185,6 @@ impl Timeline {
 
     /// The processes of the rows of a table read from one file: from its process table, or guessed.
     fn grow_trees(&mut self) {
-        let table = self.files.first().and_then(|f| std::fs::read_to_string(process_table_path(&f.path)).ok());
         // every start row of the file becomes a process of its host
         let mut starts: Vec<usize> = Vec::new();
         for row in 0..self.rows.len() {
@@ -1116,6 +1197,26 @@ impl Timeline {
             }
         }
         self.proc_of.shrink_to_fit();
+        // a table of before fits these rows when it has a line for each row that starts a
+        // process, and for no other
+        let fits = |table: &str| {
+            let mut n = 0;
+            for line in table.lines().skip(1).filter(|l| !l.trim().is_empty()) {
+                match line.split(',').next().and_then(|r| r.trim().parse::<usize>().ok()) {
+                    Some(row) if starts.binary_search(&row).is_ok() => n += 1,
+                    _ => return false,
+                }
+            }
+            n == starts.len()
+        };
+        let table = match self.files.first() {
+            Some(f) => {
+                let (table, notes) = process_table_of(&f.path, &f.print, &fits);
+                self.notes.extend(notes);
+                table
+            }
+            None => None,
+        };
         let mut links: Vec<(usize, usize, bool)> = Vec::new();
         // the PID of the creator of a row, where the process table gives it
         let mut creator_pid: HashMap<usize, u32> = HashMap::new();
@@ -1841,7 +1942,8 @@ mod tests {
         assert_eq!((h.sessions[3].id.as_str(), h.sessions[3].procs.clone(), h.procs[6].session), ("0x77", vec![6], Some(3)));
         assert_eq!(both.session_rows(0, &[3]), [7]);
         // a table written before sessions were kept has none, and says so
-        write(&dir, "t.procs.csv", "row,parent_row,parent_state,ppid,exit\n0,,unknown,0,\n1,0,found,10,\n");
+        std::fs::remove_file(dir.join("t.caarea")).unwrap();
+        write(&dir, "t.procs.csv", "row,parent_row,parent_state,ppid,exit\n0,,unknown,0,\n1,0,found,10,\n2,,unknown,0,\n3,,unknown,0,\n5,,unknown,0,\n6,,unknown,0,\n");
         let mut old = Timeline::default();
         old.add_file(&p).unwrap();
         assert!(old.hosts[0].sessions.is_empty() && !old.hosts[0].sessions_known);
@@ -1915,11 +2017,138 @@ mod tests {
         }
 
         // with no process table the PID is not known: each process has a creator of its own
-        std::fs::remove_file(dir.join("t.procs.csv")).unwrap();
+        assert!(!dir.join("t.procs.csv").exists(), "the table of before went into the one file");
+        std::fs::remove_file(dir.join("t.caarea")).unwrap();
         let mut guessed = Timeline::default();
         guessed.add_file(&p).unwrap();
         assert_eq!(guessed.hosts[0].ghosts.iter().map(|g| (g.pid, g.children.clone())).collect::<Vec<_>>(), vec![(0, vec![0]), (0, vec![2]), (0, vec![3])]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Four rows on one host, each the start of a process, a minute apart.
+    fn four_starts(dir: &Path, name: &str, day: u32) -> PathBuf {
+        let mut body = String::from(HEADER);
+        for i in 0..4 {
+            body.push_str(&format!("\n\"2026-11-{:02}T09:0{}:00.000000Z\",\"WS\",\"evtx:4688\",4688,\"live\",\"\",\"\",\"C:\\p{}.exe\",\"C:\\p0.exe\",\"u\",\"\",{},\"p{}\",\"Security.evtx\",,,,,", day, i, i, 10 + i, i));
+        }
+        write(dir, name, &(body + "\n"))
+    }
+
+    fn files_of(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    }
+
+    const TABLE: &str = "row,parent_row,parent_state,ppid,exit,session\n0,,unknown,0,,0x1a\n1,0,found,10,,0x1a\n2,1,found,11,,0x1a\n3,1,found,11,,0x1a\n";
+
+    #[test]
+    fn the_process_table_is_read_from_the_one_file_and_only_for_the_content_it_is_of() {
+        use crate::state;
+        let dir = tmp("onefile");
+        let p = four_starts(&dir, "t.csv", 3);
+        // as a run leaves it: the table inside t.caarea, nothing else next to the timeline
+        let print = state::Print::of_file(&p).unwrap();
+        let lines: Vec<String> = TABLE.lines().skip(1).map(|l| l.to_string()).collect();
+        state::set(&p, "procs", state::table_record(&print, &p, crate::hunt::tree::PROCESS_TABLE_HEADER, &lines).unwrap()).unwrap();
+        let t = Timeline::read(&p).unwrap();
+        assert_eq!(t.files[0].print, print, "the window and the run make the same mark of the same file");
+        assert!(t.notes.is_empty(), "{:?}", t.notes);
+        assert!(!t.hosts[0].guessed && t.hosts[0].sessions_known);
+        assert_eq!(t.hosts[0].procs.iter().map(|p| p.parent).collect::<Vec<_>>(), vec![None, Some(0), Some(1), Some(1)]);
+        assert_eq!(files_of(&dir), ["t.caarea", "t.csv"]);
+        // a mark written into the timeline changes its bytes and not its rows: the table stays good
+        t.set_mark(2, Mark { verdict: "malicious".into(), notes: "the dropper, said \"twice\"".into() });
+        t.save_rows(0, &[2]).unwrap();
+        let marked = Timeline::read(&p).unwrap();
+        assert_eq!(marked.mark(2).verdict, "malicious");
+        assert!(marked.notes.is_empty() && !marked.hosts[0].guessed, "{:?}", marked.notes);
+        // a later run writes the timeline again without the table: the one kept is of another
+        // content, is not used, and the window says so with its code
+        four_starts(&dir, "t.csv", 4);
+        let stale = Timeline::read(&p).unwrap();
+        assert!(stale.hosts[0].guessed, "the tree is guessed, not drawn from the table of the run before");
+        assert_eq!(stale.notes.len(), 1);
+        assert!(stale.notes[0].starts_with("[W-STATE-06]") && stale.notes[0].contains("4 rows then, 4 now"), "{}", stale.notes[0]);
+        // a table that does not unpack says so too, and the rows still open
+        let mut v = state::read_all(&p).unwrap().unwrap();
+        v["procs"]["of"] = state::Print::of_file(&p).unwrap().json(&p);
+        v["procs"]["table"] = serde_json::json!("AAAA");
+        state::set(&p, "procs", v["procs"].clone()).unwrap();
+        let broken = Timeline::read(&p).unwrap();
+        assert!(broken.notes[0].starts_with("[W-STATE-08]") && broken.hosts[0].guessed && broken.rows.len() == 4, "{:?}", broken.notes);
+        // a file that does not read: said, left as it is, and the rows still open
+        std::fs::write(dir.join("t.caarea"), "{ not json").unwrap();
+        let unread = Timeline::read(&p).unwrap();
+        assert!(unread.notes[0].contains("E-STATE-01") && unread.rows.len() == 4, "{:?}", unread.notes);
+        assert_eq!(std::fs::read_to_string(dir.join("t.caarea")).unwrap(), "{ not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_process_table_of_before_is_taken_in_when_it_fits_and_left_when_it_is_of_another_run() {
+        use crate::state;
+        let dir = tmp("oldtable");
+        let p = four_starts(&dir, "t.csv", 3);
+        write(&dir, "t.procs.csv", TABLE);
+        let t = Timeline::read(&p).unwrap();
+        assert!(!t.hosts[0].guessed);
+        assert_eq!(files_of(&dir), ["t.caarea", "t.csv"], "taken in, read back, removed");
+        assert!(t.notes[0].contains("is now the `procs` part") && !t.notes[0].starts_with('['), "{:?}", t.notes);
+        assert_eq!(state::part(&p, "procs").unwrap(), TABLE);
+        // opened again: from the one file, with nothing to say
+        let again = Timeline::read(&p).unwrap();
+        assert!(again.notes.is_empty() && !again.hosts[0].guessed);
+        // the stale table of the bug: a run before had fewer rows, its table is still there
+        let d2 = tmp("oldstale");
+        let p2 = four_starts(&d2, "t.csv", 3);
+        for stale in ["row,parent_row,parent_state,ppid,exit\n0,,unknown,0,\n1,0,found,10,\n", "row,parent_row,parent_state,ppid,exit\n0,,unknown,0,\n1,0,found,10,\n2,,unknown,0,\n3,,unknown,0,\n9,,unknown,0,\n"] {
+            write(&d2, "t.procs.csv", stale);
+            let t = Timeline::read(&p2).unwrap();
+            assert!(t.hosts[0].guessed, "a table with a line too few or a row that is not there is of another run");
+            assert!(t.notes[0].starts_with("[W-STATE-06]") && t.notes[0].contains("t.procs.csv"), "{:?}", t.notes);
+            assert_eq!(files_of(&d2), ["t.csv", "t.procs.csv"], "left where it is, nothing made");
+        }
+        // under agentc00pr's file the table goes into caarea's key of it
+        let d3 = tmp("oldagent");
+        let p3 = four_starts(&d3, "t.csv", 3);
+        write(&d3, "t.procs.csv", TABLE);
+        write(&d3, "t.agentc00pr", "{\"agentc00pr_file\": 1, \"masstin\": {\"views\": []}}");
+        let t = Timeline::read(&p3).unwrap();
+        assert!(!t.hosts[0].guessed);
+        assert_eq!(files_of(&d3), ["t.agentc00pr", "t.csv"]);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d3.join("t.agentc00pr")).unwrap()).unwrap();
+        assert_eq!(v["caarea"]["procs"]["count"], 4);
+        assert_eq!(v["masstin"], serde_json::json!({"views": []}));
+        for d in [dir, d2, d3] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn the_findings_of_before_are_taken_in_when_they_are_of_these_rows() {
+        use crate::state;
+        let dir = tmp("oldhunt");
+        let p = four_starts(&dir, "t.csv", 3);
+        let finding = |when: &str| format!("{}\n1,yes,,,90,high,,\"GEN-X\",\"\",\"T1059\",\"a title, with a comma\",\"{}\",\"WS\",11,\"C:\\p1.exe\",\"p1\",\"C:\\p0.exe\",\"u\",\"evtx:4688\",\"p0 > p1\",\"why\",\"\"\n", crate::hunt::FINDINGS_HEADER, when);
+        write(&dir, "t.hunt.csv", &finding("2026-11-03T09:01:00.000000Z"));
+        let t = Timeline::read(&p).unwrap();
+        assert!(t.notes.iter().any(|n| n.contains("is now the `hunt` part")), "{:?}", t.notes);
+        assert_eq!(files_of(&dir), ["t.caarea", "t.csv"]);
+        assert_eq!(state::part(&p, "hunt").unwrap(), finding("2026-11-03T09:01:00.000000Z"));
+        // findings of a row the timeline does not have are of another run: left where they are
+        let d2 = tmp("oldhunt2");
+        let p2 = four_starts(&d2, "t.csv", 3);
+        write(&d2, "t.hunt.csv", &finding("2026-10-01T00:00:00.000000Z"));
+        let t = Timeline::read(&p2).unwrap();
+        assert!(t.notes.iter().any(|n| n.starts_with("[W-STATE-06]") && n.contains("t.hunt.csv")), "{:?}", t.notes);
+        assert_eq!(files_of(&d2), ["t.csv", "t.hunt.csv"]);
+        // and a CSV that is no findings table at all
+        write(&d2, "t.hunt.csv", "a,b\n1,2\n");
+        assert!(Timeline::read(&p2).unwrap().notes.iter().any(|n| n.starts_with("[W-STATE-06]")));
+        for d in [dir, d2] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     #[test]

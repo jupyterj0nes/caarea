@@ -265,10 +265,12 @@ impl ProcessTree {
     }
 }
 
-/// Header of the process table written next to the timeline for the window.
+/// Header of the process table kept with the timeline for the window (`state`, key `procs`).
 pub const PROCESS_TABLE_HEADER: &str = "row,parent_row,parent_state,ppid,exit,session";
 
-/// Default path of the process table: `host.csv` becomes `host.procs.csv`.
+/// Where an older caarea wrote the process table by itself: `host.csv` had `host.procs.csv`.
+/// It is kept in the one file of the timeline now, and written as a CSV only where
+/// `--process-tree-output` says.
 pub fn default_process_table_path(output: &str) -> String {
     let p = std::path::Path::new(output);
     match (p.file_stem(), p.extension()) {
@@ -317,13 +319,13 @@ pub fn process_table(events: &[Event]) -> Vec<String> {
     out
 }
 
-/// Writes the process table; returns how many processes it holds.
-pub fn export_process_table(events: &[Event], path: &str) -> std::io::Result<usize> {
+/// Writes a process table as a CSV of its own (`--process-tree-output`); returns how many
+/// processes it holds.
+pub fn export_process_table(lines: &[String], path: &str) -> std::io::Result<usize> {
     use std::io::Write;
-    let lines = process_table(events);
     let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
     writeln!(w, "{}", PROCESS_TABLE_HEADER)?;
-    for l in &lines {
+    for l in lines {
         writeln!(w, "{}", l)?;
     }
     w.flush()?;

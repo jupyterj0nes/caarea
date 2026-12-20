@@ -433,10 +433,12 @@ impl App {
             shot_done: Arc::new(AtomicBool::new(false)),
         };
         if let Some(file) = &start.case {
+            // (the case may be in agentc00pr's file of its timeline by now)
+            let file = case::locate(file);
             if file.is_file() {
-                app.open_case(file);
+                app.open_case(&file);
             } else {
-                app.case_to_be = Some(Case::new(file));
+                app.case_to_be = Some(Case::new(&file));
             }
         }
         if !start.timelines.is_empty() {
@@ -470,7 +472,7 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        if let Some(c) = paths.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(case::EXTENSION))) {
+        if let Some(c) = paths.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(case::EXTENSION) || e.eq_ignore_ascii_case(crate::state::AGENT_EXT))) {
             self.open_case(&c.clone());
             return;
         }
@@ -601,7 +603,7 @@ impl App {
             self.say("a run is going on: open the case when it ends, or stop it", true);
             return;
         }
-        match Case::load(file) {
+        match Case::load(&case::locate(file)) {
             Ok(c) => {
                 self.settings = c.settings.clone();
                 // how the window was left; a visit to rows named from outside starts clean
@@ -728,8 +730,10 @@ impl App {
             self.ctx.request_repaint();
             return;
         }
-        let Some(Loaded { t, mut errors, carried }) = l.got.take() else { return };
+        let Some(Loaded { mut t, mut errors, carried }) = l.got.take() else { return };
         let rows = t.rows.len();
+        // what the reading says that is no error: a process table not used, a file of before taken in
+        let notes = std::mem::take(&mut t.notes);
         let mut said = false;
         if l.add {
             // the rows shown stay what they are until the new ones are asked about
@@ -816,6 +820,10 @@ impl App {
         }
         if !errors.is_empty() {
             self.say(errors.join("; "), true);
+        } else if !notes.is_empty() {
+            // a warning carries its code; a file of before put in its place is only said
+            let bad = notes.iter().any(|n| n.starts_with('['));
+            self.say(notes.join("; "), bad);
         } else if rows == 0 && self.case.is_some() && !l.add {
             self.say("the evidence was read and no execution was found in it: nothing caarea reads, or a span of time with nothing in it", true);
         } else if !said {

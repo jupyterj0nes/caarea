@@ -1,16 +1,23 @@
-//! The case file, `<name>.caarea`: what the case is made of (its evidence, how it is read)
-//! and how the window was left. JSON, written through a temporary file. The timeline of the
-//! case is `<name>.csv` next to it, in the nineteen columns every tool of the family opens.
-//! A key caarea does not know (another tool's, a later version's) is kept as it is, at the
-//! top of the file, inside its settings and inside each piece of evidence. Another program
-//! (agentc00pr, a second window) may write the file while it is open here: a save reads it
-//! again and changes only what this window changed.
+//! The case: what it is made of (its evidence, how it is read) and how the window was left.
+//! It is caarea's object in the one file of its timeline (`crate::state`): `<name>.caarea`
+//! next to `<name>.csv`, or the `"caarea"` key of `<name>.agentc00pr` when agentc00pr made
+//! that file. JSON, written through a temporary file. The timeline is in the nineteen
+//! columns every tool of the family opens. A key caarea does not know (another tool's, a
+//! later version's) is kept as it is, at the top of the object, inside its settings and
+//! inside each piece of evidence. Another program (a run, agentc00pr, a second window) may
+//! write the file while it is open here: a save reads it again and changes only what this
+//! window changed. The tables a run keeps there (`procs`, `hunt`) are large and are the
+//! run's: the case does not hold them in memory and writes them back as it finds them.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-pub const EXTENSION: &str = "caarea";
+use crate::state;
+
+pub const EXTENSION: &str = state::EXT;
+/// The keys of the object that are a run's and large: never held by the case.
+const TABLES: [&str; 2] = ["procs", "hunt"];
 pub const FORMAT: u64 = 1;
 
 /// How the evidence of a case is read.
@@ -278,18 +285,24 @@ impl Case {
         self.evidence.iter().any(|e| e.path.eq_ignore_ascii_case(path))
     }
 
+    /// Reads the case kept in a file: the whole of a `.caarea`, the `"caarea"` key of a
+    /// `.agentc00pr`.
     pub fn load(file: &Path) -> Result<Case, String> {
-        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {}", file.display(), e))?;
-        let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: not a case of caarea ({})", file.display(), e))?;
-        let Some(map) = v.as_object() else { return Err(format!("{}: not a case of caarea", file.display())) };
+        if !file.is_file() {
+            return Err(format!("{}: there is no such file", file.display()));
+        }
+        let Some(mut map) = state::read_object(file).map_err(|e| e.to_string())? else { return Err(format!("{}: not a case of caarea (caarea keeps nothing in it yet)", file.display())) };
         match map.get("caarea_case").and_then(|x| x.as_u64()) {
             Some(n) if n <= FORMAT => {}
-            Some(n) => return Err(format!("{}: written by a later caarea (case format {}), this one reads {}", file.display(), n, FORMAT)),
+            Some(n) => return Err(format!("[{}] {}: written by a later caarea (case format {}), this one reads {}", state::E_LATER, file.display(), n, FORMAT)),
             None => return Err(format!("{}: not a case of caarea", file.display())),
         }
+        for key in TABLES {
+            map.remove(key);
+        }
         let mut case = Case::new(file);
-        case.take(map);
-        case.on_disk = v;
+        case.take(&map);
+        case.on_disk = Value::Object(map);
         Ok(case)
     }
 
@@ -347,23 +360,40 @@ impl Case {
         Value::Object(m)
     }
 
+    /// The file is the one its timeline gives (`<name>.caarea`, the doubled name of before,
+    /// agentc00pr's), not one the analyst named otherwise.
+    fn in_its_place(&self) -> bool {
+        let timeline = self.timeline_path();
+        let same = |p: &Path| p.parent() == self.file.parent() && p.file_name().map(|n| n.to_string_lossy().to_lowercase()) == self.file.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        [Some(state::own_path(&timeline)), state::doubled_path(&timeline), Some(state::agent_path(&timeline))].into_iter().flatten().any(|p| same(&p))
+    }
+
     /// Writes the case: to a file beside it, then in its place. The file is read again
     /// first: what another program wrote into it since this window read it stays, and the
-    /// case takes it in; what this window changed is written over it.
+    /// case takes it in; what this window changed is written over it. It goes where the one
+    /// file of its timeline is: under the `"caarea"` key of agentc00pr's file when that is
+    /// there (a `.caarea` of before is taken into it, checked, and removed). A file that
+    /// does not read is not written over (`E-STATE-01`): the case stays in this window.
     pub fn save(&mut self) -> Result<(), String> {
         let ours = self.json();
-        let theirs = std::fs::read_to_string(&self.file).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).filter(|v| v.is_object());
-        let out = match theirs {
-            Some(theirs) if theirs != self.on_disk => merged(&self.on_disk, &ours, &theirs, true),
-            _ => ours,
-        };
-        let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
-        // a name of its own: two windows that save at once do not write the same file
-        let tmp = super::data::temp_beside(&self.file, "tmp");
-        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &self.file)).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("{}: {}", self.file.display(), e)
-        })?;
+        if self.in_its_place() {
+            self.file = state::settle(&self.timeline_path()).map_err(|e| e.to_string())?;
+        }
+        let base = self.on_disk.clone();
+        let written = std::cell::RefCell::new(Value::Null);
+        state::update_object(&self.file, &|m| {
+            // the tables of a run are not the case's: they go back as they are found
+            let tables: Vec<(String, Value)> = TABLES.iter().filter_map(|k| m.remove(*k).map(|v| (k.to_string(), v))).collect();
+            let theirs = Value::Object(std::mem::take(m));
+            let out = if theirs.as_object().is_some_and(|t| t.is_empty()) || theirs == base { ours.clone() } else { merged(&base, &ours, &theirs, true) };
+            if let Value::Object(o) = &out {
+                *m = o.clone();
+            }
+            m.extend(tables);
+            *written.borrow_mut() = out;
+        })
+        .map_err(|e| e.to_string())?;
+        let out = written.into_inner();
         if let Some(map) = out.as_object() {
             self.take(map);
         }
@@ -392,12 +422,49 @@ impl Case {
     }
 }
 
-/// The case a timeline belongs to: `<stem>.caarea` next to it, when its timeline is that file.
+/// The case a timeline belongs to, when the one file of the timeline holds a case and that
+/// case names it: the file it is kept in (`<name>.caarea`, or agentc00pr's).
 pub fn case_of_timeline(timeline: &Path) -> Option<PathBuf> {
-    let file = timeline.with_extension(EXTENSION);
+    let file = kept_in(timeline)?;
     let case = Case::load(&file).ok()?;
     let same = |a: &Path, b: &Path| a.file_name().map(|n| n.to_string_lossy().to_lowercase()) == b.file_name().map(|n| n.to_string_lossy().to_lowercase());
     same(&case.timeline_path(), timeline).then_some(file)
+}
+
+/// The file that holds caarea's part of a timeline now, when one does: agentc00pr's when
+/// caarea has a key in it, else its own under the right name or the doubled one.
+fn kept_in(timeline: &Path) -> Option<PathBuf> {
+    let agent = state::agent_path(timeline);
+    if state::read_object(&agent).ok().flatten().is_some() {
+        return Some(agent);
+    }
+    [Some(state::own_path(timeline)), state::doubled_path(timeline)].into_iter().flatten().find(|p| state::read_object(p).ok().flatten().is_some_and(|m| state::is_of(&m, timeline)))
+}
+
+/// Where a case named by its file is kept now. The file named is the answer unless the
+/// case moved: into agentc00pr's file of its timeline (a `.caarea` still beside it is taken
+/// in first, checked and removed), or from the doubled name to the right one.
+pub fn locate(file: &Path) -> PathBuf {
+    if state::is_agent_file(file) {
+        return file.to_path_buf();
+    }
+    let timeline = Case::load(file).map(|c| c.timeline_path()).unwrap_or_else(|_| file.with_extension("csv"));
+    let agent = state::agent_path(&timeline);
+    if agent.is_file() {
+        if file.is_file() {
+            // (a failure leaves both files as they were, and the case opens from its own)
+            let _ = state::settle(&timeline);
+        }
+        if state::read_object(&agent).ok().flatten().is_some_and(|m| m.contains_key("caarea_case")) {
+            return agent;
+        }
+    }
+    if !file.is_file() {
+        if let Some(found) = kept_in(&timeline).filter(|f| Case::load(f).is_ok()) {
+            return found;
+        }
+    }
+    file.to_path_buf()
 }
 
 #[cfg(test)]
@@ -542,5 +609,168 @@ mod tests {
         // nothing is left beside the case
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&d);
+    }
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn with_the_file_of_agentc00pr_the_case_is_its_caarea_key_and_no_file_of_its_own() {
+        let d = dir("agent");
+        let agent = d.join("acme.agentc00pr");
+        std::fs::write(&agent, r#"{"agentc00pr_file": 1, "agentc00pr": {"case": "/cases/acme"}, "faramir": {"k": [1]}}"#).unwrap();
+        // a new case asked for as acme.caarea goes into agentc00pr's file of acme.csv
+        let asked = d.join("acme.caarea");
+        assert_eq!(locate(&asked), asked, "nothing of caarea's is there yet: the name asked for");
+        let mut c = Case::new(&asked);
+        c.evidence.push(Evidence::new("/ev/a.E01", false));
+        c.other.insert("window".into(), json!({"view": "hunt"}));
+        c.save().unwrap();
+        assert_eq!(c.file, agent);
+        assert_eq!(names(&d), ["acme.agentc00pr"], "no acme.caarea is made");
+        let v = on_disk(&agent);
+        assert_eq!(v["caarea"]["evidence"][0]["path"], "/ev/a.E01");
+        assert_eq!(v["caarea"]["timeline"], "acme.csv");
+        assert_eq!((&v["faramir"], &v["agentc00pr"]), (&json!({"k": [1]}), &json!({"case": "/cases/acme"})));
+        // asked for by either name, by its timeline, it is found there
+        assert_eq!(locate(&asked), agent);
+        assert_eq!(case_of_timeline(&d.join("acme.csv")), Some(agent.clone()));
+        let mut back = Case::load(&locate(&asked)).unwrap();
+        assert_eq!((back.name.as_str(), back.evidence.len(), back.timeline_path()), ("acme", 1, d.join("acme.csv")));
+        // another tool writes its key meanwhile; this window saves: both stay
+        let mut theirs = on_disk(&agent);
+        theirs["masstin"] = json!({"views": [2]});
+        theirs["caarea"]["settings"]["later_option"] = json!(3);
+        std::fs::write(&agent, theirs.to_string()).unwrap();
+        back.settings.carve = true;
+        back.save().unwrap();
+        let v = on_disk(&agent);
+        assert_eq!(v["masstin"], json!({"views": [2]}));
+        assert_eq!((&v["caarea"]["settings"]["later_option"], &v["caarea"]["settings"]["carve"]), (&json!(3), &json!(true)));
+        assert_eq!(names(&d), ["acme.agentc00pr"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_case_of_before_is_taken_into_the_file_of_agentc00pr_when_it_is_opened() {
+        let d = dir("adopt");
+        let own = d.join("acme.caarea");
+        let mut c = Case::new(&own);
+        c.evidence.push(Evidence::new("/ev/a.E01", false));
+        c.other.insert("later".into(), json!({"deep": [1, {"x": 2}]}));
+        c.save().unwrap();
+        assert_eq!(c.file, own);
+        let before = on_disk(&own);
+        let agent = d.join("acme.agentc00pr");
+        std::fs::write(&agent, r#"{"agentc00pr_file": 1, "masstin": {"a": 1}}"#).unwrap();
+        // opened by the name it had: taken in, read back, the file of before removed
+        assert_eq!(locate(&own), agent);
+        assert_eq!(names(&d), ["acme.agentc00pr"]);
+        let v = on_disk(&agent);
+        assert_eq!(v["caarea"], before, "every key as it was, the unknown ones at every depth");
+        assert_eq!(v["masstin"], json!({"a": 1}));
+        // the case that was open in a window when agentc00pr made its file: its next save goes there
+        let d2 = dir("adopt_open");
+        let own = d2.join("acme.caarea");
+        let mut open = Case::new(&own);
+        open.save().unwrap();
+        std::fs::write(d2.join("acme.agentc00pr"), r#"{"agentc00pr_file": 1}"#).unwrap();
+        open.settings.carve = true;
+        open.save().unwrap();
+        assert_eq!(open.file, d2.join("acme.agentc00pr"));
+        assert_eq!(names(&d2), ["acme.agentc00pr"]);
+        assert_eq!(on_disk(&d2.join("acme.agentc00pr"))["caarea"]["settings"]["carve"], true);
+        for d in [d, d2] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_file_that_does_not_read_is_not_written_over_and_the_case_stays_in_memory() {
+        let d = dir("corrupt");
+        let file = d.join("acme.caarea");
+        let mut c = Case::new(&file);
+        c.evidence.push(Evidence::new("/ev/a.E01", false));
+        c.save().unwrap();
+        for broken in ["{\"caarea_case\": 1, \"evid", "[]", ""] {
+            std::fs::write(&file, broken).unwrap();
+            c.settings.carve = !c.settings.carve;
+            let e = c.save().unwrap_err();
+            assert!(e.contains("E-STATE-01") && e.contains("acme.caarea"), "{e}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), broken, "not a byte of it changed");
+            assert_eq!(c.evidence.len(), 1, "what the window knows is still there");
+            assert!(Case::load(&file).unwrap_err().contains("E-STATE-01"));
+            assert_eq!(names(&d), ["acme.caarea"], "no temporary file, no copy");
+        }
+        // repaired (moved away): the next save writes the case whole
+        std::fs::remove_file(&file).unwrap();
+        c.save().unwrap();
+        assert_eq!(on_disk(&file)["evidence"][0]["path"], "/ev/a.E01");
+        // a file written by a later caarea says so with its code
+        std::fs::write(d.join("y.caarea"), "{\"caarea_case\": 9}").unwrap();
+        assert!(Case::load(&d.join("y.caarea")).unwrap_err().starts_with("[E-STATE-09]"));
+        assert!(Case::load(&d.join("none.caarea")).unwrap_err().contains("no such file"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_tables_of_a_run_stay_in_the_file_and_out_of_the_case() {
+        let d = dir("tables");
+        let file = d.join("acme.caarea");
+        let mut c = Case::new(&file);
+        c.save().unwrap();
+        // a run keeps its tables in the same file while the case is open
+        state::set(&d.join("acme.csv"), "procs", json!({"count": 3, "table": "AAAA"})).unwrap();
+        state::set(&d.join("acme.csv"), "hunt", json!({"count": 1, "table": "BBBB"})).unwrap();
+        c.settings.carve = true;
+        c.save().unwrap();
+        let v = on_disk(&file);
+        assert_eq!((&v["procs"], &v["hunt"]), (&json!({"count": 3, "table": "AAAA"}), &json!({"count": 1, "table": "BBBB"})));
+        assert_eq!(v["settings"]["carve"], true);
+        assert!(!c.other.contains_key("procs") && !c.other.contains_key("hunt"), "not held by the window");
+        let back = Case::load(&file).unwrap();
+        assert!(!back.other.contains_key("procs"));
+        // a newer table written by a run after that is not put back to the older one
+        state::set(&d.join("acme.csv"), "procs", json!({"count": 4, "table": "CCCC"})).unwrap();
+        c.settings.hunt = false;
+        c.save().unwrap();
+        assert_eq!(on_disk(&file)["procs"]["count"], 4);
+        assert_eq!(names(&d), ["acme.caarea"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_case_under_the_doubled_name_is_opened_and_put_right_and_a_name_taken_is_refused() {
+        let d = dir("doubled");
+        // what an older caarea made for WS01.caarea.csv
+        let doubled = d.join("WS01.caarea.caarea");
+        std::fs::write(&doubled, r#"{"caarea_case": 1, "name": "WS01.caarea", "timeline": "WS01.caarea.csv", "evidence": [], "theirs": 1}"#).unwrap();
+        assert_eq!(case_of_timeline(&d.join("WS01.caarea.csv")), Some(doubled.clone()));
+        let mut c = Case::load(&locate(&doubled)).unwrap();
+        c.settings.carve = true;
+        c.save().unwrap();
+        assert_eq!(c.file, d.join("WS01.caarea"));
+        assert_eq!(names(&d), ["WS01.caarea"], "one file, under the right name");
+        assert_eq!(on_disk(&d.join("WS01.caarea"))["theirs"], 1);
+        // asked for by the old name, it is found where it is now
+        assert_eq!(locate(&doubled), d.join("WS01.caarea"));
+        assert_eq!(case_of_timeline(&d.join("WS01.caarea.csv")), Some(d.join("WS01.caarea")));
+        // a new case named WS01 wants WS01.caarea for WS01.csv: the other one moves back to its doubled name
+        let mut plain = Case::new(&d.join("WS01.caarea"));
+        plain.save().unwrap();
+        assert_eq!(names(&d), ["WS01.caarea", "WS01.caarea.caarea"]);
+        assert_eq!(on_disk(&d.join("WS01.caarea"))["timeline"], "WS01.csv");
+        assert_eq!(on_disk(&d.join("WS01.caarea.caarea"))["theirs"], 1);
+        // a file that names a timeline with nowhere else to go is not written over
+        let d2 = dir("taken");
+        std::fs::write(d2.join("acme.caarea"), r#"{"caarea_case": 1, "timeline": "other.csv"}"#).unwrap();
+        let mut c = Case::new(&d2.join("acme.caarea"));
+        assert!(c.save().unwrap_err().contains("E-STATE-07"));
+        assert_eq!(on_disk(&d2.join("acme.caarea")), json!({"caarea_case": 1, "timeline": "other.csv"}));
+        for d in [d, d2] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }

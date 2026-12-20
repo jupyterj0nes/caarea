@@ -5,7 +5,7 @@
 //! every timeline carries (`hunt`, `hunt_score`, `hunt_why`, `verdict`, `notes`: the five
 //! columns that close the CSVs of masstin, faramir and allymacb, one convention for the four
 //! tools; masstin's `docs/csv-format.md` is the reference), and the detailed findings go to
-//! their own CSV next to the timeline (`<output>.hunt.csv`), one row per rule hit, with the
+//! the one file of the timeline (`state`, key `hunt`; a CSV where `--hunt-output` says), one row per rule hit, with the
 //! rule's level and catalogue score, the lineage of the process and the rows it was
 //! correlated with.
 //!
@@ -366,41 +366,53 @@ pub fn top_rows<'a>(findings: &'a [Finding], tails: &'a [Tail], n: usize) -> Vec
 /// measured), `pattern` the measured variant of the rule.
 pub const FINDINGS_HEADER: &str = "rank,significant,p_value,q_value,score,level,rarity,signature,pattern,mitre,title,time_created,computer,pid,processname,commandline,parentprocessname,subject_username,artifact,lineage,why_unusual,evidence";
 
-/// Writes the findings table (RFC 4180, same quoting as the timeline; `p_value` and
-/// `q_value` stay empty until a statistical test fills them).
+/// The lines of the findings table, one a finding, without the header (RFC 4180, same quoting
+/// as the timeline; `p_value` and `q_value` stay empty until a statistical test fills them).
+pub fn findings_lines(findings: &[Finding]) -> Vec<String> {
+    findings
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            format!(
+                "{},{},,,{},{},{},\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",{},\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\"",
+                i + 1,
+                if f.significant() { "yes" } else { "no" },
+                f.score,
+                f.level().word(),
+                f.rarity().map(|r| r.to_string()).unwrap_or_default(),
+                f.rule_id,
+                f.variant,
+                f.mitre,
+                escape_csv(&f.title),
+                escape_csv(&f.timestamp),
+                escape_csv(&f.computer),
+                f.pid,
+                escape_csv(&f.processname),
+                escape_csv(&f.commandline),
+                escape_csv(&f.parentprocessname),
+                escape_csv(&f.subject_username),
+                escape_csv(&f.artifact),
+                escape_csv(&f.lineage),
+                escape_csv(&f.explanation),
+                escape_csv(&f.related),
+            )
+        })
+        .collect()
+}
+
+/// Writes the findings table as a CSV of its own (`--hunt-output`).
 pub fn export_findings(findings: &[Finding], path: &str) -> std::io::Result<()> {
     let mut w = BufWriter::new(File::create(path)?);
     writeln!(w, "{}", FINDINGS_HEADER)?;
-    for (i, f) in findings.iter().enumerate() {
-        writeln!(
-            w,
-            "{},{},,,{},{},{},\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",{},\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\"",
-            i + 1,
-            if f.significant() { "yes" } else { "no" },
-            f.score,
-            f.level().word(),
-            f.rarity().map(|r| r.to_string()).unwrap_or_default(),
-            f.rule_id,
-            f.variant,
-            f.mitre,
-            escape_csv(&f.title),
-            escape_csv(&f.timestamp),
-            escape_csv(&f.computer),
-            f.pid,
-            escape_csv(&f.processname),
-            escape_csv(&f.commandline),
-            escape_csv(&f.parentprocessname),
-            escape_csv(&f.subject_username),
-            escape_csv(&f.artifact),
-            escape_csv(&f.lineage),
-            escape_csv(&f.explanation),
-            escape_csv(&f.related),
-        )?;
+    for line in findings_lines(findings) {
+        writeln!(w, "{}", line)?;
     }
     w.flush()
 }
 
-/// Default findings path: `host.csv` becomes `host.hunt.csv`.
+/// Where an older caarea wrote the findings by itself: `host.csv` had `host.hunt.csv`. They
+/// are kept in the one file of the timeline now (`state`), and written as a CSV only where
+/// `--hunt-output` says.
 pub fn default_findings_path(output: &str) -> String {
     let p = std::path::Path::new(output);
     match (p.file_stem(), p.extension()) {

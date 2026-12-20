@@ -1,0 +1,1130 @@
+//! What caarea keeps about a timeline, in one file next to it.
+//!
+//! For a timeline `DIR/NAME.csv` that file is one of two:
+//!
+//! - `DIR/NAME.agentc00pr`, the file of agentc00pr (the case workbench), when it is there: a
+//!   JSON object with one key per tool, and caarea's part under `"caarea"`. caarea never
+//!   makes that file and never touches another tool's key; while it is there caarea makes no
+//!   file of its own.
+//! - `DIR/BASE.caarea` otherwise, BASE being NAME without a `.caarea` at its end
+//!   (`WS01.caarea.csv` -> `WS01.caarea`, not `WS01.caarea.caarea`). Made only when there is
+//!   something to keep.
+//!
+//! The object is the same in both places. It names its timeline (`timeline`, the file name
+//! of the CSV) and holds, each under its own key:
+//!
+//! - the case the window makes: `caarea_case`, `name`, `created`, `settings`, `evidence`,
+//!   `last_run` (see `ui::case`), `window` (how the window was left) and `agentc00pr` (the
+//!   case of agentc00pr the timeline was taken to)
+//! - `procs`: the process table of `--process-tree` (see [`table_record`])
+//! - `hunt`: the findings of `--hunt`
+//!
+//! One file, not one per record: no `NAME.procs.csv`, no `NAME.hunt.csv`. Whoever writes a
+//! key leaves every other key as it was, the ones it does not know too. The nineteen columns
+//! of the CSV are not touched by any of it.
+//!
+//! Two timelines of one folder can ask for the same name: `WS01.csv` and `WS01.caarea.csv`
+//! both give `WS01.caarea`. The object says which timeline it is of, and `WS01.csv` has the
+//! name: `WS01.caarea.csv` then keeps its part in `WS01.caarea.caarea`.
+
+use serde_json::{json, Map, Value};
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+
+/// The extension of caarea's own file.
+pub const EXT: &str = "caarea";
+/// The extension of agentc00pr's file.
+pub const AGENT_EXT: &str = "agentc00pr";
+/// caarea's key in agentc00pr's file.
+pub const TOOL: &str = "caarea";
+
+/// The file is there and is not what it should be (not JSON, not an object): it is left as
+/// it is and nothing is written over it.
+pub const E_CORRUPT: &str = "E-STATE-01";
+/// The file could not be written (a folder without write permission, a full disk).
+pub const E_WRITE: &str = "E-STATE-02";
+/// An older file (the doubled name, a file of caarea's beside agentc00pr's, a `.procs.csv`
+/// or a `.hunt.csv` of before) could not be taken into the one file: it is left where it is.
+pub const E_ADOPT: &str = "E-STATE-03";
+/// Another program kept writing the file while caarea tried to.
+pub const E_BUSY: &str = "E-STATE-04";
+/// `--state-part` names a part the file does not hold, or it has nowhere to be written.
+pub const E_PART: &str = "E-STATE-05";
+/// A table kept (the processes, the findings) was worked out from another content of the
+/// timeline than the one read now: it is not used.
+pub const W_STALE: &str = "W-STATE-06";
+/// The file under the name this timeline would use is the one of another timeline.
+pub const E_OTHER: &str = "E-STATE-07";
+/// A table kept cannot be read back (cut, or packed in a way this caarea does not know).
+pub const W_TABLE: &str = "W-STATE-08";
+/// The case was written by a later caarea, in a format this one does not read.
+pub const E_LATER: &str = "E-STATE-09";
+
+/// How a table is packed in its record: its CSV text, deflated, in base64.
+pub const PACKING: &str = "csv.deflate.base64";
+
+fn coded(code: &str, text: String) -> std::io::Error {
+    std::io::Error::other(format!("[{}] {}", code, text))
+}
+
+/// The name of the timeline's file without `.csv`, or `timeline`.
+fn name_of(timeline: &Path) -> String {
+    timeline.file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "timeline".to_string())
+}
+
+/// `NAME` without a `.caarea` at its end, whatever its case.
+fn base_of(name: &str) -> &str {
+    let cut = name.len().saturating_sub(EXT.len() + 1);
+    match name.get(cut..) {
+        Some(tail) if cut > 0 && tail.len() == EXT.len() + 1 && tail.starts_with('.') && tail[1..].eq_ignore_ascii_case(EXT) => &name[..cut],
+        _ => name,
+    }
+}
+
+/// caarea's own file of a timeline: `host.csv` -> `host.caarea`, `WS01.caarea.csv` ->
+/// `WS01.caarea`, next to it.
+pub fn own_path(timeline: &Path) -> PathBuf {
+    let name = name_of(timeline);
+    timeline.with_file_name(format!("{}.{}", base_of(&name), EXT))
+}
+
+/// The name with the extension twice: `WS01.caarea.csv` -> `WS01.caarea.caarea`. It is the
+/// name that file had before, still read, and the one such a timeline keeps when
+/// `WS01.caarea` is the file of `WS01.csv`. None for a timeline whose name gives no such one.
+pub fn doubled_path(timeline: &Path) -> Option<PathBuf> {
+    let name = name_of(timeline);
+    (base_of(&name).len() != name.len()).then(|| timeline.with_file_name(format!("{}.{}", name, EXT)))
+}
+
+/// agentc00pr's file of a timeline: `WS01.caarea.csv` -> `WS01.caarea.agentc00pr`.
+pub fn agent_path(timeline: &Path) -> PathBuf {
+    timeline.with_file_name(format!("{}.{}", name_of(timeline), AGENT_EXT))
+}
+
+/// Whether a path is a file of agentc00pr's (by its extension).
+pub fn is_agent_file(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(AGENT_EXT))
+}
+
+fn parse(text: &str) -> Option<Map<String, Value>> {
+    match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()? {
+        Value::Object(m) => Some(m),
+        _ => None,
+    }
+}
+
+/// The text of a file, None when it is not there.
+fn text_of(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn not_an_object(path: &Path) -> std::io::Error {
+    coded(E_CORRUPT, format!("{} is there and cannot be read as what caarea keeps (a JSON object): it is left as it is and nothing is written to it. Repair it or move it away", path.display()))
+}
+
+/// The file name the object says it is of, lower case; None when it does not say.
+fn timeline_named(object: &Map<String, Value>) -> Option<String> {
+    let t = object.get("timeline")?.as_str()?;
+    let name = t.rsplit(['/', '\\']).next().unwrap_or(t).trim();
+    (!name.is_empty()).then(|| name.to_lowercase())
+}
+
+fn file_name_lower(timeline: &Path) -> String {
+    timeline.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// Whether an object is the one of this timeline: it names it, or names none.
+pub fn is_of(object: &Map<String, Value>, timeline: &Path) -> bool {
+    timeline_named(object).is_none_or(|n| n == file_name_lower(timeline))
+}
+
+/// caarea's object in the file at `path`: the whole of a `.caarea`, the `"caarea"` key of a
+/// `.agentc00pr`. None when the file (or the key) is not there; an error (`E-STATE-01`)
+/// when it is there and does not read.
+pub fn read_object(path: &Path) -> std::io::Result<Option<Map<String, Value>>> {
+    let Some(text) = text_of(path)? else { return Ok(None) };
+    let mut whole = parse(&text).ok_or_else(|| not_an_object(path))?;
+    if !is_agent_file(path) {
+        return Ok(Some(whole));
+    }
+    match whole.remove(TOOL) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(m)) => Ok(Some(m)),
+        Some(_) => Err(not_an_object(path)),
+    }
+}
+
+/// Change caarea's object in the file at `path` and write it: the file is read again,
+/// `change` is given caarea's object as it is there (empty when new), and everything else in
+/// the file stays as found: the other tools' keys of a `.agentc00pr`, and every key of
+/// caarea's object that `change` does not touch. Written beside the file under a name of its
+/// own and put in its place; when the file changed on disk meanwhile, the change is made
+/// again on what is there now. Nothing is written when the change leaves the file as it is.
+/// A file that does not read is never written over (`E-STATE-01`).
+pub fn update_object(path: &Path, change: &dyn Fn(&mut Map<String, Value>)) -> std::io::Result<()> {
+    // one writing at a time in this process (the window and its threads); another process
+    // is seen by the file changing between the reading and the writing
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let agent = is_agent_file(path);
+    for _ in 0..8 {
+        let before = text_of(path)?;
+        let mut whole = match &before {
+            Some(t) => parse(t).ok_or_else(|| not_an_object(path))?,
+            None => Map::new(),
+        };
+        if agent {
+            if before.is_none() {
+                whole.insert("agentc00pr_file".to_string(), Value::from(1));
+            }
+            let mut mine = match whole.remove(TOOL) {
+                None | Some(Value::Null) => Map::new(),
+                Some(Value::Object(m)) => m,
+                Some(_) => return Err(not_an_object(path)),
+            };
+            change(&mut mine);
+            whole.insert(TOOL.to_string(), Value::Object(mine));
+        } else {
+            change(&mut whole);
+        }
+        let text = serde_json::to_string_pretty(&Value::Object(whole)).map_err(std::io::Error::other)?;
+        if before.as_deref() == Some(text.as_str()) {
+            return Ok(());
+        }
+        let cannot = |e: std::io::Error| coded(E_WRITE, format!("{} cannot be written: {}. What is kept stays in memory until the window closes; check the folder's permissions and its free space", path.display(), e));
+        let tmp = tmp_beside(path);
+        std::fs::write(&tmp, &text).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            cannot(e)
+        })?;
+        // someone wrote the file since it was read: their keys are theirs, so the change is
+        // made again on what is there now
+        if text_of(path).ok().flatten() != before {
+            let _ = std::fs::remove_file(&tmp);
+            continue;
+        }
+        return match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(cannot(e))
+            }
+        };
+    }
+    Err(coded(E_BUSY, format!("{} kept being written by another program: caarea's part was not written. Try again when the other program is done", path.display())))
+}
+
+/// `<file>.caarea-tmp-<pid>-<n>`: a name no other writing of this process or of another has.
+fn tmp_beside(path: &Path) -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".caarea-tmp-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    PathBuf::from(tmp)
+}
+
+/// Copies caarea's object from one file into another, reads it back, and only when it reads
+/// the same removes the first. A failure leaves both files as they were.
+fn adopt(from: &Path, to: &Path) -> std::io::Result<()> {
+    let Some(old) = read_object(from)? else { return Ok(()) };
+    update_object(to, &|m| *m = old.clone())?;
+    if read_object(to)?.as_ref() != Some(&old) {
+        return Err(coded(E_ADOPT, format!("{} was copied into {} and did not read back the same: both are left as they are", from.display(), to.display())));
+    }
+    std::fs::remove_file(from).map_err(|e| coded(E_ADOPT, format!("{} is now in {} and could not be removed: {}", from.display(), to.display(), e)))
+}
+
+/// The own file that holds this timeline's part now, when one does: the right name, or the
+/// doubled one.
+fn own_holding(timeline: &Path) -> Option<PathBuf> {
+    [Some(own_path(timeline)), doubled_path(timeline)].into_iter().flatten().find(|p| p.is_file() && read_object(p).ok().flatten().is_some_and(|m| is_of(&m, timeline)))
+}
+
+/// Where what caarea keeps of a timeline goes, without writing anything: agentc00pr's file
+/// when it is there, caarea's own otherwise (whether it exists yet or not).
+pub fn home_of(timeline: &Path) -> PathBuf {
+    let agent = agent_path(timeline);
+    if agent.is_file() {
+        return agent;
+    }
+    let own = own_path(timeline);
+    match doubled_path(timeline) {
+        // the right name is the file of another timeline: this one keeps the doubled name
+        Some(doubled) if read_object(&own).ok().flatten().is_some_and(|m| !is_of(&m, timeline)) => doubled,
+        _ => own,
+    }
+}
+
+/// Put what older versions left into its place, and say where caarea's part of this
+/// timeline is kept (see [`home_of`]):
+///
+/// - agentc00pr's file is there, caarea has no key in it and a file of caarea's own is next
+///   to the timeline: its content goes under the key, is read back to check it is the same,
+///   and only then the own file is removed.
+/// - no file of agentc00pr's, and the own file still has the doubled name
+///   (`X.caarea.caarea`) while `X.caarea` is free: it is written under the right one,
+///   checked, and the doubled one removed.
+/// - `X.caarea` holds the part of `X.caarea.csv` and this timeline is `X.csv`: that part
+///   moves to `X.caarea.caarea` the same way, and `X.caarea` is this timeline's.
+///
+/// A failure (`E-STATE-03`, or the code of what stopped it) leaves the files as they were.
+/// `E-STATE-07` when the name is taken by a timeline that has no other name to go to.
+pub fn settle(timeline: &Path) -> std::io::Result<PathBuf> {
+    let own = own_path(timeline);
+    let doubled = doubled_path(timeline);
+    let agent = agent_path(timeline);
+    if agent.is_file() {
+        if read_object(&agent)?.is_none() {
+            if let Some(from) = own_holding(timeline) {
+                adopt(&from, &agent)?;
+            }
+        }
+        return Ok(agent);
+    }
+    let there = read_object(&own)?;
+    match (doubled, there) {
+        (Some(d), Some(m)) if !is_of(&m, timeline) => Ok(d),
+        (Some(d), None) => {
+            if d.is_file() {
+                adopt(&d, &own)?;
+            }
+            Ok(own)
+        }
+        (None, Some(m)) if !is_of(&m, timeline) => {
+            // the timeline that has another name to go to (`X.caarea.csv`) goes to it
+            let theirs = timeline.with_file_name(format!("{}.{}.csv", name_of(timeline), EXT));
+            let room = doubled_path(&theirs).filter(|p| !p.exists());
+            match room {
+                Some(to) if timeline_named(&m).as_deref() == Some(file_name_lower(&theirs).as_str()) => {
+                    adopt(&own, &to)?;
+                    Ok(own)
+                }
+                _ => Err(coded(E_OTHER, format!("{} is the file of another timeline ({}): what caarea keeps of {} is not written there. Rename one of the two timelines", own.display(), timeline_named(&m).unwrap_or_default(), timeline.display()))),
+            }
+        }
+        _ => Ok(own),
+    }
+}
+
+/// The whole of what caarea keeps of a timeline, when it reads. Nothing is written: a file
+/// an older version left is read where it is. An error when the file is there and does not
+/// read (`E-STATE-01`).
+pub fn read_all(timeline: &Path) -> std::io::Result<Option<Map<String, Value>>> {
+    let agent = agent_path(timeline);
+    if agent.is_file() {
+        if let Some(m) = read_object(&agent)? {
+            return Ok(Some(m));
+        }
+    }
+    for p in [Some(own_path(timeline)), doubled_path(timeline)].into_iter().flatten() {
+        if let Some(m) = read_object(&p)? {
+            if is_of(&m, timeline) {
+                return Ok(Some(m));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// One key of what caarea keeps of a timeline.
+pub fn get(timeline: &Path, key: &str) -> Option<Value> {
+    read_all(timeline).ok().flatten()?.remove(key).filter(|v| !v.is_null())
+}
+
+/// Change what caarea keeps of a timeline, leaving the keys the change does not touch as
+/// they are. It goes where [`settle`] says; the own file is made when it is not there. The
+/// object names its timeline.
+pub fn change(timeline: &Path, with: &dyn Fn(&mut Map<String, Value>)) -> std::io::Result<PathBuf> {
+    let home = settle(timeline)?;
+    let name = timeline.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    update_object(&home, &|m| {
+        with(m);
+        if !m.is_empty() && !m.contains_key("timeline") {
+            m.insert("timeline".to_string(), Value::from(name.clone()));
+        }
+    })?;
+    Ok(home)
+}
+
+/// Write one key of what caarea keeps of a timeline.
+pub fn set(timeline: &Path, key: &str, value: Value) -> std::io::Result<PathBuf> {
+    change(timeline, &|m| {
+        m.insert(key.to_string(), value.clone());
+    })
+}
+
+/// Take keys out of what caarea keeps of a timeline, when anything is kept. No file is made
+/// to take a key out of it.
+pub fn forget(timeline: &Path, keys: &[&str]) -> std::io::Result<()> {
+    match read_all(timeline)? {
+        Some(m) if keys.iter().any(|k| m.contains_key(*k)) => change(timeline, &|m| {
+            for k in keys {
+                m.remove(*k);
+            }
+        })
+        .map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------- which content of the timeline
+
+/// Which content of a timeline a table was worked out from: how many rows it has, and a
+/// number made of the time, the artifact and the PID of each, in order, as the file has
+/// them. The verdict and the note of a row are not in it: a mark written into the CSV
+/// leaves it as it was. A run that writes the timeline again changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Print {
+    pub rows: u64,
+    hash: u64,
+}
+
+impl Print {
+    fn mix(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            self.hash = (self.hash ^ w).wrapping_mul(K);
+            self.hash ^= self.hash >> 32;
+        }
+        let rest = chunks.remainder();
+        let mut last = [0u8; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        // (the length with the last bytes: `ab` + `c` is not `a` + `bc`)
+        last[7] = bytes.len() as u8;
+        self.hash = (self.hash ^ u64::from_le_bytes(last)).wrapping_mul(K);
+        self.hash ^= self.hash >> 29;
+    }
+
+    /// One row: its time, its artifact and its PID, each as the bytes of its field in the file.
+    pub fn row(&mut self, time: &[u8], artifact: &[u8], pid: &[u8]) {
+        self.rows += 1;
+        self.mix(time);
+        self.mix(artifact);
+        self.mix(pid);
+    }
+
+    /// As a record carries it: `{"timeline": "WS01.csv", "rows": 1200, "mark": "9f3a..."}`.
+    pub fn json(&self, timeline: &Path) -> Value {
+        json!({"timeline": timeline.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), "rows": self.rows, "mark": format!("{:016x}", self.hash)})
+    }
+
+    /// Whether a record's `of` says this content.
+    pub fn is(&self, of: Option<&Value>) -> bool {
+        of.is_some_and(|of| of.get("rows").and_then(|r| r.as_u64()) == Some(self.rows) && of.get("mark").and_then(|m| m.as_str()) == Some(format!("{:016x}", self.hash).as_str()))
+    }
+
+    /// Of a timeline file: read once, from start to end, without keeping it.
+    pub fn of_file(path: &Path) -> std::io::Result<Print> {
+        Print::of_reader(std::fs::File::open(path)?)
+    }
+
+    /// Of the bytes of a timeline. The header is not a row; neither is a blank line, nor a
+    /// record with fewer than fourteen fields (the window does not show those as rows either).
+    pub fn of_reader(src: impl Read) -> std::io::Result<Print> {
+        let mut r = std::io::BufReader::with_capacity(1 << 20, src);
+        let mut print = Print::default();
+        let mut rec: Vec<u8> = Vec::new();
+        let mut fields: Vec<(usize, usize)> = Vec::new();
+        let (mut quoted, mut header) = (false, true);
+        let mut end = |rec: &mut Vec<u8>, print: &mut Print| {
+            if rec.is_empty() {
+                return;
+            }
+            if std::mem::take(&mut header) {
+                rec.clear();
+                return;
+            }
+            fields.clear();
+            let (mut start, mut q) = (0, false);
+            for (i, &b) in rec.iter().enumerate() {
+                if b == b'"' {
+                    q = !q;
+                } else if b == b',' && !q {
+                    fields.push((start, i));
+                    start = i + 1;
+                }
+            }
+            fields.push((start, rec.len()));
+            if fields.len() >= 14 {
+                let f = |i: usize| &rec[fields[i].0..fields[i].1];
+                print.row(f(0), f(2), f(11));
+            }
+            rec.clear();
+        };
+        loop {
+            let buf = r.fill_buf()?;
+            if buf.is_empty() {
+                break;
+            }
+            let mut used = 0;
+            while used < buf.len() {
+                match memchr::memchr3(b'"', b'\n', b'\r', &buf[used..]) {
+                    None => {
+                        rec.extend_from_slice(&buf[used..]);
+                        used = buf.len();
+                    }
+                    Some(i) => {
+                        let at = used + i;
+                        if buf[at] == b'"' {
+                            quoted = !quoted;
+                            rec.extend_from_slice(&buf[used..=at]);
+                        } else if quoted {
+                            rec.extend_from_slice(&buf[used..=at]);
+                        } else {
+                            rec.extend_from_slice(&buf[used..at]);
+                            end(&mut rec, &mut print);
+                        }
+                        used = at + 1;
+                    }
+                }
+            }
+            r.consume(used);
+        }
+        end(&mut rec, &mut print);
+        Ok(print)
+    }
+}
+
+// ---------------------------------------------------------------- tables kept in the file
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(B64[(n >> 18) as usize & 63]);
+        out.push(B64[(n >> 12) as usize & 63]);
+        out.push(if c.len() > 1 { B64[(n >> 6) as usize & 63] } else { b'=' });
+        out.push(if c.len() > 2 { B64[n as usize & 63] } else { b'=' });
+    }
+    // (only letters of the alphabet above)
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for b in text.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// A table as a record of the one file: which content of the timeline it was worked out
+/// from (`of`), how many lines it has (`count`), and the table itself, its CSV text (header
+/// and lines) deflated and written in base64 (`table`, packed as `packing` says). A process
+/// table of a million processes is some sixty megabytes as CSV and a tenth of that packed.
+pub fn table_record(of: &Print, timeline: &Path, header: &str, lines: &[String]) -> std::io::Result<Value> {
+    let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
+    writeln!(z, "{}", header)?;
+    for l in lines {
+        writeln!(z, "{}", l)?;
+    }
+    let packed = z.finish()?;
+    Ok(json!({"format": 1, "of": of.json(timeline), "count": lines.len(), "packing": PACKING, "table": base64(&packed)}))
+}
+
+/// The CSV text of a table kept in a record. An error (`W-STATE-08`) says why it does not
+/// read back.
+pub fn table_text(record: &Value) -> Result<String, String> {
+    let bad = |why: &str| format!("[{}] the table kept {}: it is not used. Write the timeline again to have it back", W_TABLE, why);
+    match record.get("packing").and_then(|p| p.as_str()) {
+        Some(PACKING) => {}
+        Some(other) => return Err(bad(&format!("is packed as `{}`, which this caarea does not read (it reads `{}`)", other, PACKING))),
+        None => return Err(bad("does not say how it is packed")),
+    }
+    let packed = record.get("table").and_then(|t| t.as_str()).and_then(unbase64).ok_or_else(|| bad("is not base64"))?;
+    let mut text = String::new();
+    flate2::read::DeflateDecoder::new(packed.as_slice()).read_to_string(&mut text).map_err(|e| bad(&format!("does not unpack ({})", e)))?;
+    let lines = text.lines().count().saturating_sub(1) as u64;
+    match record.get("count").and_then(|c| c.as_u64()) {
+        Some(n) if n != lines => Err(bad(&format!("says {} lines and holds {}", n, lines))),
+        _ => Ok(text),
+    }
+}
+
+/// A table of the file, when it is there and was worked out from this content of the
+/// timeline. `Ok(None)`: no such table. An error says why the one there is not used: it is
+/// of another content (`W-STATE-06`) or does not read back (`W-STATE-08`).
+pub fn table_for(object: &Map<String, Value>, key: &str, print: &Print) -> Result<Option<String>, String> {
+    let Some(record) = object.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    if !print.is(record.get("of")) {
+        let of = record.get("of");
+        let rows = of.and_then(|o| o.get("rows")).and_then(|r| r.as_u64()).map(|r| r.to_string()).unwrap_or_else(|| "?".to_string());
+        return Err(format!("[{}] the `{}` table kept was worked out from another content of the timeline ({} rows then, {} now: it was written again since): it is not used. Run caarea again with the option that writes it", W_STALE, key, rows, print.rows));
+    }
+    table_text(record).map(Some)
+}
+
+// ---------------------------------------------------------------- the command line
+
+/// What `--state` says of a timeline: where caarea's part is kept and what it holds, one
+/// line a key.
+pub fn describe(timeline: &Path) -> Vec<String> {
+    let agent = agent_path(timeline);
+    let home = home_of(timeline);
+    let mut out = Vec::new();
+    let read = if agent.is_file() { read_object(&agent) } else { Ok(None) };
+    let (from, object) = match read {
+        Err(e) => {
+            out.push(format!("Kept in: {} (the \"{}\" key of agentc00pr's file)", agent.display(), TOOL));
+            out.push(e.to_string());
+            return out;
+        }
+        Ok(Some(m)) => (agent.clone(), Ok(Some(m))),
+        Ok(None) => match [Some(own_path(timeline)), doubled_path(timeline)].into_iter().flatten().find(|p| p.is_file()) {
+            Some(p) => match read_object(&p) {
+                Ok(Some(m)) if !is_of(&m, timeline) && p != home => (home.clone(), read_object(&home)),
+                other => (p, other),
+            },
+            None => (home.clone(), Ok(None)),
+        },
+    };
+    if is_agent_file(&from) {
+        out.push(format!("Kept in: {} (the \"{}\" key of agentc00pr's file; caarea makes no file of its own while it is there)", from.display(), TOOL));
+    } else if from != home {
+        out.push(format!("Kept in: {} (an older place: it moves to {} the next time caarea writes it)", from.display(), home.display()));
+    } else {
+        out.push(format!("Kept in: {}", from.display()));
+    }
+    match object {
+        Err(e) => out.push(e.to_string()),
+        Ok(Some(m)) if !is_of(&m, timeline) => out.push(format!("[{}] that file is the one of another timeline ({}): nothing of {} is kept in it", E_OTHER, timeline_named(&m).unwrap_or_default(), timeline.display())),
+        Ok(None) => out.push("Nothing is kept yet: the file is made when there is something to keep (a run with --process-tree or --hunt, a case made in the window)".to_string()),
+        Ok(Some(m)) => {
+            let print = if m.contains_key("procs") || m.contains_key("hunt") { Print::of_file(timeline).ok() } else { None };
+            for (k, v) in &m {
+                out.push(format!("  {:<14} {}", k, summary(k, v, print.as_ref())));
+            }
+        }
+    }
+    out
+}
+
+/// What a key holds, in a few words.
+fn summary(key: &str, v: &Value, print: Option<&Print>) -> String {
+    let table = |what: &str| {
+        let count = v.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
+        let packed = v.get("table").and_then(|t| t.as_str()).map_or(0, |t| t.len());
+        let fresh = match print {
+            Some(p) if p.is(v.get("of")) => "of the timeline as it is now".to_string(),
+            Some(_) => format!("[{}] of another content of the timeline: not used", W_STALE),
+            None => "the timeline could not be read to check it".to_string(),
+        };
+        format!("{} {} ({} bytes packed), {}", count, what, packed, fresh)
+    };
+    match (key, v) {
+        ("caarea_case", v) => format!("a case made in the window, format {}", v),
+        ("timeline", Value::String(s)) => format!("the timeline it is of: {}", s),
+        ("name", Value::String(s)) => format!("the name of the case: {}", s),
+        ("created", Value::String(s)) => format!("when the case was made: {}", s),
+        ("settings", _) => "how the evidence of the case is read (carve, hunt, modules, dates, threads)".to_string(),
+        ("evidence", Value::Array(a)) => format!("{} piece(s) of evidence", a.len()),
+        ("last_run", Value::Null) => "no run yet".to_string(),
+        ("last_run", v) => format!("the last run: {} rows on {}", v.get("rows").and_then(|r| r.as_u64()).unwrap_or(0), v.get("when").and_then(|w| w.as_str()).unwrap_or("?")),
+        ("window", v) => format!("how the window was left: view {}, {} filter(s)", v.get("view").and_then(|w| w.as_str()).unwrap_or("?"), v.get("filters").and_then(|f| f.as_array()).map_or(0, |f| f.len())),
+        ("agentc00pr", v) => format!("the agentc00pr case it was taken to: {}", v.get("case").and_then(|c| c.as_str()).unwrap_or("?")),
+        ("procs", _) => table("process(es) of --process-tree"),
+        ("hunt", _) => table("finding(s) of --hunt"),
+        (_, Value::Array(a)) => format!("{} item(s) (not caarea's: kept as found)", a.len()),
+        (_, Value::Object(o)) => format!("{} key(s) (not caarea's: kept as found)", o.len()),
+        (_, _) => "(not caarea's: kept as found)".to_string(),
+    }
+}
+
+/// One part of what caarea keeps of a timeline, as text to write to a file: `procs` and
+/// `hunt` as the CSV they are, any other key as JSON, `all` the whole object as JSON (its
+/// tables packed, as the file has them).
+pub fn part(timeline: &Path, key: &str) -> std::io::Result<String> {
+    let all = read_all(timeline)?;
+    let Some(mut m) = all else {
+        return Err(coded(E_PART, format!("nothing is kept of {} yet: there is no part `{}` to write", timeline.display(), key)));
+    };
+    if key == "all" {
+        return serde_json::to_string_pretty(&Value::Object(m)).map_err(std::io::Error::other);
+    }
+    let Some(v) = m.remove(key) else {
+        return Err(coded(E_PART, format!("`{}` is not a part kept of {}. The parts it has: {}, or `all`", key, timeline.display(), m.keys().cloned().collect::<Vec<_>>().join(", "))));
+    };
+    if matches!(key, "procs" | "hunt") && v.get("table").is_some() {
+        return table_text(&v).map_err(std::io::Error::other);
+    }
+    serde_json::to_string_pretty(&v).map_err(std::io::Error::other)
+}
+
+/// The whole text, or the file as it was: never half of it.
+pub fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = tmp_beside(path);
+    let done = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+// ---------------------------------------------------------------- files of before
+
+/// The process table an older caarea wrote next to the timeline: `host.csv` had
+/// `host.procs.csv`.
+pub fn old_procs_path(timeline: &Path) -> PathBuf {
+    PathBuf::from(crate::hunt::tree::default_process_table_path(&timeline.to_string_lossy()))
+}
+
+/// The findings an older caarea wrote next to the timeline: `host.csv` had `host.hunt.csv`.
+pub fn old_hunt_path(timeline: &Path) -> PathBuf {
+    PathBuf::from(crate::hunt::default_findings_path(&timeline.to_string_lossy()))
+}
+
+/// Takes a table an older caarea left in a file of its own (`host.procs.csv`,
+/// `host.hunt.csv`) into the one file under `key`, as worked out from the content `print`
+/// (the caller has checked that it is), reads it back, and only when it reads the same
+/// removes the old file. `Ok(false)`: there was no old file, or the one file already has
+/// that key. A failure (`E-STATE-03`, or the code of what stopped it) leaves the old file.
+pub fn adopt_table(timeline: &Path, key: &str, old: &Path, print: &Print) -> std::io::Result<bool> {
+    let Some(text) = text_of(old)? else { return Ok(false) };
+    if get(timeline, key).is_some() {
+        return Ok(false);
+    }
+    let mut lines = text.lines();
+    let header = lines.next().unwrap_or_default().to_string();
+    let lines: Vec<String> = lines.map(|l| l.to_string()).collect();
+    let record = table_record(print, timeline, &header, &lines)?;
+    set(timeline, key, record)?;
+    let back = get(timeline, key).and_then(|r| table_text(&r).ok());
+    let same = back.is_some_and(|b| b.lines().eq(text.lines()));
+    if !same {
+        return Err(coded(E_ADOPT, format!("{} was copied into {} and did not read back the same: both are left as they are", old.display(), home_of(timeline).display())));
+    }
+    std::fs::remove_file(old).map_err(|e| coded(E_ADOPT, format!("{} is now in {} and could not be removed: {}", old.display(), home_of(timeline).display(), e)))?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("caarea_state_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    }
+
+    fn on_disk(path: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_names_of_the_two_files() {
+        let own = |t: &str| own_path(Path::new(t)).file_name().unwrap().to_string_lossy().to_string();
+        let agent = |t: &str| agent_path(Path::new(t)).file_name().unwrap().to_string_lossy().to_string();
+        let doubled = |t: &str| doubled_path(Path::new(t)).map(|p| p.file_name().unwrap().to_string_lossy().to_string());
+        assert_eq!(own("/c/WS01.csv"), "WS01.caarea");
+        assert_eq!(own("/c/WS01.caarea.csv"), "WS01.caarea", "never WS01.caarea.caarea");
+        assert_eq!(own("/c/WS01.CAAREA.csv"), "WS01.caarea");
+        assert_eq!(own("/c/.caarea.csv"), ".caarea.caarea", "a name that is only the extension keeps it");
+        assert_eq!(own("/c/web.2026.csv"), "web.2026.caarea");
+        assert_eq!(agent("/c/WS01.csv"), "WS01.agentc00pr");
+        assert_eq!(agent("/c/WS01.caarea.csv"), "WS01.caarea.agentc00pr");
+        assert_eq!(doubled("/c/WS01.csv"), None);
+        assert_eq!(doubled("/c/WS01.caarea.csv").as_deref(), Some("WS01.caarea.caarea"));
+        assert!(is_agent_file(Path::new("x.AgentC00pr")) && !is_agent_file(Path::new("x.caarea")));
+    }
+
+    #[test]
+    fn one_file_is_made_by_the_first_thing_kept_and_a_key_leaves_the_others() {
+        let d = folder("one");
+        let t = d.join("WS01.csv");
+        std::fs::write(&t, "").unwrap();
+        assert_eq!(read_all(&t).unwrap(), None);
+        assert_eq!(names(&d), ["WS01.csv"], "nothing is made by reading");
+        forget(&t, &["procs"]).unwrap();
+        assert_eq!(names(&d), ["WS01.csv"], "nor by forgetting what is not there");
+        let home = set(&t, "window", json!({"view": "processes"})).unwrap();
+        assert_eq!(home, d.join("WS01.caarea"));
+        set(&t, "hunt", json!({"count": 2})).unwrap();
+        let v = on_disk(&home);
+        assert_eq!(v, json!({"timeline": "WS01.csv", "window": {"view": "processes"}, "hunt": {"count": 2}}));
+        // a key of someone else's, and one inside ours, stay through a change of ours
+        std::fs::write(&home, r#"{"timeline": "WS01.csv", "window": {"view": "processes", "theirs": [1]}, "later": {"a": 1}}"#).unwrap();
+        set(&t, "hunt", json!({"count": 3})).unwrap();
+        let v = on_disk(&home);
+        assert_eq!(v["later"], json!({"a": 1}));
+        assert_eq!(v["window"]["theirs"], json!([1]));
+        assert_eq!(get(&t, "hunt"), Some(json!({"count": 3})));
+        forget(&t, &["hunt", "nothing"]).unwrap();
+        assert_eq!(get(&t, "hunt"), None);
+        assert_eq!(names(&d), ["WS01.caarea", "WS01.csv"], "the CSV and one file");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn with_the_file_of_agentc00pr_everything_goes_under_caareas_key() {
+        let d = folder("agent");
+        let t = d.join("WS01.csv");
+        let agent = d.join("WS01.agentc00pr");
+        std::fs::write(&agent, r#"{"agentc00pr_file": 1, "agentc00pr": {"case": "/cases/acme"}, "masstin": {"views": [1]}, "unknown": 7}"#).unwrap();
+        assert_eq!(home_of(&t), agent);
+        assert_eq!(set(&t, "window", json!({"view": "timeline"})).unwrap(), agent);
+        set(&t, "procs", json!({"count": 1})).unwrap();
+        let v = on_disk(&agent);
+        assert_eq!(v["caarea"], json!({"timeline": "WS01.csv", "window": {"view": "timeline"}, "procs": {"count": 1}}));
+        assert_eq!(v["masstin"], json!({"views": [1]}), "another tool's key is not touched");
+        assert_eq!((&v["agentc00pr"], &v["unknown"], &v["agentc00pr_file"]), (&json!({"case": "/cases/acme"}), &json!(7), &json!(1)));
+        assert_eq!(names(&d), ["WS01.agentc00pr"], "no file of caarea's own while agentc00pr's is there");
+        assert_eq!(get(&t, "procs"), Some(json!({"count": 1})));
+        // a key of caarea's that is not an object is not written over
+        std::fs::write(&agent, r#"{"caarea": [1, 2]}"#).unwrap();
+        assert!(set(&t, "window", json!(1)).unwrap_err().to_string().contains(E_CORRUPT));
+        assert_eq!(std::fs::read_to_string(&agent).unwrap(), r#"{"caarea": [1, 2]}"#);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_own_file_is_taken_into_the_file_of_agentc00pr_once() {
+        let d = folder("adopt");
+        let t = d.join("WS01.csv");
+        let own = d.join("WS01.caarea");
+        std::fs::write(&own, r#"{"caarea_case": 1, "timeline": "WS01.csv", "evidence": [{"path": "/ev/a.E01"}], "later": {"deep": [1, {"x": 2}]}}"#).unwrap();
+        let before = on_disk(&own);
+        // read where it is until something is written
+        assert_eq!(Value::Object(read_all(&t).unwrap().unwrap()), before);
+        let agent = d.join("WS01.agentc00pr");
+        std::fs::write(&agent, r#"{"agentc00pr_file": 1, "faramir": {"a": 1}}"#).unwrap();
+        assert_eq!(Value::Object(read_all(&t).unwrap().unwrap()), before, "still read from the own file");
+        assert_eq!(settle(&t).unwrap(), agent);
+        assert!(!own.exists(), "taken, read back, removed");
+        let v = on_disk(&agent);
+        assert_eq!(v["caarea"], before, "every key, the unknown ones at every depth");
+        assert_eq!(v["faramir"], json!({"a": 1}));
+        // a second own file made later is not taken over the key that is there
+        std::fs::write(&own, r#"{"timeline": "WS01.csv", "window": {"view": "hunt"}}"#).unwrap();
+        assert_eq!(settle(&t).unwrap(), agent);
+        assert!(own.exists());
+        assert_eq!(on_disk(&agent)["caarea"], before);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_doubled_name_is_read_and_put_right_on_the_next_writing() {
+        let d = folder("doubled");
+        let t = d.join("WS01.caarea.csv");
+        let doubled = d.join("WS01.caarea.caarea");
+        std::fs::write(&doubled, r#"{"caarea_case": 1, "timeline": "WS01.caarea.csv", "theirs": [1]}"#).unwrap();
+        assert_eq!(get(&t, "theirs"), Some(json!([1])), "read under the old name");
+        assert!(doubled.is_file());
+        assert!(describe(&t)[0].contains("an older place"), "{:?}", describe(&t));
+        let home = set(&t, "window", json!({"view": "hunt"})).unwrap();
+        assert_eq!(home, d.join("WS01.caarea"));
+        assert_eq!(names(&d), ["WS01.caarea"], "one file, under the right name");
+        assert_eq!(on_disk(&home), json!({"caarea_case": 1, "timeline": "WS01.caarea.csv", "theirs": [1], "window": {"view": "hunt"}}));
+        // with the file of agentc00pr, a doubled one goes under the key
+        let d2 = folder("doubled_agent");
+        let t2 = d2.join("WS01.caarea.csv");
+        std::fs::write(d2.join("WS01.caarea.caarea"), r#"{"timeline": "WS01.caarea.csv", "window": {"view": "hunt"}}"#).unwrap();
+        std::fs::write(d2.join("WS01.caarea.agentc00pr"), r#"{"agentc00pr_file": 1}"#).unwrap();
+        set(&t2, "x", json!(1)).unwrap();
+        assert_eq!(names(&d2), ["WS01.caarea.agentc00pr"]);
+        assert_eq!(on_disk(&d2.join("WS01.caarea.agentc00pr"))["caarea"], json!({"timeline": "WS01.caarea.csv", "window": {"view": "hunt"}, "x": 1}));
+        for dir in [d, d2] {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn two_timelines_that_ask_for_one_name_each_keep_their_own_file() {
+        // WS01.csv first: WS01.caarea.csv goes to the doubled name
+        let d = folder("shared_a");
+        let (plain, suffixed) = (d.join("WS01.csv"), d.join("WS01.caarea.csv"));
+        set(&plain, "window", json!({"view": "timeline"})).unwrap();
+        assert_eq!(get(&suffixed, "window"), None, "the file of WS01.csv is not read as the other's");
+        assert_eq!(home_of(&suffixed), d.join("WS01.caarea.caarea"));
+        set(&suffixed, "window", json!({"view": "hunt"})).unwrap();
+        assert_eq!(names(&d), ["WS01.caarea", "WS01.caarea.caarea"]);
+        assert_eq!(get(&plain, "window"), Some(json!({"view": "timeline"})));
+        assert_eq!(get(&suffixed, "window"), Some(json!({"view": "hunt"})));
+        // WS01.caarea.csv first: it has WS01.caarea until WS01.csv wants it, then it moves
+        let d2 = folder("shared_b");
+        let (plain, suffixed) = (d2.join("WS01.csv"), d2.join("WS01.caarea.csv"));
+        assert_eq!(set(&suffixed, "window", json!({"view": "hunt"})).unwrap(), d2.join("WS01.caarea"));
+        assert_eq!(get(&plain, "window"), None);
+        assert_eq!(set(&plain, "window", json!({"view": "timeline"})).unwrap(), d2.join("WS01.caarea"));
+        assert_eq!(names(&d2), ["WS01.caarea", "WS01.caarea.caarea"]);
+        assert_eq!(get(&plain, "window"), Some(json!({"view": "timeline"})));
+        assert_eq!(get(&suffixed, "window"), Some(json!({"view": "hunt"})), "moved whole, nothing lost");
+        assert_eq!(on_disk(&d2.join("WS01.caarea.caarea"))["timeline"], "WS01.caarea.csv");
+        // a file that names a timeline with no other name to go to is not written over
+        let d3 = folder("shared_c");
+        std::fs::write(d3.join("acme.caarea"), r#"{"caarea_case": 1, "timeline": "other.csv"}"#).unwrap();
+        let e = set(&d3.join("acme.csv"), "window", json!(1)).unwrap_err().to_string();
+        assert!(e.contains(E_OTHER) && e.contains("other.csv"), "{e}");
+        assert_eq!(on_disk(&d3.join("acme.caarea")), json!({"caarea_case": 1, "timeline": "other.csv"}));
+        assert!(describe(&d3.join("acme.csv")).iter().any(|l| l.contains(E_OTHER)));
+        for dir in [d, d2, d3] {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_file_that_does_not_read_is_left_alone() {
+        let d = folder("corrupt");
+        let t = d.join("WS01.csv");
+        for (name, broken) in [("WS01.caarea", "{\"window\": "), ("WS01.caarea", "[1, 2]"), ("WS01.agentc00pr", "not json at all")] {
+            let _ = std::fs::remove_file(d.join("WS01.caarea"));
+            let file = d.join(name);
+            std::fs::write(&file, broken).unwrap();
+            let e = set(&t, "window", json!({"view": "hunt"})).unwrap_err().to_string();
+            assert!(e.contains(E_CORRUPT) && e.contains(name), "{e}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), broken, "not a byte changed");
+            assert!(read_all(&t).unwrap_err().to_string().contains(E_CORRUPT));
+            assert!(describe(&t).iter().any(|l| l.contains(E_CORRUPT)), "{:?}", describe(&t));
+            assert!(part(&t, "window").unwrap_err().to_string().contains(E_CORRUPT));
+            assert!(!names(&d).iter().any(|n| n.contains("tmp") || n.contains("unreadable")), "{:?}", names(&d));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn two_writers_one_after_the_other_keep_each_others_keys() {
+        let d = folder("writers");
+        let t = d.join("WS01.csv");
+        // a run writes its table, the window its state, a run again, another tool a key
+        set(&t, "procs", json!({"count": 1})).unwrap();
+        set(&t, "window", json!({"view": "hunt"})).unwrap();
+        set(&t, "procs", json!({"count": 2})).unwrap();
+        let home = home_of(&t);
+        let mut v = on_disk(&home);
+        v["somebody"] = json!("else");
+        std::fs::write(&home, v.to_string()).unwrap();
+        set(&t, "window", json!({"view": "timeline"})).unwrap();
+        assert_eq!(on_disk(&home), json!({"timeline": "WS01.csv", "procs": {"count": 2}, "window": {"view": "timeline"}, "somebody": "else"}));
+        // many at once, each its own key: none is lost
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let t = t.clone();
+                std::thread::spawn(move || {
+                    for n in 0..5 {
+                        // (a writer that finds the file changing under it eight times in a row says so: it tries again)
+                        while let Err(e) = set(&t, &format!("k{}", i), json!(n)) {
+                            assert!(e.to_string().contains(E_BUSY), "{e}");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for th in threads {
+            th.join().unwrap();
+        }
+        let v = on_disk(&home);
+        for i in 0..8 {
+            assert_eq!(v[format!("k{}", i)], 4, "{v}");
+        }
+        assert_eq!(v["somebody"], "else");
+        assert_eq!(names(&d), ["WS01.caarea"], "no temporary file is left");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn nothing_is_written_when_nothing_changes() {
+        let d = folder("same");
+        let t = d.join("WS01.csv");
+        let home = set(&t, "window", json!({"view": "hunt"})).unwrap();
+        let before = std::fs::metadata(&home).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        set(&t, "window", json!({"view": "hunt"})).unwrap();
+        assert_eq!(std::fs::metadata(&home).unwrap().modified().unwrap(), before);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_written_says_so_and_leaves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = folder("readonly");
+        let t = d.join("WS01.csv");
+        std::fs::write(&t, "").unwrap();
+        set(&t, "window", json!({"view": "hunt"})).unwrap();
+        let before = std::fs::read_to_string(d.join("WS01.caarea")).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let e = set(&t, "window", json!({"view": "timeline"}));
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // (root writes anywhere: the test says nothing then)
+        if let Err(e) = e {
+            assert!(e.to_string().contains(E_WRITE), "{e}");
+            assert_eq!(std::fs::read_to_string(d.join("WS01.caarea")).unwrap(), before);
+            assert_eq!(names(&d), ["WS01.caarea", "WS01.csv"]);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    const HEAD: &str = crate::timeline::HEADER;
+
+    fn csv(rows: &[(&str, &str, &str, &str)]) -> String {
+        let mut s = String::from(HEAD);
+        s.push('\n');
+        for (ts, artifact, pid, verdict) in rows {
+            s.push_str(&format!("\"{}\",\"WS01\",\"{}\",4688,\"live\",\"\",\"\",\"C:\\x.exe\",\"\",\"u\",\"\",{},\"x, \"\"y\"\"\",\"Security.evtx\",,,,{},\n", ts, artifact, pid, verdict));
+        }
+        s
+    }
+
+    #[test]
+    fn the_print_of_a_timeline_changes_with_its_rows_and_not_with_its_marks() {
+        let rows = [("2026-11-03T09:00:00.000000Z", "evtx:4688", "10", ""), ("2026-11-03T09:01:00.000000Z", "evtx:4688", "11", "")];
+        let a = Print::of_reader(csv(&rows).as_bytes()).unwrap();
+        assert_eq!(a.rows, 2);
+        // a verdict written into the file: the same content
+        let marked = [rows[0], (rows[1].0, rows[1].1, rows[1].2, "\"malicious\"")];
+        assert_eq!(Print::of_reader(csv(&marked).as_bytes()).unwrap(), a);
+        // other line breaks, a blank line, a record that is no row: the same rows
+        let crlf = csv(&rows).replace('\n', "\r\n") + "\r\n\r\nnot,a,row\r\n";
+        assert_eq!(Print::of_reader(crlf.as_bytes()).unwrap(), a);
+        // a line break inside a quoted field does not end the record
+        let broken = csv(&rows).replace("x, \"\"y\"\"", "x,\n \"\"y\"\"");
+        assert_eq!(Print::of_reader(broken.as_bytes()).unwrap(), a);
+        // another time, another PID, another order, a row more or less: another content
+        for other in [
+            vec![("2026-11-03T09:00:00.000001Z", "evtx:4688", "10", ""), rows[1]],
+            vec![rows[0], ("2026-11-03T09:01:00.000000Z", "evtx:4688", "12", "")],
+            vec![rows[0], ("2026-11-03T09:01:00.000000Z", "evtx:sysmon:1", "11", "")],
+            vec![rows[1], rows[0]],
+            vec![rows[0]],
+            vec![rows[0], rows[1], rows[1]],
+        ] {
+            assert_ne!(Print::of_reader(csv(&other).as_bytes()).unwrap(), a, "{:?}", other);
+        }
+        // fields that run into each other are not one field
+        let mut x = Print::default();
+        x.row(b"ab", b"c", b"");
+        let mut y = Print::default();
+        y.row(b"a", b"bc", b"");
+        assert_ne!(x, y);
+        assert_eq!(Print::of_reader("".as_bytes()).unwrap().rows, 0);
+        assert!(a.is(Some(&a.json(Path::new("/c/WS01.csv")))) && !a.is(None) && !a.is(Some(&json!({"rows": 2, "mark": "0"}))));
+        assert_eq!(a.json(Path::new("/c/WS01.csv"))["timeline"], "WS01.csv");
+    }
+
+    #[test]
+    fn a_table_goes_into_the_file_packed_and_comes_back_as_it_was() {
+        let d = folder("table");
+        let t = d.join("WS01.csv");
+        std::fs::write(&t, csv(&[("2026-11-03T09:00:00.000000Z", "evtx:4688", "10", "")])).unwrap();
+        let print = Print::of_file(&t).unwrap();
+        let lines: Vec<String> = (0..5000).map(|i| format!("{},{},found,{},2026-11-03T09:05:00.000000Z,0x1a", i * 3, i, 100 + i)).collect();
+        let record = table_record(&print, &t, "row,parent_row,parent_state,ppid,exit,session", &lines).unwrap();
+        let plain: usize = lines.iter().map(|l| l.len() + 1).sum();
+        assert!(record["table"].as_str().unwrap().len() * 3 < plain, "packed {} of {}", record["table"].as_str().unwrap().len(), plain);
+        set(&t, "procs", record).unwrap();
+        let m = read_all(&t).unwrap().unwrap();
+        let text = table_for(&m, "procs", &print).unwrap().unwrap();
+        assert_eq!(text.lines().count(), 5001);
+        assert_eq!(text.lines().nth(1), Some(lines[0].as_str()));
+        assert_eq!(table_for(&m, "hunt", &print), Ok(None));
+        assert_eq!(part(&t, "procs").unwrap(), text, "the part is the CSV");
+        assert!(part(&t, "all").unwrap().contains("\"packing\""));
+        let e = part(&t, "views").unwrap_err().to_string();
+        assert!(e.contains(E_PART) && e.contains("procs"), "{e}");
+        // the timeline is written again: the table is of another content, and is not used
+        std::fs::write(&t, csv(&[("2026-11-04T09:00:00.000000Z", "evtx:4688", "10", ""), ("2026-11-04T09:00:01.000000Z", "evtx:4688", "11", "")])).unwrap();
+        let now = Print::of_file(&t).unwrap();
+        let e = table_for(&m, "procs", &now).unwrap_err();
+        assert!(e.contains(W_STALE) && e.contains("1 rows then, 2 now"), "{e}");
+        assert!(describe(&t).iter().any(|l| l.contains("procs") && l.contains(W_STALE)), "{:?}", describe(&t));
+        // a table that was cut, or packed otherwise, says so
+        let mut cut = m.clone();
+        let whole = cut["procs"]["table"].as_str().unwrap().to_string();
+        cut["procs"]["table"] = json!(&whole[..whole.len() / 2]);
+        assert!(table_for(&cut, "procs", &print).unwrap_err().contains(W_TABLE));
+        cut["procs"]["table"] = json!("***");
+        assert!(table_for(&cut, "procs", &print).unwrap_err().contains(W_TABLE));
+        cut["procs"]["packing"] = json!("zstd");
+        assert!(table_for(&cut, "procs", &print).unwrap_err().contains("zstd"));
+        // nothing kept at all: the part says so
+        assert!(part(&d.join("none.csv"), "procs").unwrap_err().to_string().contains(E_PART));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn base64_goes_and_comes_back() {
+        for n in 0..70usize {
+            let bytes: Vec<u8> = (0..n).map(|i| (i * 37 + n) as u8).collect();
+            assert_eq!(unbase64(&base64(&bytes)).unwrap(), bytes);
+        }
+        assert_eq!(base64(b"caarea"), "Y2FhcmVh");
+        assert_eq!(base64(b"ca"), "Y2E=");
+        assert_eq!(unbase64("Y2Fh\ncmVh").unwrap(), b"caarea");
+        assert_eq!(unbase64("Y2*h"), None);
+    }
+
+    #[test]
+    fn a_table_of_before_is_taken_into_the_file_checked_and_removed() {
+        let d = folder("old_table");
+        let t = d.join("WS01.csv");
+        std::fs::write(&t, csv(&[("2026-11-03T09:00:00.000000Z", "evtx:4688", "10", "")])).unwrap();
+        let print = Print::of_file(&t).unwrap();
+        let old = old_procs_path(&t);
+        assert_eq!(old, d.join("WS01.procs.csv"));
+        assert_eq!(old_hunt_path(&t), d.join("WS01.hunt.csv"));
+        assert!(!adopt_table(&t, "procs", &old, &print).unwrap(), "no old file: nothing to take");
+        std::fs::write(&old, "row,parent_row,parent_state,ppid,exit,session\r\n0,,unknown,0,,0x1a\r\n").unwrap();
+        assert!(adopt_table(&t, "procs", &old, &print).unwrap());
+        assert_eq!(names(&d), ["WS01.caarea", "WS01.csv"]);
+        assert_eq!(part(&t, "procs").unwrap(), "row,parent_row,parent_state,ppid,exit,session\n0,,unknown,0,,0x1a\n");
+        // an old file beside a table already kept is left where it is
+        std::fs::write(&old, "row,parent_row,parent_state,ppid,exit\n0,,unknown,7,\n").unwrap();
+        assert!(!adopt_table(&t, "procs", &old, &print).unwrap());
+        assert!(old.is_file());
+        assert!(part(&t, "procs").unwrap().contains("0x1a"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn where_it_is_kept_and_what_it_holds() {
+        let d = folder("describe");
+        let t = d.join("WS01.csv");
+        std::fs::write(&t, csv(&[("2026-11-03T09:00:00.000000Z", "evtx:4688", "10", "")])).unwrap();
+        let said = describe(&t);
+        assert!(said[0].ends_with("WS01.caarea") && said[1].contains("Nothing is kept yet"), "{:?}", said);
+        let print = Print::of_file(&t).unwrap();
+        set(&t, "procs", table_record(&print, &t, "row,parent_row,parent_state,ppid,exit,session", &["0,,unknown,0,,".to_string()]).unwrap()).unwrap();
+        set(&t, "window", json!({"view": "hunt", "filters": ["contains=x"]})).unwrap();
+        set(&t, "theirs", json!([1, 2, 3])).unwrap();
+        let said = describe(&t).join("\n");
+        assert!(said.contains("1 process(es) of --process-tree") && said.contains("of the timeline as it is now"), "{said}");
+        assert!(said.contains("view hunt, 1 filter(s)") && said.contains("3 item(s) (not caarea's: kept as found)"), "{said}");
+        assert!(said.contains("the timeline it is of: WS01.csv"), "{said}");
+        // under agentc00pr's file it says so
+        std::fs::write(d.join("WS01.agentc00pr"), r#"{"agentc00pr_file": 1}"#).unwrap();
+        settle(&t).unwrap();
+        let said = describe(&t);
+        assert!(said[0].contains("WS01.agentc00pr") && said[0].contains("\"caarea\" key"), "{:?}", said);
+        assert_eq!(names(&d), ["WS01.agentc00pr", "WS01.csv"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

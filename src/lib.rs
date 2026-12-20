@@ -5,6 +5,7 @@ pub mod ingest;
 pub mod parsers;
 pub mod progress;
 pub mod provenance;
+pub mod state;
 pub mod threads;
 pub mod timeline;
 #[cfg(feature = "ui")]
@@ -284,6 +285,41 @@ fn route_file(path: &Path, header: &[u8], modules: &str) -> FileRoute {
     }
 }
 
+/// `--state CSV`: where what caarea keeps of a timeline is, and what it holds, one line a
+/// key; with `--state-part NAME`, that part alone, written to `--state-output FILE` (the
+/// standard output when the file is `-` or not given). The process table and the findings
+/// come out as the CSV they are, any other part as JSON. Nothing is changed.
+fn state_command(timeline: &Path, part: Option<&str>, output: Option<&str>, overwrite: bool) -> Result<(), Box<dyn Error>> {
+    let Some(part) = part else {
+        let said = state::describe(timeline);
+        for line in &said {
+            println!("{}", line);
+        }
+        // a file that does not read is an error for whoever runs this from a script
+        return match said.iter().find(|l| l.contains("[E-STATE-")) {
+            Some(line) => Err(line.clone().into()),
+            None => Ok(()),
+        };
+    };
+    let text = state::part(timeline, part)?;
+    match output.filter(|o| *o != "-") {
+        None => {
+            print!("{}", text);
+            if !text.ends_with('\n') {
+                println!();
+            }
+        }
+        Some(file) => {
+            if Path::new(file).exists() && !overwrite {
+                return Err(format!("[{}] '{}' already exists. Use '--overwrite' to replace it.", state::E_PART, file).into());
+            }
+            state::write_whole(Path::new(file), &text).map_err(|e| format!("[{}] the part `{}` could not be written to {}: {}", state::E_PART, part, file, e))?;
+            println!("The part `{}` of {} is written to {}", part, timeline.display(), file);
+        }
+    }
+    Ok(())
+}
+
 /// Main function to run the tool
 pub fn run() -> Result<(), Box<dyn Error>> {
     // Child-process mode used by the carver: parse one EVTX file and exit. A corrupt carved
@@ -313,6 +349,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let _ = folder;
             return Err("❌ Error: this build of caarea has no window, and --to-agentc00pr is part of it".into());
         }
+    }
+    // What is kept of a timeline, with no evidence read: where, what, and one part of it out.
+    if let Some(csv) = matches.get_one::<String>("state") {
+        return state_command(Path::new(csv), matches.get_one::<String>("state_part").map(|s| s.as_str()), matches.get_one::<String>("state_output").map(|s| s.as_str()), matches.get_flag("overwrite"));
     }
     if matches.get_many::<String>("ui_timeline").is_some() && !matches.get_flag("ui") {
         return Err("❌ Error: --ui-timeline names a timeline for the window (--ui) or for agentc00pr (--to-agentc00pr): give one of the two".into());
@@ -434,21 +474,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let stage_dir = matches.get_one::<String>("stage_dir").map(std::path::PathBuf::from);
     let carve = matches.get_flag("carve");
     let hunt = matches.get_flag("hunt");
-    let hunt_output = matches
-        .get_one::<String>("hunt_output")
-        .cloned()
-        .unwrap_or_else(|| hunt::default_findings_path(output));
-    if !hunt && matches.get_one::<String>("hunt_output").is_some() {
+    // The findings and the process table are kept in the one file of the timeline; each is
+    // also written as a CSV of its own where an option names the file.
+    let hunt_csv = matches.get_one::<String>("hunt_output").cloned();
+    let procs_csv = matches.get_one::<String>("process_tree_output").cloned();
+    if !hunt && hunt_csv.is_some() {
         return Err("❌ Error: --hunt-output says where the findings go, and without --hunt there are none. Add --hunt.".into());
     }
-    if matches.get_flag("process_tree") {
-        let table = hunt::tree::default_process_table_path(output);
-        if Path::new(&table).exists() && !overwrite {
-            return Err(format!("❌ Error: Process table file '{}' already exists. Use '--overwrite' to replace it.", table).into());
+    let process_tree = matches.get_flag("process_tree") || procs_csv.is_some();
+    for (what, named) in [("Process table", &procs_csv), ("Hunt output", &hunt_csv)] {
+        if let Some(path) = named.as_deref().filter(|p| Path::new(p).exists() && !overwrite) {
+            return Err(format!("❌ Error: {} file '{}' already exists. Use '--overwrite' to replace it.", what, path).into());
         }
     }
-    if hunt && Path::new(&hunt_output).exists() && !overwrite {
-        return Err(format!("❌ Error: Hunt output file '{}' already exists. Use '--overwrite' to replace it.", hunt_output).into());
+    // A table an older caarea wrote next to the timeline is taken away by this run (its
+    // content is of the timeline that is about to be written again): not without --overwrite.
+    let old_tables: Vec<(&str, std::path::PathBuf)> = [("procs", process_tree, state::old_procs_path(Path::new(output)), &procs_csv), ("hunt", hunt, state::old_hunt_path(Path::new(output)), &hunt_csv)]
+        .into_iter()
+        .filter(|(_, written, old, named)| *written && old.exists() && named.as_deref().map(Path::new) != Some(old.as_path()))
+        .map(|(key, _, old, _)| (key, old))
+        .collect();
+    if let Some((_, old)) = old_tables.first().filter(|_| !overwrite) {
+        return Err(format!("❌ Error: '{}' was written by an older caarea next to the timeline. This run keeps that table inside {} and removes the file. Use '--overwrite' to let it, or move the file away.", old.display(), state::home_of(Path::new(output)).display()).into());
     }
     // said on every run: the switch is of the process, and the window runs several
     ingest::follow_links_outside(matches.get_flag("follow_links"));
@@ -679,26 +726,69 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         timeline::export_timeline(&sorted_timeline, &row_tails, output, silent)?;
     }
 
-    if matches.get_flag("process_tree") {
-        let path = hunt::tree::default_process_table_path(output);
-        let n = hunt::tree::export_process_table(&sorted_timeline, &path)?;
-        log_message(silent, &format!("🌳 Process table: {} processes saved to: {}", n, path));
+    // What goes with the timeline is kept in its one file (`state`): the process table and
+    // the findings of this run, each saying which content of the timeline it is of. A table
+    // of a run before, of the timeline this run wrote over, is taken out.
+    let timeline_path = Path::new(output);
+    let process_lines = process_tree.then(|| hunt::tree::process_table(&sorted_timeline));
+    let finding_lines = findings.as_deref().map(hunt::findings_lines);
+    let mut kept_in = state::home_of(timeline_path);
+    if process_lines.is_some() || finding_lines.is_some() {
+        let _t = Phase::start("keep the tables with the timeline");
+        let print = state::Print::of_file(timeline_path)?;
+        let procs = match &process_lines {
+            Some(lines) => Some(state::table_record(&print, timeline_path, hunt::tree::PROCESS_TABLE_HEADER, lines)?),
+            None => None,
+        };
+        let found = match &finding_lines {
+            Some(lines) => Some(state::table_record(&print, timeline_path, hunt::FINDINGS_HEADER, lines)?),
+            None => None,
+        };
+        kept_in = state::change(timeline_path, &|m| {
+            for (key, record) in [("procs", &procs), ("hunt", &found)] {
+                match record {
+                    Some(r) => m.insert(key.to_string(), r.clone()),
+                    None => m.remove(key),
+                };
+            }
+        })
+        .map_err(|e| format!("the timeline is written ({}), and what goes with it could not be kept: {}", output, e))?;
+        // the files of before, now inside the one file
+        for (key, old) in &old_tables {
+            match std::fs::remove_file(old) {
+                Ok(()) => log_message(silent, &format!("🧹 {} was written by an older caarea: its table is now the `{}` part of {}, and the file is removed", old.display(), key, kept_in.display())),
+                Err(e) => log_message(silent, &format!("⚠️ [{}] {} could not be removed ({}): it is of a run before and nothing reads it", state::E_ADOPT, old.display(), e)),
+            }
+        }
+    } else if let Err(e) = state::forget(timeline_path, &["procs", "hunt"]) {
+        log_message(silent, &format!("⚠️ {}", e));
+    }
+
+    if let Some(lines) = &process_lines {
+        log_message(silent, &format!("🌳 Process table: {} processes kept in: {} (part `procs`)", lines.len(), kept_in.display()));
+        if let Some(path) = &procs_csv {
+            hunt::tree::export_process_table(lines, path)?;
+            log_message(silent, &format!("🌳 Process table also written as CSV to: {}", path));
+        }
     }
 
     if let Some(findings) = findings {
-        hunt::export_findings(&findings, &hunt_output)?;
+        if let Some(path) = &hunt_csv {
+            hunt::export_findings(&findings, path)?;
+        }
+        let hunt_output = hunt_csv.clone().unwrap_or_else(|| format!("{} (part `hunt`; as a CSV with --hunt-output, or later with --state {} --state-part hunt --state-output FILE)", kept_in.display(), output));
         let judged = row_tails.iter().filter(|t| !t.is_empty()).count();
         let significant = row_tails.iter().filter(|t| t.hunt == hunt::HUNT_SIGNIFICANT).count();
         let candidate = row_tails.iter().filter(|t| t.hunt == hunt::HUNT_CANDIDATE).count();
         log_message(silent, &format!("🔎 Hunt: {} findings saved to: {} ({} timeline rows judged: {} significant, {} candidate)", findings.len(), hunt_output, judged, significant, candidate));
         let rules: Vec<serde_json::Value> = hunt::summary(&findings).into_iter().map(|(rule, n)| serde_json::json!({"rule": rule, "n": n})).collect();
-        progress::emit("hunt", serde_json::json!({"findings": findings.len(), "judged": judged, "significant": significant, "candidate": candidate, "rules": rules, "output": hunt_output}));
+        progress::emit("hunt", serde_json::json!({"findings": findings.len(), "judged": judged, "significant": significant, "candidate": candidate, "rules": rules, "output": hunt_csv.clone().unwrap_or_else(|| kept_in.to_string_lossy().to_string())}));
         for (rule, n) in hunt::summary(&findings) {
             log_message(silent, &format!("   {:<28} {}", rule, n));
         }
         if !top_lines.is_empty() && !silent {
             println!();
-            println!("   The rows that deserve reading first (every hit, one per line, in {}):", hunt_output);
+            println!("   The rows that deserve reading first (every hit, one per line, in {}):", hunt_csv.clone().unwrap_or_else(|| format!("the `hunt` part of {}", kept_in.display())));
             println!();
             for line in &top_lines {
                 println!("{}", line);
