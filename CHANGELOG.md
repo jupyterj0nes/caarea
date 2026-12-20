@@ -8,6 +8,15 @@
 - Under a command line that carries `-EncodedCommand`, the side panel shows the script decoded, with its own copy button.
 - Choosing a host with no process start no longer closes the window, and "Go to the worst" reaches its row with a host chosen (from the review).
 
+### Four hunt rules no longer fire on what Windows and administrators do
+
+- `CMD-REGSVR32`: `regsvr32 /s scrobj.dll` registers a library; the rule asks for `/i:` as well.
+- `CMD-RUNDLL32`: `url.dll,FileProtocolHandler` with a web address or a document is what the shell does; the rule asks for a program, a script, or a handler such as `file:` or `ms-...:`.
+- `CMD-MSIEXEC-REMOTE`: the address has to be the package (`/i https://...`), not a property (`SERVERURL=https://...`).
+- `CMD-REVERSE-SHELL`: `</dev/tcp/host/22` is a port check; the rule asks for the socket to be given to a shell (`>&`, `<>`, `sh -i`).
+
+On the public attack samples the findings of these rules are the same as before.
+
 ### Options that cannot be honoured are refused, not ignored
 
 A `--start-time` or `--end-time` that is no date ran before with no filter at all, and `--toi-window abc` ran as 24 hours. Now each stops the run with its name, as do `--toi` given with `--start-time` or `--end-time` and `--hunt-output` without `--hunt`. `--process-tree` no longer replaces an existing `<output>.procs.csv` without `--overwrite`.
