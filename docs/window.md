@@ -103,7 +103,7 @@ caarea writes the same 19 columns as masstin and faramir, so its timeline goes i
 **From there to here.** In agentc00pr's Investigate, a right click on a caarea row has `Exactly this row in caarea's window` and `Its process tree in caarea`. agentc00pr names a row as `TIME,USER,ORIGIN,HOST,ARTIFACT,COMMAND`, the same way it names one to masstin and faramir. `--ui-event` (repeatable) and `--ui-events-file` (one row a line) open the window on those rows alone: an empty field is not asked about, the time counts to the precision given, the host by its short name, the origin against the process and against what started it (whole path or file name), and the command is everything after the fifth comma. One row alone opens selected. A visit to named rows does not change how the window of the case was left.
 
 ```
-caarea --ui --ui-timeline case.csv --ui-event "2026-10-28T20:19:57,,cmd.exe,DEV-SRV01,evtx:4688,"
+caarea --ui --ui-timeline case.csv --ui-event "2026-10-28T20:19:57,,cmd.exe,SRV01,evtx:4688,"
 ```
 
 ## The process tree needs the process table
@@ -125,6 +125,8 @@ The CSV names the parent of a process but not its PID, so it cannot say which of
 | `--ui-event <ROW>` `--ui-events-file <FILE>` | Open on these rows alone, named as agentc00pr names them. |
 | `--ui-hunt` | Open on the dialog that asks the hunt its dates. |
 | `--ui-agentc00pr` | Open on the dialog that takes the timeline to agentc00pr. |
+| `--to-agentc00pr <FOLDER>` | With no window of caarea: take the timelines given with `--ui-timeline` to the case of agentc00pr in that folder (or make the case there) and open agentc00pr's window on it. What the window's `agentc00pr` button does, for a script. |
+| `--agentc00pr-name <NAME>` | With `--to-agentc00pr` and a folder that is not a case yet: the name of the new case. |
 | `--ui-demo read\|carve\|hunt\|found` | A picture of a run, with no run. |
 | `--ui-row TIME` | The row selected when the timeline opens: the first whose time starts with `TIME`. |
 | `--ui-session ID` | Open the processes on that logon session (`0x6847b7`), on the host of `--ui-host` or the first that has it. |

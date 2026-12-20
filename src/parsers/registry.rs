@@ -1221,7 +1221,7 @@ mod tests {
         assert_eq!(user("/stage/live/anne-marie_NTUSER.DAT").as_deref(), Some("anne-marie"));
         assert_eq!(user("/stage/live/c_NTUSER.DAT").as_deref(), Some("c"));
         assert_eq!(user("/stage/live/e_UsrClass.dat").as_deref(), Some("e"));
-        assert_eq!(user("/stage/live/administrator.DEV-SRV01_UsrClass.dat").as_deref(), Some("administrator.DEV-SRV01"));
+        assert_eq!(user("/stage/live/administrator.SRV01_UsrClass.dat").as_deref(), Some("administrator.SRV01"));
         assert_eq!(user("/stage/live/john.doe_ntuser.dat").as_deref(), Some("john.doe"));
         assert_eq!(user("/triage/anita-NTUSER.DAT").as_deref(), Some("anita"));
         assert_eq!(user("/triage/NTUSER_bob.DAT").as_deref(), Some("bob"));

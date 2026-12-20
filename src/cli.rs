@@ -40,7 +40,7 @@ pub fn build_cli() -> Command {
                 .long("output")
                 .value_name("PATH")
                 .help("Destination CSV timeline path")
-                .required_unless_present("ui"),
+                .required_unless_present_any(["ui", "to_agentc00pr"]),
         )
         .arg(
             Arg::new("progress_json")
@@ -130,9 +130,8 @@ pub fn build_cli() -> Command {
             Arg::new("ui_timeline")
                 .long("ui-timeline")
                 .value_name("CSV")
-                .requires("ui")
                 .help_heading("Window")
-                .help("A timeline to open in the window (repeatable)")
+                .help("A timeline to open in the window, or to take to agentc00pr with --to-agentc00pr (repeatable). It needs --ui or --to-agentc00pr")
                 .action(ArgAction::Append),
         )
         .arg(
@@ -275,6 +274,23 @@ pub fn build_cli() -> Command {
                 .help_heading("Window")
                 .help("Open on the dialog that asks the hunt from when the attacker could have been in")
                 .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("to_agentc00pr")
+                .long("to-agentc00pr")
+                .value_name("FOLDER")
+                .requires("ui_timeline")
+                .conflicts_with("ui")
+                .help_heading("Window")
+                .help("Take the timelines given with --ui-timeline to agentc00pr and open its window on them, as \"agentc00pr\" in the window does, with no window of caarea: FOLDER is the folder of a case of agentc00pr (a timeline it does not have yet is added to it) or a folder that is not a case yet (the case is made there, see --agentc00pr-name). agentc00pr is the one AGENTC00PR_EXE names, the one next to caarea, or the one on the PATH. No evidence is read. Exit code 1, with the reason, when agentc00pr is not found or does not take a timeline"),
+        )
+        .arg(
+            Arg::new("agentc00pr_name")
+                .long("agentc00pr-name")
+                .value_name("NAME")
+                .requires("to_agentc00pr")
+                .help_heading("Window")
+                .help("With --to-agentc00pr and a folder that is not a case yet: the name of the new case of agentc00pr (the name of the folder when not given)"),
         )
         .arg(
             Arg::new("ui_agentc00pr")

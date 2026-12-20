@@ -4,7 +4,7 @@ Status (2026-10-28): phases 0 to 5 shipped (commits 7596fb7, 201143d), plus a li
 mode (`-f \\.\C:`) and `--stage-dir` that were not in the plan. Phase 6 (Linux) done:
 ext4/LVM image reader, journald, apt/dnf/pacman/zypper, utmp, timers, containers, cloud-init,
 cron mail, fish and REPL histories, `.gz`/`.xz` rotated logs, audit `SERVICE_START`/`USER_START`/
-`ANOM_ABEND`/`AVC`, live Linux devices (`caarea -f /dev/sda1`). Validated live on LEO-LNX01
+`ANOM_ABEND`/`AVC`, live Linux devices (`caarea -f /dev/sda1`). Validated live on WEB01
 (Ubuntu 22.04): 88 artifacts staged from the ext4 root device, 22 artifact classes, 9684 rows;
 auditd execve PIDs match pacct records for the same commands. Still pending from phase 6: WSL
 `ext4.vhdx` inside a Windows image (needs a reader-based VHDX open).
@@ -20,7 +20,7 @@ utmp records by strict structure, audit lines and `#epoch` history blocks by tex
 history, wtmp all came back). Journal entries carried on the audit transport (no auditd)
 are assembled into execve rows. Commits: 1d25ee3 (phase 6), e791642 (phase 7), 6a5f069
 (phase 8). EVTX chunks are never parsed in the main process (CRC32 acceptance, child-process
-validation with bisection); live carve of DEV-SRV01 (50 GB, 4 GB RAM): 15 min, 69795 rows, of
+validation with bisection); live carve of SRV01 (50 GB, 4 GB RAM): 15 min, 69795 rows, of
 which 37223 only exist carved (older cleared Security log, index slack, journal records).
 Phase 9 (heavy formats) implemented: SRUM through the pure-Rust `sootmark-ese` reader
 (app resource, network usage, app timeline tables), Jump Lists and shortcuts through
@@ -31,8 +31,8 @@ instance record's FILETIME, `RecentFileCache.bcf`, `Syscache.hve`, and the secon
 registry keys (MUICache, PCA store, RecentApps, FeatureUsage, CapabilityAccessManager).
 Image and live extraction stage `sru`, `wbem\Repository`, `AppCompat\Programs`, `System
 Volume Information\Syscache.hve`, per-profile `Recent` and `ConnectedDevicesPlatform`.
-Validated: SRUM and Jump Lists on DEV-SRV01 live (1411 hourly resource rows, Explorer
-Jump List entries with access counts); WMI on DEV-SRV01 (a real subscription created in
+Validated: SRUM and Jump Lists on SRV01 live (1411 hourly resource rows, Explorer
+Jump List entries with access counts); WMI on SRV01 (a real subscription created in
 the lab plus one from an earlier run both recovered, with filter, consumer command line
 and binding; the record stamp was matched to the WMI service start in the System log);
 Jump Lists and shortcuts on a Windows 11 workstation; Timeline on the public dissect test
@@ -327,8 +327,8 @@ Status (2026-11-03): H0, H1, H1b, H2 and the tail convention shipped. `src/hunt/
 `--hunt-output`. `Event` carries `meta: Option<Box<ProcMeta>>` (creator PID, Sysmon GUIDs,
 parent command line, integrity, token elevation, logon id, hashes, original file name),
 never exported. Parent resolution by creator PID runs on every timeline (auditd, pacct,
-pre-Windows 10 4688). Validated on DEV-SRV01 (Security.evtx, 129 4688 rows: the planted
-task and service found, nothing else flagged) and LEO-LNX01 (165 of 237 execve rows
+pre-Windows 10 4688). Validated on SRV01 (Security.evtx, 129 4688 rows: the planted
+task and service found, nothing else flagged) and WEB01 (165 of 237 execve rows
 resolved to a named parent, 0 findings on a clean host).
 
 Pending (2026-11-09):
@@ -337,10 +337,10 @@ Pending (2026-11-09):
   antivirus (CHANGELOG v0.4.0). `--priority low` stays as the option.
 - **What is left in speed, measured on 2026-11-09** (two-host lab 3.5 s; 168 EVTX 4.3 s):
   - *Parser families of one directory in parallel*: EVTX, registry, Windows artifacts, NTFS
-    and Linux run in series per directory; on dev-srv01 they sum 1.35 s and would take about
+    and Linux run in series per directory; on srv01 they sum 1.35 s and would take about
     0.5 s together, 0.85 s of 3.5 (24 %). Needs the console collected per family and the
     memory budget shared across families (`threads::waves` per family adds up).
-  - *Linux parsers over a Windows triage*: 0.43 s (12 %) walking dev-srv01 for Linux files
+  - *Linux parsers over a Windows triage*: 0.43 s (12 %) walking srv01 for Linux files
     that are not there; decide by name or header before reading a file.
   - *Archives extracted in parallel*: the two tgz take 0.93 s in series; two at once on an
     NVMe might save 0.3 s, nothing on a spinning disk or a share.
@@ -393,8 +393,8 @@ arXiv 2008.04676) for the local-prevalence idea of H4.
   `GEN-EXPLORER-SYSTEM` needs a parent the log named. After the fixes the set gives the 12
   Metasploit PsExec droppers in `C:\Windows` (`PATH-WINDOWS-ROOT` 70 + `NAM-RANDOM`),
   one archive-temp run, chrome > msiexec, and the analyst's own scripts on the Desktop
-  at `review`; DEV-SRV01 adds the planted beacon script in `Users\Public` (70);
-  LEO-LNX01 the planted cron job in `/tmp` (70). Not done: a shared crate for the
+  at `review`; SRV01 adds the planted beacon script in `Users\Public` (70);
+  WEB01 the planted cron job in `/tmp` (70). Not done: a shared crate for the
   classifiers (faramir and caarea each carry a copy).
 - **Tail convention (done, 0.5 d)**: the tail speaks the convention of the four tools
   (masstin `docs/csv-format.md`, *The same tail in caarea, faramir and allymacb*, commit
@@ -410,12 +410,12 @@ arXiv 2008.04676) for the local-prevalence idea of H4.
   `GEN-RESTRICTED-PARENT` are measured per pattern, `Finding::variant`), a test adds
   `-10 log10 q`, contributions add and cap at 100, an unmeasured rule adds 0 and
   `hunt_why` says `(rarity not measured)`. The catalogue score stays in the code and in the
-  findings table (`score`, `level`, `rarity`, `pattern` columns). Measured on DEV-SRV01 and
-  LEO-LNX01 (5,936 rows, planted rows left out): no pattern fired on a stock row, so every
+  findings table (`score`, `level`, `rarity`, `pattern` columns). Measured on SRV01 and
+  WEB01 (5,936 rows, planted rows left out): no pattern fired on a stock row, so every
   rule is at 38 for now (the bound 5,936 rows give); the measurement needs a larger stock corpus (a workstation and a
   server with a week of ordinary use, no lab scripts) before the scores spread. The ten
-  event columns were compared before and after on DEV-SRV01 and DeepBlueCLI: identical;
-  on LEO-LNX01 only the twelve cron and systemd rows whose timestamp is the extraction
+  event columns were compared before and after on SRV01 and DeepBlueCLI: identical;
+  on WEB01 only the twelve cron and systemd rows whose timestamp is the extraction
   time of the archive differ (a parser fallback to the file time, to fix on its own). faramir's `flag, score, reasons` still has to move to the same tail with the
   same words for masstin's claim about the four tools to be true.
 - **Parallelism (done, measured)**: see the CHANGELOG entry *The same bytes on one thread

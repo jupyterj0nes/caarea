@@ -351,11 +351,11 @@ mod tests {
         assert_eq!(detect_hostname(&root, None), "Unknown");
         // evidence anywhere in the folder names every file, and wins over the hint
         std::fs::create_dir_all(root.join("Registry")).unwrap();
-        std::fs::write(root.join("Registry").join(HOST_MARKER), "DEV-SRV01\n").unwrap();
+        std::fs::write(root.join("Registry").join(HOST_MARKER), "SRV01\n").unwrap();
         let rows = process_windows_target(&root, true, Some("PACKAGE"));
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|e| e.computer == "DEV-SRV01"), "{:?}", rows.iter().map(|e| &e.computer).collect::<Vec<_>>());
-        assert_eq!(detect_hostname(&root, Some("PACKAGE")), "DEV-SRV01");
+        assert!(rows.iter().all(|e| e.computer == "SRV01"), "{:?}", rows.iter().map(|e| &e.computer).collect::<Vec<_>>());
+        assert_eq!(detect_hostname(&root, Some("PACKAGE")), "SRV01");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -62,7 +62,7 @@ One RFC 4180 CSV with nineteen columns: fourteen that describe the event and the
 ```csv
 timestamp,computer,artifact,event_id,state,target_username,reserved_1,processname,parentprocessname,subject_username,reserved_2,pid,commandline,source_file,hunt,hunt_score,hunt_why,verdict,notes
 "2016-09-21T03:41:02.560546Z","IE10Win7","evtx:4688",4688,"live","","","C:\Windows\duKhLYUX.exe","","WORKGROUP\IE10WIN7$","",3744,"C:\Windows\duKhLYUX.exe","metasploit-psexec-native-target-security.evtx",,,,,
-"2026-10-28T22:01:03.000000Z","rf-1a182f1b960-leo-lnx01","linux:syslog:sudo",0,"live","root","","/usr/bin/tee","sudo","c00pr","",0,"/usr/bin/tee /etc/cron.d/caarea","lnx01-logs:var/log/auth.log",,,,,
+"2026-10-28T22:01:03.000000Z","lab-web01","linux:syslog:sudo",0,"live","root","","/usr/bin/tee","sudo","c00pr","",0,"/usr/bin/tee /etc/cron.d/caarea","web01-logs:var/log/auth.log",,,,,
 ```
 
 `artifact` names the source, `state` says how the row was obtained (`live`, `vss`, `deleted`, `txlog`, `carved`), `source_file` the file it was read from inside its container (`disk:partition_0_vss_0/Windows/System32/winevt/Logs/Security.evtx`). Every column, with the rules of the tail: [the CSV →](docs/csv-format.md)

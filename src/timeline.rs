@@ -20,9 +20,9 @@ pub fn create_timeline(mut events: Vec<Event>, mut registry: Vec<Event>) -> Vec<
     events
 }
 
-/// One host under two names is one host: a fully qualified name (`DEV-DC01.dev.corp.test`,
+/// One host under two names is one host: a fully qualified name (`DC01.dev.corp.test`,
 /// as the event logs of a domain member write it) is folded into the short name
-/// (`DEV-DC01`, as the registry writes it) when both are in the run and the first label is
+/// (`DC01`, as the registry writes it) when both are in the run and the first label is
 /// the short name, whatever the case. The short name is written as the evidence writes it;
 /// of several casings, the one with most rows (then the first in order), and the rows of the
 /// other casings go under it too: `ws01` and `WS01` are one machine. Only the `computer` of
@@ -167,10 +167,10 @@ mod tests {
             artifact: "evtx:4688".to_string(),
             event_id: 4688,
             pid: 4321,
-            subject_username: "DEV-DC01.dev.leoncorp.test\\admin".to_string(),
+            subject_username: "DC01.dev.corp.test\\admin".to_string(),
             target_username: "DEV\\svc".to_string(),
             processname: "C:\\Windows\\System32\\cmd.exe".to_string(),
-            commandline: Some("cmd.exe /c ping DEV-DC01.dev.leoncorp.test".to_string()),
+            commandline: Some("cmd.exe /c ping DC01.dev.corp.test".to_string()),
             parentprocessname: "explorer.exe".to_string(),
             meta: None,
         }
@@ -178,13 +178,13 @@ mod tests {
 
     #[test]
     fn a_full_host_name_is_folded_into_the_short_one_when_both_are_there() {
-        let mut events: Vec<Event> = ["DEV-DC01", "DEV-DC01.dev.leoncorp.test", "DEV-DC01.dev.leoncorp.test", "dev-dc01.DEV.leoncorp.test", "DEV-SRV01.dev.leoncorp.test", "WIN-9NNLCJ81NUL"].into_iter().map(on).collect();
+        let mut events: Vec<Event> = ["DC01", "DC01.dev.corp.test", "DC01.dev.corp.test", "dc01.DEV.corp.test", "SRV01.dev.corp.test", "WIN-9NNLCJ81NUL"].into_iter().map(on).collect();
         let before = events.clone();
         let folded = fold_host_names(&mut events);
-        assert_eq!(folded, vec![("DEV-DC01.dev.leoncorp.test".to_string(), "DEV-DC01".to_string(), 2), ("dev-dc01.DEV.leoncorp.test".to_string(), "DEV-DC01".to_string(), 1)]);
+        assert_eq!(folded, vec![("DC01.dev.corp.test".to_string(), "DC01".to_string(), 2), ("dc01.DEV.corp.test".to_string(), "DC01".to_string(), 1)]);
         let hosts: Vec<&str> = events.iter().map(|e| e.computer.as_str()).collect();
         // the name that is only there in full keeps it, and so does the earlier name of the machine
-        assert_eq!(hosts, ["DEV-DC01", "DEV-DC01", "DEV-DC01", "DEV-DC01", "DEV-SRV01.dev.leoncorp.test", "WIN-9NNLCJ81NUL"]);
+        assert_eq!(hosts, ["DC01", "DC01", "DC01", "DC01", "SRV01.dev.corp.test", "WIN-9NNLCJ81NUL"]);
         // the computer alone changes: no other column, though the full name is in two of them
         for (was, is) in before.iter().zip(&events) {
             assert_eq!(Event { computer: String::new(), ..was.clone() }, Event { computer: String::new(), ..is.clone() });
@@ -200,7 +200,7 @@ mod tests {
         let names = [
             "WS1", "WS10.corp.test", "WS1-OLD.corp.test", "XWS1.corp.test", // alike, not the same label
             "10", "10.0.0.5", "fe80::1", "192.168.1.20", // an address is not a name with a domain
-            "rf-1a182f1b960-dev-srv01", "DEV-SRV01.dev.leoncorp.test", // an earlier name of the machine
+            "lab-srv01", "SRV01.dev.corp.test", // an earlier name of the machine
             "web01.corp.test", "web01.corp", // two full names, no short one
             "Unknown", "", ".corp.test",
         ];
@@ -248,7 +248,7 @@ mod tests {
         let e = Event {
             source_file: "export/logs/Security.evtx".to_string(),
             timestamp: "2026-10-28T20:20:00.000000Z".to_string(),
-            computer: "DEV-SRV01".to_string(),
+            computer: "SRV01".to_string(),
             artifact: "evtx:4688:vss [2026-09-04T08:12:53Z]".to_string(),
             event_id: 4688,
             pid: 4321,

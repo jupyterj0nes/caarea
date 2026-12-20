@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn user_from_profile_path() {
         assert_eq!(user_from_path(Path::new(r"C:\Users\bob\AppData\Roaming\x.txt")), "bob");
-        assert_eq!(user_from_path(Path::new("/evidence/C/Users/administrator.DEV-SRV01/AppData/x")), "administrator.DEV-SRV01");
+        assert_eq!(user_from_path(Path::new("/evidence/C/Users/administrator.SRV01/AppData/x")), "administrator.SRV01");
         assert_eq!(user_from_path(Path::new(r"C:\Windows\x")), "");
         // staged under the analyst's profile: the analyst is not the user of the evidence
         assert_eq!(user_from_path(Path::new("/c/Users/analyst/AppData/Local/Temp/caarea_ingest_1_0/img/ProgramData/Microsoft/Windows/WER/ReportArchive/r/Report.wer")), "");

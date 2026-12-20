@@ -299,6 +299,24 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // Build CLI and parse arguments
     let matches = cli::build_cli().get_matches();
 
+    // To agentc00pr with no window of caarea: timelines written before, and its window on them.
+    if let Some(folder) = matches.get_one::<String>("to_agentc00pr") {
+        #[cfg(feature = "ui")]
+        {
+            let timelines: Vec<std::path::PathBuf> = matches.get_many::<String>("ui_timeline").map(|v| v.map(std::path::PathBuf::from).collect()).unwrap_or_default();
+            let said = ui::agentlink::take(folder, matches.get_one::<String>("agentc00pr_name").map(|s| s.as_str()), &timelines)?;
+            println!("{said}");
+            return Ok(());
+        }
+        #[cfg(not(feature = "ui"))]
+        {
+            let _ = folder;
+            return Err("❌ Error: this build of caarea has no window, and --to-agentc00pr is part of it".into());
+        }
+    }
+    if matches.get_many::<String>("ui_timeline").is_some() && !matches.get_flag("ui") {
+        return Err("❌ Error: --ui-timeline names a timeline for the window (--ui) or for agentc00pr (--to-agentc00pr): give one of the two".into());
+    }
     // The window: no evidence is read here, the timelines it opens were written before.
     if matches.get_flag("ui") {
         #[cfg(feature = "ui")]
@@ -580,8 +598,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     progress::emit("reading_done", serde_json::json!({"rows": all_events.len() + workspace.events.len()}));
     all_events.extend(workspace.events.iter().cloned());
 
-    // One host under its short name and its full one (the registry writes `DEV-DC01`, the
-    // event logs of a domain member `DEV-DC01.dev.corp.test`) is one host: folded before the
+    // One host under its short name and its full one (the registry writes `DC01`, the
+    // event logs of a domain member `DC01.dev.corp.test`) is one host: folded before the
     // duplicates, the process tree and the hunt are worked out per host.
     let folded = {
         let _t = Phase::start("fold host names");

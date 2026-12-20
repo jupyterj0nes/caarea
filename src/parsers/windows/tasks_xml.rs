@@ -160,7 +160,7 @@ mod tests {
 
     const XML: &str = r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Date>2026-10-28T20:19:57</Date><Author>DEV-SRV01\Administrator</Author><URI>\CaareaLabTask</URI></RegistrationInfo>
+  <RegistrationInfo><Date>2026-10-28T20:19:57</Date><Author>SRV01\Administrator</Author><URI>\CaareaLabTask</URI></RegistrationInfo>
   <Triggers><TimeTrigger><StartBoundary>2026-10-28T23:59:00</StartBoundary><Enabled>true</Enabled></TimeTrigger><LogonTrigger/></Triggers>
   <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings><Enabled>true</Enabled></Settings>
@@ -171,7 +171,7 @@ mod tests {
     fn parses_definition() {
         let d = parse_xml(XML);
         assert_eq!(d.uri, "\\CaareaLabTask");
-        assert_eq!(d.author, "DEV-SRV01\\Administrator");
+        assert_eq!(d.author, "SRV01\\Administrator");
         assert_eq!(d.principal, "NT AUTHORITY\\SYSTEM");
         assert_eq!(d.actions, vec!["cmd.exe /c echo task > C:\\Temp\\task.txt"]);
         assert_eq!(d.triggers, vec!["TimeTrigger"]);

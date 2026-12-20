@@ -208,6 +208,40 @@ pub fn add(exe: &Path, folder: &str, new_name: Option<&str>, timelines: &[PathBu
     Ok(())
 }
 
+/// `--to-agentc00pr`: takes timelines to a case of agentc00pr and opens its window on it,
+/// with no window of caarea. `folder` is a case of agentc00pr or a folder where one is made
+/// (named `name`, or as the folder). What was done comes back in words.
+pub fn take(folder: &str, name: Option<&str>, timelines: &[PathBuf]) -> Result<String, String> {
+    let exe = find_exe().ok_or("❌ Error: agentc00pr was not found next to caarea nor on the PATH (AGENTC00PR_EXE names it otherwise)")?;
+    let mut whole = Vec::new();
+    for t in timelines {
+        if !t.is_file() {
+            return Err(format!("❌ Error: {}: no such timeline", t.display()));
+        }
+        whole.push(std::fs::canonicalize(t).unwrap_or_else(|_| t.clone()));
+    }
+    let folder_path = Path::new(folder);
+    let folder_abs = if folder_path.is_absolute() { folder_path.to_path_buf() } else { std::env::current_dir().map(|d| d.join(folder_path)).unwrap_or_else(|_| folder_path.to_path_buf()) };
+    let folder = folder_abs.to_string_lossy().to_string();
+    let is_case = folder_abs.join("case.json").is_file();
+    let new_name = if is_case {
+        None
+    } else {
+        let given = name.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+        Some(given.or_else(|| folder_abs.file_name().map(|n| n.to_string_lossy().to_string())).ok_or_else(|| format!("❌ Error: {folder}: a new case needs a name (--agentc00pr-name)"))?)
+    };
+    let missing: Vec<PathBuf> = whole.iter().filter(|t| !in_case(&folder, t)).cloned().collect();
+    if !missing.is_empty() || new_name.is_some() {
+        add(&exe, &folder, new_name.as_deref(), &missing).map_err(|e| format!("❌ Error: agentc00pr did not take it: {e}"))?;
+    }
+    open(&exe, &folder, &[]).map_err(|e| format!("❌ Error: {e}"))?;
+    Ok(match (&new_name, missing.len()) {
+        (Some(n), added) => format!("agentc00pr: case \"{n}\" made in {folder} with {added} timeline(s); its window opens on it"),
+        (None, 0) => format!("agentc00pr: the case in {folder} already has the timeline(s); its window opens on it"),
+        (None, added) => format!("agentc00pr: {added} timeline(s) added to the case in {folder}; its window opens on it"),
+    })
+}
+
 /// The start of the name of a file of rows written for agentc00pr.
 const EVENTS_FILE: &str = "caarea-events-";
 

@@ -16,7 +16,7 @@
 //! the reference corpus change, and keep `REFERENCE` and `REFERENCE_ROWS` with the table.
 
 /// The reference corpus the table was measured on.
-pub const REFERENCE: &str = "Two clean RangeForge lab hosts collected live on 2026-11-03, nothing planted: PTR-SRV01 (Windows Server 2016 with SQL Server Express and IIS: Security, System, Application, both PowerShell logs, TaskScheduler, WMI-Activity, Defender, AppLocker, WinRM, SRUM, Amcache, ShimCache, services, tasks, installed programs; the default audit policy, so 61 process-creation rows without command lines and no Sysmon) and LEO-LNX01 (Ubuntu 22.04: journal, syslog, dpkg and apt logs, cron, utmp, cloud-init; no auditd, no pacct). 8,671 rows. The genealogy rules, which need a parent, met only those 61 rows: their 39 is the corpus bound, not a measurement";
+pub const REFERENCE: &str = "Two clean lab hosts collected live on 2026-11-03, nothing planted: SRV02 (Windows Server 2016 with SQL Server Express and IIS: Security, System, Application, both PowerShell logs, TaskScheduler, WMI-Activity, Defender, AppLocker, WinRM, SRUM, Amcache, ShimCache, services, tasks, installed programs; the default audit policy, so 61 process-creation rows without command lines and no Sysmon) and WEB01 (Ubuntu 22.04: journal, syslog, dpkg and apt logs, cron, utmp, cloud-init; no auditd, no pacct). 8,671 rows. The genealogy rules, which need a parent, met only those 61 rows: their 39 is the corpus bound, not a measurement";
 
 /// Rows of the reference timelines (both hosts).
 pub const REFERENCE_ROWS: u32 = 8_671;

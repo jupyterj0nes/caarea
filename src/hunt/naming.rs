@@ -411,7 +411,7 @@ mod tests {
             ev("evtx:4688", r"C:\Windows\SoftwareDistribution\Download\3a2f1c9d8e7b6a5f4c3d2e1f0a9b8c7d\install.exe"),
             ev("evtx:4688", "Registry"),
             ev("evtx:4688", "System"),
-            ev("evtx:taskscheduler:106", r"\RF-WPAD-Beacon"),
+            ev("evtx:taskscheduler:106", r"\Lab-Beacon"),
             ev("evtx:7045", "OpenSSH SSH Server"),
             ev("evtx:applocker:8002", r"%SYSTEM32%\CONHOST.EXE"),
             ev("prefetch", r"\VOLUME{01d8a1b2c3d4e5f6-a1b2c3d4}\WINDOWS\SYSTEM32\CMD.EXE"),

@@ -245,7 +245,7 @@ BEGIN BM telemetry\nProcessID:9\nImagePath:C:\\cut.exe\n";
         assert_eq!(rows[2].processname, "C:\\Temp\\eicar.com");
     }
 
-    /// Two blocks as a Windows Server 2022 engine wrote them (lab host DEV-SRV01), with the
+    /// Two blocks as a Windows Server 2022 engine wrote them (lab host SRV01), with the
     /// log lines around them.
     const REAL_BLOCKS: &str = "2026-10-26T03:45:17.366Z Process scan (poststartupscan) completed.\r\n\r\n\
 BEGIN BM telemetry\r\n\
@@ -277,7 +277,7 @@ END BM telemetry\r\n\r\n\
 
     #[test]
     fn a_behaviour_monitoring_block_gives_the_process_it_names_at_its_creation_time() {
-        let rows = parse_text(REAL_BLOCKS, "MPLog-20261026-034338.log", "DEV-SRV01");
+        let rows = parse_text(REAL_BLOCKS, "MPLog-20261026-034338.log", "SRV01");
         assert_eq!(rows.len(), 2, "{rows:?}");
         let installer = &rows[0];
         assert_eq!(installer.artifact, "defender:mplog:bm");
@@ -294,7 +294,7 @@ END BM telemetry\r\n\r\n\
         assert_eq!(svchost.timestamp, "2026-10-26T10:55:22.041291Z");
         // an empty taint line and `Operations:None` say nothing and are left out
         assert_eq!(svchost.commandline.as_deref(), Some("Defender behaviour-monitoring telemetry | signature 320727648398909 | threat level 0 | session 0 | reported 10-25-2026 21:05:23 (local)"));
-        assert!(rows.iter().all(|e| e.computer == "DEV-SRV01"));
+        assert!(rows.iter().all(|e| e.computer == "SRV01"));
     }
 
     #[test]

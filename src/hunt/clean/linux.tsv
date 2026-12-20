@@ -323,7 +323,7 @@ linux:package:dpkg	libavahi-client3:amd64	Debian Package Installed: libavahi-cli
 linux:package:dpkg	libavahi-common-data:amd64	Debian Package Installed: libavahi-common-data:amd64 (0.8-5ubuntu5.5)
 linux:package:dpkg	libavahi-common3:amd64	Debian Package Installed: libavahi-common3:amd64 (0.8-5ubuntu5.5)
 linux:package:dpkg	libbasicobjects0:amd64	Debian Package Installed: libbasicobjects0:amd64 (0.6.2-1)
-linux:package:dpkg	libblockdev-crypto2:amd64	Debian Package Installed: libblockdev-crypto2:amd64 (2.26-1ubuntu0.1)
+linux:package:dpkg	libblockapp02:amd64	Debian Package Installed: libblockapp02:amd64 (2.26-1ubuntu0.1)
 linux:package:dpkg	libc-ares2:amd64	Debian Package Installed: libc-ares2:amd64 (1.18.1-1ubuntu0.22.04.4)
 linux:package:dpkg	libc-bin:amd64	Debian Package Installed: libc-bin:amd64 (2.35-0ubuntu3.15)
 linux:package:dpkg	libcollection4:amd64	Debian Package Installed: libcollection4:amd64 (0.6.2-1)

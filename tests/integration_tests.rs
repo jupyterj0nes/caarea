@@ -199,3 +199,53 @@ fn options_that_cannot_be_honoured_are_refused_by_name() {
     assert_eq!(std::fs::read_to_string(d.join("t.procs.csv")).unwrap(), "kept");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `--to-agentc00pr`: what the window's "agentc00pr" does, from the command line. A script in
+/// the place of agentc00pr writes down what it is asked.
+#[cfg(unix)]
+#[test]
+fn a_timeline_is_taken_to_agentc00pr_from_the_command_line() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = std::env::temp_dir().join(format!("caarea_toagent_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("case")).unwrap();
+    let asked = d.join("asked.txt");
+    let fake = d.join("agentc00pr");
+    std::fs::write(&fake, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", asked.display())).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let csv = d.join("t.csv");
+    std::fs::write(&csv, "timestamp\n").unwrap();
+    let run = |args: &[&str]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea")).env("AGENTC00PR_EXE", &fake).args(args).output().unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+    let wait = |lines: usize| {
+        for _ in 0..100 {
+            if std::fs::read_to_string(&asked).map(|s| s.lines().count() >= lines).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::fs::read_to_string(&asked).unwrap_or_default()
+    };
+    // a folder that is not a case: the case is made, the timeline added, the window opened
+    let folder = d.join("case");
+    let (ok, said) = run(&["--to-agentc00pr", folder.to_str().unwrap(), "--agentc00pr-name", "Intrusion", "--ui-timeline", csv.to_str().unwrap()]);
+    assert!(ok && said.contains("\"Intrusion\""), "{said}");
+    let lines = wait(2);
+    let mut lines = lines.lines();
+    let (added, opened) = (lines.next().unwrap(), lines.next().unwrap());
+    assert!(added.contains("--new-case Intrusion") && added.contains("--add") && added.contains("t.csv") && added.contains("--scan"), "{added}");
+    assert!(opened.contains("--panel investigate") && opened.contains("--load-all"), "{opened}");
+    // a timeline the case names already is not added again
+    std::fs::write(folder.join("case.json"), format!("{{\"evidence\":[{{\"original_path\":{:?}}}]}}", std::fs::canonicalize(&csv).unwrap())).unwrap();
+    let (ok, said) = run(&["--to-agentc00pr", folder.to_str().unwrap(), "--ui-timeline", csv.to_str().unwrap()]);
+    assert!(ok && said.contains("already has"), "{said}");
+    assert_eq!(wait(3).lines().count(), 3, "only the window is asked for");
+    // what cannot be done is said
+    let (ok, said) = run(&["--to-agentc00pr", folder.to_str().unwrap(), "--ui-timeline", d.join("none.csv").to_str().unwrap()]);
+    assert!(!ok && said.contains("no such timeline"), "{said}");
+    let (ok, said) = run(&["--ui-timeline", csv.to_str().unwrap()]);
+    assert!(!ok && said.contains("--ui-timeline"), "{said}");
+    let _ = std::fs::remove_dir_all(&d);
+}

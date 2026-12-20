@@ -23,7 +23,7 @@ Timestamps are UTC with a fixed width (`YYYY-MM-DDTHH:MM:SS.ffffffZ`), so sortin
 | 11 | `subject_domain_name` | `reserved_2` | Always empty |
 | 12 | `logon_id` | `pid` | Process id when the source has one (for 4688 it is the *new* process); the id that ties rows together, as masstin's logon id does |
 | 13 | `detail` | `commandline` | Full command line or the details of the artifact |
-| 14 | `log_filename` | `source_file` | The file the row was read from, relative to the evidence it came in, with the container first when there is one: `export/logs/Security.evtx` for a folder, `lnx01-logs:var/log/auth.log` for an archive, `disk:partition_0_vss_0/Windows/System32/config/SYSTEM` for a shadow copy inside an image, `pagefile.sys` for a carved blob, the file name for a file given with `-f` |
+| 14 | `log_filename` | `source_file` | The file the row was read from, relative to the evidence it came in, with the container first when there is one: `export/logs/Security.evtx` for a folder, `web01-logs:var/log/auth.log` for an archive, `disk:partition_0_vss_0/Windows/System32/config/SYSTEM` for a shadow copy inside an image, `pagefile.sys` for a carved blob, the file name for a file given with `-f` |
 
 ## The analysis tail
 
@@ -39,7 +39,7 @@ Two real rows (the empty tail is written bare, `,,,,,`, as masstin writes it; an
 
 ```csv
 "2016-09-21T03:41:02.560546Z","IE10Win7","evtx:4688",4688,"live","","","C:\Windows\duKhLYUX.exe","","WORKGROUP\IE10WIN7$","",3744,"C:\Windows\duKhLYUX.exe","metasploit-psexec-native-target-security.evtx",,,,,
-"2026-10-28T22:01:03.000000Z","rf-1a182f1b960-leo-lnx01","linux:syslog:sudo",0,"live","root","","/usr/bin/tee","sudo","c00pr","",0,"/usr/bin/tee /etc/cron.d/caarea","lnx01-logs:var/log/auth.log",,,,,
+"2026-10-28T22:01:03.000000Z","lab-web01","linux:syslog:sudo",0,"live","root","","/usr/bin/tee","sudo","c00pr","",0,"/usr/bin/tee /etc/cron.d/caarea","web01-logs:var/log/auth.log",,,,,
 ```
 
 The same first row after `caarea --hunt` (the fourteen event columns do not change a byte; only the tail is filled):

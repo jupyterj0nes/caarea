@@ -368,25 +368,25 @@ mod tests {
         let root = Path::new("/case");
         let hosts = Hosts::with_logs(
             root,
-            vec![(PathBuf::from("/case/DC01/Registry/SYSTEM"), "DEV-DC01".to_string())],
+            vec![(PathBuf::from("/case/DC01/Registry/SYSTEM"), "DC01".to_string())],
             vec![
-                (PathBuf::from("/case/DC01/export/logs"), "DEV-DC01.dev.leoncorp.test".to_string()),
-                (PathBuf::from("/case/SRV01/export/logs"), "DEV-SRV01.dev.leoncorp.test".to_string()),
+                (PathBuf::from("/case/DC01/export/logs"), "DC01.dev.corp.test".to_string()),
+                (PathBuf::from("/case/SRV01/export/logs"), "SRV01.dev.corp.test".to_string()),
             ],
             "HINT",
         );
         // no hive in the tree of SRV01: its logs name its files, though a hive sits higher up
-        assert_eq!(hosts.of(Path::new("/case/SRV01/Tasks/Microsoft/Windows/x")), "DEV-SRV01.dev.leoncorp.test");
-        assert_eq!(hosts.of(Path::new("/case/SRV01/Support/MPLog-1.log")), "DEV-SRV01.dev.leoncorp.test");
-        assert_eq!(hosts.named(Path::new("/case/SRV01/Amcache.hve")), Some("DEV-SRV01.dev.leoncorp.test"));
+        assert_eq!(hosts.of(Path::new("/case/SRV01/Tasks/Microsoft/Windows/x")), "SRV01.dev.corp.test");
+        assert_eq!(hosts.of(Path::new("/case/SRV01/Support/MPLog-1.log")), "SRV01.dev.corp.test");
+        assert_eq!(hosts.named(Path::new("/case/SRV01/Amcache.hve")), Some("SRV01.dev.corp.test"));
         // a hive and logs in the same tree: the hive
-        assert_eq!(hosts.of(Path::new("/case/DC01/Tasks/x")), "DEV-DC01");
+        assert_eq!(hosts.of(Path::new("/case/DC01/Tasks/x")), "DC01");
         // the full name of the logs is the host of the hive: one name, written as the hive writes it
-        assert_eq!(hosts.of(Path::new("/case/DC01/export/logs/loose.pf")), "DEV-DC01");
+        assert_eq!(hosts.of(Path::new("/case/DC01/export/logs/loose.pf")), "DC01");
         // above both: the hive, the stronger of the two
-        assert_eq!(hosts.of(Path::new("/case/loose.pf")), "DEV-DC01");
-        assert_eq!(hosts.summary(), "DEV-DC01, DEV-SRV01.dev.leoncorp.test");
-        assert_eq!(hosts.named_by_logs(), ["DEV-SRV01.dev.leoncorp.test".to_string()]);
+        assert_eq!(hosts.of(Path::new("/case/loose.pf")), "DC01");
+        assert_eq!(hosts.summary(), "DC01, SRV01.dev.corp.test");
+        assert_eq!(hosts.named_by_logs(), ["SRV01.dev.corp.test".to_string()]);
 
         // logs alone: they beat the hint, and the first folder in path order names what is above them
         let logs_only = Hosts::with_logs(root, Vec::new(), vec![(PathBuf::from("/case/b/logs"), "WS02".to_string()), (PathBuf::from("/case/a/logs"), "WS01".to_string())], "HINT");
@@ -404,8 +404,8 @@ mod tests {
         let named = |votes: &[(i64, &str)]| most_named(votes.iter().map(|(t, n)| (*t, n.to_string())).collect());
         // the old name has more records, the new one the newest
         let mut records: Vec<(i64, &str)> = (0..1000).map(|t| (t, "WIN-9NNLCJ81NUL")).collect();
-        records.extend((1000..1000 + NEWEST_RECORDS as i64).map(|t| (t, "DEV-SRV01.dev.leoncorp.test")));
-        assert_eq!(named(&records).as_deref(), Some("DEV-SRV01.dev.leoncorp.test"));
+        records.extend((1000..1000 + NEWEST_RECORDS as i64).map(|t| (t, "SRV01.dev.corp.test")));
+        assert_eq!(named(&records).as_deref(), Some("SRV01.dev.corp.test"));
         // among the newest, most records win, not the very last one (an event forwarded from another host)
         assert_eq!(named(&[(1, "WS01"), (2, "WS01"), (3, "WS01"), (4, "OTHER")]).as_deref(), Some("WS01"));
         // as many each: the one of the newer record; no record, or no name in any: no host
@@ -430,9 +430,9 @@ mod tests {
     #[test]
     fn one_host_in_the_folder_names_every_file() {
         let root = Path::new("/case");
-        let hosts = Hosts::new(root, vec![(PathBuf::from("/case/Registry/SYSTEM"), "DEV-SRV01".to_string())], "HINT");
+        let hosts = Hosts::new(root, vec![(PathBuf::from("/case/Registry/SYSTEM"), "SRV01".to_string())], "HINT");
         for f in ["/case/Prefetch/A.pf", "/case/Registry/SOFTWARE", "/case/x.pf", "/case/a/b/c/d/Report.wer"] {
-            assert_eq!(hosts.of(Path::new(f)), "DEV-SRV01", "{f}");
+            assert_eq!(hosts.of(Path::new(f)), "SRV01", "{f}");
         }
     }
 }

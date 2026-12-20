@@ -1360,7 +1360,7 @@ mod tests {
         assert_eq!(rows.iter().map(|e| e.processname.as_str()).collect::<Vec<_>>(), vec!["C:\\Temp\\evil.exe"]);
         let _ = std::fs::remove_dir_all(&out);
 
-        // as Windows lays it (lab host DEV-SRV01, `fsutil file queryextents`): each unit
+        // as Windows lays it (lab host SRV01, `fsutil file queryextents`): each unit
         // sixteen clusters after the one before, other files' bytes in what compression saved
         let mut disk = noise(4096 + 3 * lznt1::UNIT, 9);
         let mut from = 0;
@@ -1474,7 +1474,7 @@ mod tests {
         lines.iter().take_while(|l| l.as_str() != line).map(|l| l.len() + 2).sum()
     }
 
-    /// Two blocks as a Windows Server 2022 engine wrote them (lab host DEV-SRV01), with the
+    /// Two blocks as a Windows Server 2022 engine wrote them (lab host SRV01), with the
     /// log lines around them.
     const BM_BLOCKS: &str = "2026-10-26T03:45:17.366Z Process scan (poststartupscan) completed.\r\n\r\n\
 BEGIN BM telemetry\r\n\
@@ -1521,8 +1521,8 @@ END BM telemetry\r\n\r\n\
         let first = 0x8000 + 514 + 2 * BM_BLOCKS.find(BM_BEGIN).unwrap() as u64;
         assert_eq!((made[0].count, made[0].first_offset, made[0].unit), (2, first, "line(s)"));
         // the rows of the live log: the process each block names, at its creation time
-        let carved = crate::parsers::windows::process_windows_target(&made[0].dir, true, Some("DEV-SRV01"));
-        let live = mplog::parse_text(BM_BLOCKS, "MPLog-x.log", "DEV-SRV01");
+        let carved = crate::parsers::windows::process_windows_target(&made[0].dir, true, Some("SRV01"));
+        let live = mplog::parse_text(BM_BLOCKS, "MPLog-x.log", "SRV01");
         assert_eq!(live.len(), 2);
         assert_eq!(carved.iter().map(key).collect::<Vec<_>>(), live.iter().map(key).collect::<Vec<_>>());
         assert_eq!((carved[0].processname.as_str(), carved[0].pid, carved[0].timestamp.as_str()), ("D:\\sbomcomponents\\components\\GoogleCloudSDKInstaller.exe", 1120, "2026-10-26T03:45:55.442766Z"));
@@ -1547,7 +1547,7 @@ END BM telemetry\r\n\r\n\
         t.scan_block(0, &in_clusters(&[&lznt1::ntfs_clusters(&bytes)]));
         let made = t.finish();
         assert_eq!(made.iter().map(|m| (m.count, m.first_offset, m.unit)).collect::<Vec<_>>(), vec![(2, 0x3000, "line(s) from compressed clusters")]);
-        let carved = crate::parsers::windows::process_windows_target(&made[0].dir, true, Some("DEV-SRV01"));
+        let carved = crate::parsers::windows::process_windows_target(&made[0].dir, true, Some("SRV01"));
         assert_eq!(carved.iter().map(key).collect::<Vec<_>>(), live.iter().map(key).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&out);
     }
