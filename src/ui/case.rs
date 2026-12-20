@@ -183,6 +183,12 @@ pub struct Case {
     /// under its timeline): `file` is then only the name it would have next to the
     /// timeline, and no such file is made.
     pub home: Option<state::Home>,
+    /// The place the last save wrote to, once one has: the saves of the window after it
+    /// go there through the one writer thread, without the window waiting.
+    place: Option<state::Home>,
+    /// The snapshot of the writer thread last taken in (its address), so that it is taken
+    /// in once.
+    seen: usize,
 }
 
 /// What to write when the file may have changed since it was read: of each key, ours when
@@ -270,6 +276,8 @@ impl Case {
             strangers: Vec::new(),
             on_disk: Value::Null,
             home: None,
+            place: None,
+            seen: 0,
         }
     }
 
@@ -445,7 +453,54 @@ impl Case {
             self.take(map);
         }
         self.on_disk = out;
+        self.place = Some(home);
         Ok(())
+    }
+
+    /// The save of the window: the same writing as [`Case::save`], handed to the one thread
+    /// that owns the file in this program. It returns at once; the file has it a moment
+    /// later (saves that come close together go in one writing), and [`state::flush`] on
+    /// closing writes what waits. What goes wrong comes through [`state::problems`]. The
+    /// first save of a case, which finds where it is kept, is made here and now.
+    pub fn save_soon(&mut self) -> Result<(), String> {
+        let Some(home) = self.place.clone() else { return self.save() };
+        let ours = self.json();
+        if ours == self.on_disk {
+            return Ok(());
+        }
+        let base = std::mem::replace(&mut self.on_disk, ours.clone());
+        state::later(&home, move |m| {
+            // (as in `save`: the tables are not the case's, and what another program wrote
+            // since stays unless this window changed the same thing)
+            let tables: Vec<(String, Value)> = TABLES.iter().filter_map(|k| m.remove(*k).map(|v| (k.to_string(), v))).collect();
+            let theirs = Value::Object(std::mem::take(m));
+            let out = if theirs.as_object().is_some_and(|t| t.is_empty()) || theirs == base { ours.clone() } else { merged(&base, &ours, &theirs, true) };
+            if let Value::Object(o) = out {
+                *m = o;
+            }
+            m.extend(tables);
+        });
+        Ok(())
+    }
+
+    /// Takes in what the writer thread found in the file at its last writing (what another
+    /// program changed there), once everything this window asked for is written. No disk.
+    pub fn refresh(&mut self) {
+        let Some((snapshot, settled)) = self.place.as_ref().and_then(state::snapshot) else { return };
+        let at = std::sync::Arc::as_ptr(&snapshot) as usize;
+        if !settled || at == self.seen {
+            return;
+        }
+        self.seen = at;
+        let mut map = (*snapshot).clone();
+        for key in TABLES {
+            map.remove(key);
+        }
+        // (only with nothing of this window's unsaved: its fields are what it last asked for)
+        if self.json() == self.on_disk && Value::Object(map.clone()) != self.on_disk {
+            self.take(&map);
+            self.on_disk = Value::Object(map);
+        }
     }
 
     /// The arguments of the run that reads the whole case into its timeline.
@@ -850,5 +905,69 @@ mod tests {
         for d in [d, d2] {
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    #[test]
+    fn the_saves_of_the_window_go_through_one_writer_and_do_not_wait_on_the_disk() {
+        let (d, tool) = agent_case("soon");
+        let file = d.join(state::CASE_FILE);
+        let mut c = Case::new(&tool.join("acme.caarea"));
+        c.evidence.push(Evidence::new("/ev/a.E01", false));
+        // the first save finds the place and is made at once
+        c.save_soon().unwrap();
+        assert_eq!(on_disk(&file)["timelines"][SLOT]["caarea"]["evidence"][0]["path"], "/ev/a.E01");
+        let rev = on_disk(&file)["rev"].as_u64().unwrap();
+        // somebody holds the file: a hundred saves still return at once
+        let held = std::fs::File::open(&file).unwrap();
+        held.lock().unwrap();
+        let began = std::time::Instant::now();
+        for i in 0..100 {
+            c.other.insert("window".into(), json!({"view": "hunt", "n": i}));
+            c.save_soon().unwrap();
+        }
+        assert!(began.elapsed() < std::time::Duration::from_millis(300), "a hundred saves asked for in {:?}", began.elapsed());
+        assert_eq!(on_disk(&file)["timelines"][SLOT]["caarea"].get("window"), None);
+        drop(held);
+        // another program writes its object, and an option of caarea's this window does not know
+        crate::casefile::update(&file, Some(SLOT), "masstin", &|m| {
+            m.insert("views".to_string(), json!([2]));
+        })
+        .unwrap();
+        crate::casefile::update(&file, Some(SLOT), "caarea", &|m| {
+            m.insert("later_option".to_string(), json!(3));
+        })
+        .unwrap();
+        state::flush();
+        let v = on_disk(&file);
+        assert_eq!(v["timelines"][SLOT]["caarea"]["window"], json!({"view": "hunt", "n": 99}));
+        assert_eq!(v["timelines"][SLOT]["caarea"]["later_option"], 3);
+        assert_eq!(v["timelines"][SLOT]["masstin"], json!({"views": [2]}));
+        assert!(v["rev"].as_u64().unwrap() <= rev + 5, "a hundred saves, {} writings of caarea's", v["rev"].as_u64().unwrap() - rev - 2);
+        // what the writer found in the file comes into the case, with no reading of the disk
+        c.refresh();
+        assert_eq!(c.other.get("later_option"), Some(&json!(3)));
+        // a save that changes nothing asks for nothing
+        c.save_soon().unwrap();
+        state::flush();
+        assert_eq!(on_disk(&file)["rev"], v["rev"]);
+        // a save made now (the run) after ones asked for: in order, nothing lost
+        c.other.insert("window".into(), json!({"view": "timeline"}));
+        c.save_soon().unwrap();
+        c.settings.carve = true;
+        c.save().unwrap();
+        let v = on_disk(&file);
+        assert_eq!(v["timelines"][SLOT]["caarea"]["window"], json!({"view": "timeline"}));
+        assert_eq!(v["timelines"][SLOT]["caarea"]["settings"]["carve"], true);
+        assert_eq!(v["timelines"][SLOT]["caarea"]["later_option"], 3);
+        // the tables stay where they are through a save of the window
+        state::set(&tool.join("acme.csv"), "procs", json!({"count": 2})).unwrap();
+        c.other.insert("window".into(), json!({"view": "processes"}));
+        c.save_soon().unwrap();
+        state::flush();
+        assert_eq!(state::get(&tool.join("acme.csv"), "procs"), Some(json!({"count": 2})));
+        assert!(on_disk(&file)["timelines"][SLOT]["caarea"].get("procs").is_none());
+        assert!(state::problems().iter().all(|p| !p.contains(&d.display().to_string())), "nothing went wrong here");
+        assert_eq!(names(&tool), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

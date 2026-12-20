@@ -92,14 +92,32 @@ The CSV is written at the end of the run, in one piece; an existing file is not 
 
 Everything caarea remembers of a timeline `DIR/WS01.csv` is in one file, never in several. Where that file is depends on whether the timeline is inside a case of agentc00pr:
 
-- Inside a case: one file for the whole case, `<case folder>/case.agentc00pr`, and nothing next to the timeline. A timeline is inside a case when a folder above it holds a `case.json`; the nearest one is the case. `AGENTC00PR_CASE` plays no part in this. The file is `{"agentc00pr_file": 2, "timelines": {"processed/WS01/caarea/WS01.csv": {"caarea": {...}}}}`: the key of a timeline is its path from the case folder with forward slashes, and caarea writes only its own object there. Other top-level keys, other timelines and the objects of other tools stay as found. caarea never writes `case.json`.
+- Inside a case: one file for the whole case, `<case folder>/case.agentc00pr`, and nothing next to the timeline (the two tables, which a run can work out again, are in the cache folder of the case: below). A timeline is inside a case when a folder above it holds a `case.json`; the nearest one is the case. `AGENTC00PR_CASE` plays no part in this. The file is `{"agentc00pr_file": 2, "timelines": {"processed/WS01/caarea/WS01.csv": {"caarea": {...}}}}`: the key of a timeline is its path from the case folder with forward slashes, and caarea writes only its own object there. Other top-level keys, other timelines and the objects of other tools stay as found. Every writing adds one to the top-level `"rev"` of the file, so a program that read it under an older number knows it has changed. caarea never writes `case.json`.
 - Outside a case: `DIR/WS01.caarea` next to the timeline. A timeline named `WS01.caarea.csv` uses `WS01.caarea` too (the name is never doubled); when `WS01.csv` and `WS01.caarea.csv` are both in the folder, the file says which one it is of under `"timeline"`, the plain name keeps `WS01.caarea` and the other one uses `WS01.caarea.caarea`.
 
-Under its own keys it holds the case (`evidence`, `settings`, `last_run`), how the window was left (`window`), the process table of `--process-tree` (`procs`) and the findings of `--hunt` (`hunt`). The two tables are the same CSV text a file would hold, deflated and written as base64, with the timeline content they were computed from (`of`: file name, row count and a mark made of the time, artifact and PID of every row; verdicts and notes do not change it). A table whose mark is not the one of the timeline that is open is not used: the window says `W-STATE-06` and guesses the tree from names.
+Under its own keys caarea keeps the case (`evidence`, `settings`, `last_run`), how the window was left (`window`), the process table of `--process-tree` (`procs`) and the findings of `--hunt` (`hunt`).
 
-Measured on a synthetic timeline of two million rows (510 MB, 600,077 process starts): the process table is 30.1 MB as CSV and 11.0 MB in the file; it is packed in 0.9 s at the end of the run, read back and unpacked in 0.1 s; writing another key into the same file takes 8 ms.
+Where the two tables are: outside a case, in `WS01.caarea` with the rest. Inside a case they are not in `case.agentc00pr`, which every tool of the case reads and writes and which must stay small: they are in `<case folder>/cache/caarea/<path of the timeline from the case folder>.json` (for `processed/WS01/caarea/WS01.csv`: `cache/caarea/processed/WS01/caarea/WS01.csv.json`), a file `{"cache_format": 1, "tool": "caarea", "timeline": "...", "procs": {...}, "hunt": {...}}`. That folder can be deleted at any time: the window then guesses the tree from names until `--process-tree` or `--hunt` is run again. `--state` names the file and `--state-part procs` reads from it, the same as outside a case.
 
-The file is written by reading it, changing one key and replacing it through a temporary file with a name of its own (`WS01.caarea.caarea-tmp-<pid>-<n>`, `case.agentc00pr.caarea-tmp-<pid>-<n>`), again if another program changed it meanwhile. Keys caarea does not know are kept at every level. A file that cannot be read as JSON is never overwritten.
+The two tables are the same CSV text a file would hold, deflated and written as base64, with the timeline content they were computed from (`of`: file name, row count and a mark made of the time, artifact and PID of every row; verdicts and notes do not change it). A table whose mark is not the one of the timeline that is open is not used: the window says `W-STATE-06` and guesses the tree from names.
+
+Measured on a synthetic timeline of two million rows (510 MB, 600,077 process starts): the process table is 30.1 MB as CSV and 11.0 MB packed; it is packed in 0.9 s at the end of the run, read back and unpacked in 0.1 s. Outside a case, writing another key into the 11 MB `WS01.caarea` takes 13 ms. Inside a case, caarea's object in `case.agentc00pr` for that timeline is 520 bytes (the table is the 11.0 MB cache file), writing a key into it takes 6 ms, and the first picture of the window comes after 2.6 s in both places.
+
+How the file is written, so that two programs writing it at the same time lose nothing (`case.agentc00pr` is written by every tool of the case, and by several windows):
+
+1. The writer takes an exclusive lock on the file itself (there is no lock file), waiting up to 5 seconds for a writer that holds it; after that it says `E-STATE-04` and keeps what it had to write for its next writing.
+2. It checks that the name still leads to the file it locked (another writer may have replaced it meanwhile) and starts again when it does not.
+3. Holding the lock it reads the file, changes its own object only, writes the result to a temporary file with a name of its own (`case.agentc00pr.caarea-tmp-<pid>-<n>`, `WS01.caarea.caarea-tmp-<pid>-<n>`), flushes it to the disk and renames it over the file. A reader sees the file of before or the file of after, never half of one.
+
+Readers take no lock. A reading that meets a writer (on Windows the lock stops other programs reading for the milliseconds a writing takes) is tried again for up to 2 seconds before anything is said.
+
+A folder that gives no file locks (SMB and NFS shares often refuse them) does not stop the writing: caarea reads again just before the rename, renames, reads back to check its object is there and writes again when it is not, and says `W-STATE-10` once for that folder: two programs saving there in the same instant could lose a change.
+
+The window never waits for any of this: one thread of its own writes the file, takes the changes of the window in order, puts those that come within 300 ms into one writing, and writes what is left when the window closes.
+
+Keys caarea does not know are kept at every level. A file that cannot be read as JSON is never overwritten.
+
+Checked by tests: six caarea processes at once, 300 writings each, as two tools on two timelines of one case, leave 1,800 writings in the file and `"rev": 1800`; eight threads the same.
 
 ```console
 $ caarea --state WS01.csv
@@ -119,7 +137,7 @@ $ caarea --state WS01.csv --state-part procs --state-output WS01.procs.csv
 | `--state-part <NAME>` | With `--state`: print that part (`procs` and `hunt` as CSV, the rest as JSON). |
 | `--state-output <FILE>` | With `--state-part`: write the part to this file (not replaced without `--overwrite`). |
 
-Files of older versions are taken in once: inside a case, a `<stem>.caarea` (or its doubled name) and caarea's key of a per-timeline `<stem>.agentc00pr` next to the timeline go into `case.agentc00pr`; outside a case that key goes into `<stem>.caarea`. Everywhere, a `<stem>.procs.csv` that has a line for exactly every row that starts a process, a `<stem>.hunt.csv` whose findings are all rows of the timeline. Each is copied in, read back, and only then removed. One that does not fit the timeline is left where it is and said (`W-STATE-06`).
+Files of older versions are taken in once: inside a case, a `<stem>.caarea` (or its doubled name) and caarea's key of a per-timeline `<stem>.agentc00pr` next to the timeline go into `case.agentc00pr` (their tables into the cache of the case); outside a case that key goes into `<stem>.caarea`. Everywhere, a `<stem>.procs.csv` that has a line for exactly every row that starts a process, a `<stem>.hunt.csv` whose findings are all rows of the timeline. Each is copied in, read back, and only then removed. One that does not fit the timeline is left where it is and said (`W-STATE-06`).
 
 ## Codes
 
@@ -130,12 +148,13 @@ Every failure of the above, and of the drawing of the window, carries a code at 
 | `E-STATE-01` | The state file is not JSON, or not an object. It is left as it is and nothing is written. | Repair or remove the file named. |
 | `E-STATE-02` | The state file could not be written (read-only folder, disk full). The timeline CSV is written; what goes with it is not kept. | Free space or give write access, and run again. |
 | `E-STATE-03` | A file of an older version could not be taken in (copied, read back, removed). It is left where it is. | Check access to the folder. |
-| `E-STATE-04` | Another program changed the state file eight times in a row while caarea tried to write it. | Run again when the other program is done. |
+| `E-STATE-04` | Another program held the lock on the state file for 5 seconds. Nothing was written; in the window what was to be written is kept and goes with the next writing. | Run again, or go on working, when the other program is done. |
 | `E-STATE-05` | `--state-part` names a part the file does not hold. | `--state CSV` lists the parts. |
 | `W-STATE-06` | A process table or findings were computed from another content of the timeline (the CSV was written again since). They are not used. | Run `--process-tree` / `--hunt` again. |
 | `E-STATE-07` | `<stem>.caarea` says it is of another timeline of the same name. It is not touched. | Open the timeline it names, or move one of the two. |
 | `W-STATE-08` | A table in the file cannot be unpacked (cut short, edited by hand). It is not used. | Run again to write it anew. |
 | `E-STATE-09` | The file was written by a later caarea, in a format this one does not read. | Use that version. |
+| `W-STATE-10` | The folder gives no file locks (a network share). The file is written and read back to check it, but two programs saving in the same instant could lose a change. Said once a folder. | Keep the case on a local disk, or do not save from two programs at once. |
 | `W-DRAW-01` | OpenGL could not open the window. The same command was started again drawn by the CPU (`CAAREA_UI_RENDERER=software`), and this one ends with its exit code. | Nothing; `--ui-renderer software` asks for it from the start. |
 | `E-DRAW-02` | The window could not be opened or ended with an error: OpenGL asked for by name and failed, the CPU window failed, a renderer name that is none, `--ui-shot-size` that is no size. | Leave `--ui-renderer` out, or use `software` or `picture`. |
 | `W-DRAW-03` | 24 frames in a row came more than 80 ms apart while things moved. Motion was turned off; said once. | The `Motion` box turns it on again; `--ui-motion` keeps it on. |

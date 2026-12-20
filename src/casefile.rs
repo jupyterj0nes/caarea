@@ -31,16 +31,35 @@
 //!    (`case.agentc00pr.<tool>-tmp-<pid>-<n>`), synced to the disk, and renamed over the
 //!    path. The lock goes with the handle.
 //!
-//! Readers take no lock: a rename puts a whole file in the place of a whole file.
+//! The lock is held for the reading, the change, the writing beside and the rename, and
+//! nothing else: what the change needs is worked out before `update` is called.
 //!
-//! Where the file system has no locks (some network shares), the writing is made without
-//! one, as it was before: re-read, compare, rename.
+//! Every writing of the file of a case adds one to its top-level `"rev"`: a program that
+//! holds what it read under an older `rev` knows the file has moved on ([`rev`]). `update`
+//! itself always changes what is in the file now, never a copy read before.
 //!
-//! Windows (not run by the author of this file; see the notes at [`same_file`] and
-//! [`read_text`]): the lock of `LockFileEx` is mandatory for other handles, so a reader that
-//! opens the file while a writer holds it gets a lock violation for the milliseconds the
-//! writing takes: [`read_text`] tries again. The rename over a file that is open and locked
-//! relies on the standard library opening files with `FILE_SHARE_DELETE`.
+//! Readers take no lock: a rename puts a whole file in the place of a whole file. A reading
+//! that fails because a writer is in the file (Windows, below), or that finds a file that
+//! does not parse and is still changing, is tried again for up to [`READ_WAIT`].
+//!
+//! Where the file system refuses locks (SMB and NFS shares often do: `ENOTSUP`, `ENOLCK`),
+//! the writing is still made: re-read, compare, rename, then read back to check the tool's
+//! object landed, again when it did not. [`update`] then says [`Outcome::WrittenUnlocked`],
+//! for the tool to warn once that two programs saving in the same instant in that folder
+//! could lose a change.
+//!
+//! Inside one program the file has one writer: a [`Keeper`] owns it, takes changes over a
+//! channel, puts the ones that come close together into one writing (one every [`PACE`] at
+//! the most, at once on [`Keeper::flush`] and on drop), and gives whoever draws a snapshot
+//! (`Arc`) that is swapped after each writing. Asking for a change or for the snapshot
+//! never waits on the disk.
+//!
+//! Windows (not compiled or run by the author of this file; see [`same_file`] and
+//! [`read_text`]): the lock of `LockFileEx` is mandatory for other handles over the whole
+//! file, so a reader that opens the file while a writer holds it gets a lock violation for
+//! the milliseconds the writing takes, and `read_text` tries again. The handle that is
+//! locked is opened for reading. The rename over a file that is open and locked relies on
+//! the standard library opening files with `FILE_SHARE_DELETE`.
 
 use serde_json::{Map, Value};
 use std::io::{Read, Seek, Write};
@@ -57,6 +76,22 @@ pub const CASE_FORMAT: u64 = 2;
 pub const CACHE_DIR: &str = "cache";
 /// How long a writer waits for the lock before it says the file is busy.
 pub const WAIT: Duration = Duration::from_secs(5);
+/// How long a reader tries again when a writer is in the file.
+pub const READ_WAIT: Duration = Duration::from_secs(2);
+/// The least time between two writings of a [`Keeper`].
+pub const PACE: Duration = Duration::from_millis(300);
+
+/// What [`update`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The change left the file as it is, or there was no file and nothing to put in one.
+    Unchanged,
+    /// Written, under the lock.
+    Written,
+    /// Written without a lock, because the file system refused one: checked by reading
+    /// back, but two programs writing in the same instant could still lose a change.
+    WrittenUnlocked,
+}
 
 /// Why a file was not read or written.
 #[derive(Debug)]
@@ -129,22 +164,57 @@ fn parse(text: &str) -> Option<Map<String, Value>> {
 /// Windows: while a writer holds its lock, reading the file through another handle fails
 /// with `ERROR_LOCK_VIOLATION` (33), and opening it in the instant of the rename can fail
 /// with `ERROR_SHARING_VIOLATION` (32) or access denied (5). A writing takes milliseconds:
-/// the reading is tried again for a second. (Expected from the documentation of
+/// the reading is tried again for [`READ_WAIT`]. (Expected from the documentation of
 /// `LockFileEx`; not run.)
 pub fn read_text(path: &Path) -> Result<Option<String>, Error> {
-    let mut tries = 0;
+    let until = Instant::now() + READ_WAIT;
     loop {
         match std::fs::read_to_string(path) {
             Ok(t) => return Ok(Some(t)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(Error::Corrupt(path.to_path_buf())),
-            Err(e) if cfg!(windows) && tries < 50 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            Err(e) if cfg!(windows) && Instant::now() < until && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(Error::Read(path.to_path_buf(), e)),
         }
     }
+}
+
+/// How long a file that does not parse must stay the same to be taken as broken, not as
+/// one a writer is in the middle of.
+const STILL: Duration = Duration::from_millis(150);
+
+/// The whole of a file as a JSON object, None when the file is not there. A file that does
+/// not parse is read again: while its content keeps changing a writer is in it (a file
+/// system where a writing is not one step), and the reading goes on for [`READ_WAIT`]; one
+/// that stays the same for [`STILL`] is what it is, [`Error::Corrupt`].
+fn read_whole(path: &Path) -> Result<Option<Map<String, Value>>, Error> {
+    let until = Instant::now() + READ_WAIT;
+    let mut last: Option<(String, Instant)> = None;
+    loop {
+        let Some(text) = read_text(path)? else { return Ok(None) };
+        if let Some(whole) = parse(&text) {
+            return Ok(Some(whole));
+        }
+        let now = Instant::now();
+        match &last {
+            Some((seen, since)) if *seen == text => {
+                if now.duration_since(*since) >= STILL {
+                    return Err(Error::Corrupt(path.to_path_buf()));
+                }
+            }
+            _ => last = Some((text, now)),
+        }
+        if now > until {
+            return Err(Error::Corrupt(path.to_path_buf()));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+/// The `"rev"` of a file: how many writings it has had. None when the file is not there or
+/// does not read, 0 when it has none yet.
+pub fn rev(path: &Path) -> Option<u64> {
+    Some(read_whole(path).ok()??.get("rev").and_then(|r| r.as_u64()).unwrap_or(0))
 }
 
 /// The tool's object out of the whole of a file: the whole itself (`slot` None), or
@@ -162,8 +232,7 @@ fn part_of(whole: &Map<String, Value>, slot: Option<&str>, tool: &str, path: &Pa
 /// `timelines[slot][tool]` of the file of a case. None when the file or the object is not
 /// there; [`Error::Corrupt`] when the file is there and is not what it should be.
 pub fn read(path: &Path, slot: Option<&str>, tool: &str) -> Result<Option<Map<String, Value>>, Error> {
-    let Some(text) = read_text(path)? else { return Ok(None) };
-    let whole = parse(&text).ok_or_else(|| Error::Corrupt(path.to_path_buf()))?;
+    let Some(whole) = read_whole(path)? else { return Ok(None) };
     part_of(&whole, slot, tool, path)
 }
 
@@ -324,27 +393,35 @@ fn make(path: &Path, tool: &str, text: &str) -> std::io::Result<()> {
 /// Change a tool's object in a file and write it, losing no writing of another program
 /// (see the top of this file for how). `change` is given the tool's object as it is in the
 /// file now (empty when new); everything else in the file stays as found, and so does every
-/// key of the object that `change` does not touch.
+/// key of the object that `change` does not touch. `change` may be called more than once.
 ///
-/// `Ok(true)`: written. `Ok(false)`: the change left the file as it is, or there was no
-/// file and nothing to put in one (none is made to hold nothing).
+/// [`Outcome::Unchanged`]: the change left the file as it is, or there was no file and
+/// nothing to put in one (none is made to hold nothing).
 /// [`Error::Corrupt`]: the file does not read; it is not written over.
 /// [`Error::Busy`]: the lock was not had in [`WAIT`]; the caller keeps what it wanted to
 /// write and tries at its next change.
-pub fn update(path: &Path, slot: Option<&str>, tool: &str, change: &dyn Fn(&mut Map<String, Value>)) -> Result<bool, Error> {
+pub fn update(path: &Path, slot: Option<&str>, tool: &str, change: &dyn Fn(&mut Map<String, Value>)) -> Result<Outcome, Error> {
+    update_with(path, slot, tool, change, &|f| f.try_lock())
+}
+
+/// [`update`], with the way the lock is asked for given by the caller: the tests give one
+/// that refuses, as a network share does.
+pub fn update_with(path: &Path, slot: Option<&str>, tool: &str, change: &dyn Fn(&mut Map<String, Value>), try_lock: &dyn Fn(&std::fs::File) -> Result<(), std::fs::TryLockError>) -> Result<Outcome, Error> {
     let until = Instant::now() + WAIT;
     let cannot = |e: std::io::Error| Error::Write(path.to_path_buf(), e);
+    let corrupt = || Error::Corrupt(path.to_path_buf());
     loop {
         if Instant::now() > until {
             return Err(Error::Busy(path.to_path_buf()));
         }
         // 1. the file, made when it is not there and there is something to keep in it
+        // (opened for reading: that is enough for the lock, and all the handle is used for)
         let mut held = match std::fs::File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let mut whole = parse(&first_text(slot)).unwrap_or_default();
                 if change_in(&mut whole, slot, tool, change, path)? {
-                    return Ok(false);
+                    return Ok(Outcome::Unchanged);
                 }
                 make(path, tool, &first_text(slot)).map_err(cannot)?;
                 continue;
@@ -354,7 +431,7 @@ pub fn update(path: &Path, slot: Option<&str>, tool: &str, change: &dyn Fn(&mut 
         // 2. the lock, on the file itself
         let mut locked = true;
         loop {
-            match held.try_lock() {
+            match try_lock(&held) {
                 Ok(()) => break,
                 Err(std::fs::TryLockError::WouldBlock) => {
                     if Instant::now() > until {
@@ -362,7 +439,8 @@ pub fn update(path: &Path, slot: Option<&str>, tool: &str, change: &dyn Fn(&mut 
                     }
                     std::thread::sleep(Duration::from_millis(3));
                 }
-                // a file system with no locks: written as it was before there were any
+                // the file system gives no locks (a network share): the writing is made
+                // without one, and checked by reading back
                 Err(std::fs::TryLockError::Error(_)) => {
                     locked = false;
                     break;
@@ -376,14 +454,25 @@ pub fn update(path: &Path, slot: Option<&str>, tool: &str, change: &dyn Fn(&mut 
         // 3. read through the handle that holds the lock, change, write beside, rename over
         let mut before = String::new();
         if held.seek(std::io::SeekFrom::Start(0)).and_then(|_| held.read_to_string(&mut before)).is_err() {
-            return Err(Error::Corrupt(path.to_path_buf()));
+            return Err(corrupt());
         }
-        let was = parse(&before).ok_or_else(|| Error::Corrupt(path.to_path_buf()))?;
+        let was = parse(&before).ok_or_else(corrupt)?;
         let mut whole = was.clone();
         change_in(&mut whole, slot, tool, change, path)?;
-        if whole == was {
-            return Ok(false);
+        // the count of writings is the file's, not the change's
+        if slot.is_some() {
+            match was.get("rev") {
+                Some(r) => whole.insert("rev".to_string(), r.clone()),
+                None => whole.remove("rev"),
+            };
         }
+        if whole == was {
+            return Ok(Outcome::Unchanged);
+        }
+        if slot.is_some() {
+            whole.insert("rev".to_string(), Value::from(was.get("rev").and_then(|r| r.as_u64()).unwrap_or(0) + 1));
+        }
+        let mine = part_of(&whole, slot, tool, path)?;
         let text = serde_json::to_string_pretty(&Value::Object(whole)).map_err(|e| cannot(std::io::Error::other(e)))?;
         let tmp = tmp_beside(path, tool);
         let written = (|| {
@@ -404,8 +493,227 @@ pub fn update(path: &Path, slot: Option<&str>, tool: &str, change: &dyn Fn(&mut 
             let _ = std::fs::remove_file(&tmp);
             return Err(cannot(e));
         }
-        // the lock goes with `held`, here
-        return Ok(true);
+        if locked {
+            // the lock goes with `held`, here
+            return Ok(Outcome::Written);
+        }
+        // no lock: read back. A writer that had read the file before this writing and put
+        // its own in place just after took this one out: made again on what is there now
+        if read(path, slot, tool).ok().flatten() == mine || (slot.is_none() && mine.as_ref().is_some_and(|m| m.is_empty())) {
+            return Ok(Outcome::WrittenUnlocked);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- one writer in a program
+
+type Change = Box<dyn Fn(&mut Map<String, Value>) + Send>;
+
+enum Ask {
+    Change(Change),
+    /// Write what waits now, and answer when it is done.
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+struct Kept {
+    /// The tool's object as last written or read, with the changes asked for since.
+    snapshot: std::sync::Mutex<std::sync::Arc<Map<String, Value>>>,
+    /// What went wrong, for whoever asks: each kind said once until a writing goes well.
+    problems: std::sync::Mutex<Vec<Error>>,
+    /// Changes asked for and not yet in the file.
+    waiting: std::sync::atomic::AtomicUsize,
+    /// Writings made, and whether one was made without a lock.
+    writings: std::sync::atomic::AtomicU64,
+    unlocked: std::sync::atomic::AtomicBool,
+    /// Held by whoever is in the file: the writer thread, or a caller of `now`.
+    in_file: std::sync::Mutex<()>,
+}
+
+/// The one writer of a tool's object in a file, inside one program.
+///
+/// A thread of its own owns the file. [`Keeper::change`] hands it a change and returns at
+/// once: the change is in the snapshot already, and in the file a moment later. Changes
+/// that come within [`PACE`] of the last writing go into the file together, in the order
+/// they were asked for. [`Keeper::flush`] (and dropping the keeper) writes what waits and
+/// returns when it is in the file. A writing that fails ([`Error::Busy`], a folder that
+/// cannot be written) keeps its changes: they go with the next writing, and the failure is
+/// there for [`Keeper::problems`].
+pub struct Keeper {
+    path: PathBuf,
+    slot: Option<String>,
+    tool: String,
+    kept: std::sync::Arc<Kept>,
+    tx: Option<std::sync::mpsc::Sender<Ask>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Keeper {
+    /// The keeper of `tool`'s object in the file at `path` (`slot`: the timeline's key in
+    /// the file of a case; None for the tool's own file). The object is read once, here.
+    pub fn open(path: &Path, slot: Option<&str>, tool: &str) -> Keeper {
+        use std::sync::{atomic, mpsc, Arc, Mutex};
+        let first = read(path, slot, tool).ok().flatten().unwrap_or_default();
+        let kept = Arc::new(Kept {
+            snapshot: Mutex::new(Arc::new(first)),
+            problems: Mutex::new(Vec::new()),
+            waiting: atomic::AtomicUsize::new(0),
+            writings: atomic::AtomicU64::new(0),
+            unlocked: atomic::AtomicBool::new(false),
+            in_file: Mutex::new(()),
+        });
+        let (tx, rx) = mpsc::channel::<Ask>();
+        let (path_, slot_, tool_, kept_) = (path.to_path_buf(), slot.map(|s| s.to_string()), tool.to_string(), kept.clone());
+        let thread = std::thread::Builder::new().name(format!("{}-state", tool)).spawn(move || {
+            let mut queue: Vec<Change> = Vec::new();
+            let mut last = Instant::now() - PACE;
+            let write = |queue: &mut Vec<Change>, last: &mut Instant| {
+                if queue.is_empty() {
+                    return;
+                }
+                let _one = kept_.in_file.lock().unwrap_or_else(|e| e.into_inner());
+                let after = Mutex::new(None);
+                let done = update(&path_, slot_.as_deref(), &tool_, &|m| {
+                    for change in queue.iter() {
+                        change(m);
+                    }
+                    *after.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.clone());
+                });
+                *last = Instant::now();
+                match done {
+                    Ok(outcome) => {
+                        if outcome != Outcome::Unchanged {
+                            kept_.writings.fetch_add(1, atomic::Ordering::SeqCst);
+                        }
+                        if outcome == Outcome::WrittenUnlocked {
+                            kept_.unlocked.store(true, atomic::Ordering::SeqCst);
+                        }
+                        // what the file holds now, the changes of the other programs with it
+                        // (unless more changes were asked for meanwhile: they are in the
+                        // snapshot and not yet in the file)
+                        let n = queue.len();
+                        queue.clear();
+                        let mut snapshot = kept_.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        if kept_.waiting.fetch_sub(n, atomic::Ordering::SeqCst) == n {
+                            if let Some(m) = after.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                                *snapshot = Arc::new(m);
+                            }
+                        }
+                        kept_.problems.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    }
+                    Err(e) => {
+                        // the changes stay: they go with the next writing
+                        let mut problems = kept_.problems.lock().unwrap_or_else(|e| e.into_inner());
+                        if !problems.iter().any(|p| std::mem::discriminant(p) == std::mem::discriminant(&e)) {
+                            problems.push(e);
+                        }
+                    }
+                }
+            };
+            loop {
+                // with nothing waiting, sleep until asked; with something, until its time
+                let ask = if queue.is_empty() {
+                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                } else {
+                    rx.recv_timeout((last + PACE).saturating_duration_since(Instant::now()))
+                };
+                match ask {
+                    Ok(Ask::Change(c)) => queue.push(c),
+                    Ok(Ask::Flush(done)) => {
+                        write(&mut queue, &mut last);
+                        let _ = done.send(());
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => write(&mut queue, &mut last),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        write(&mut queue, &mut last);
+                        return;
+                    }
+                }
+            }
+        });
+        Keeper { path: path.to_path_buf(), slot: slot.map(|s| s.to_string()), tool: tool.to_string(), kept, tx: Some(tx), thread: thread.ok() }
+    }
+
+    /// The tool's object: as last written or read, with every change asked for since. The
+    /// disk is not touched.
+    pub fn snapshot(&self) -> std::sync::Arc<Map<String, Value>> {
+        self.kept.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Ask for a change. It is in the snapshot when this returns, and in the file within
+    /// [`PACE`]; the disk is not waited for. The change is run again on what the file holds
+    /// when it is written, so it must say what to change, not what the whole is.
+    pub fn change(&self, change: impl Fn(&mut Map<String, Value>) + Send + 'static) {
+        use std::sync::{atomic, Arc};
+        {
+            let mut snapshot = self.kept.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = (**snapshot).clone();
+            change(&mut next);
+            *snapshot = Arc::new(next);
+            self.kept.waiting.fetch_add(1, atomic::Ordering::SeqCst);
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Ask::Change(Box::new(change)));
+        }
+    }
+
+    /// Write what waits, now, and return when it is in the file (or has failed: see
+    /// [`Keeper::problems`]).
+    pub fn flush(&self) {
+        let (done, wait) = std::sync::mpsc::channel();
+        if self.tx.as_ref().is_some_and(|tx| tx.send(Ask::Flush(done)).is_ok()) {
+            let _ = wait.recv();
+        }
+    }
+
+    /// A change made by the caller itself, now, with its outcome: for a command that must
+    /// know before it goes on. What waits is written first; while this is in the file the
+    /// writer thread is not.
+    pub fn now(&self, change: &dyn Fn(&mut Map<String, Value>)) -> Result<Outcome, Error> {
+        self.flush();
+        let _one = self.kept.in_file.lock().unwrap_or_else(|e| e.into_inner());
+        let after = std::sync::Mutex::new(None);
+        let done = update(&self.path, self.slot.as_deref(), &self.tool, &|m| {
+            change(m);
+            *after.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.clone());
+        })?;
+        if let Some(m) = after.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            let mut snapshot = self.kept.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            if self.kept.waiting.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                *snapshot = std::sync::Arc::new(m);
+            }
+        }
+        Ok(done)
+    }
+
+    /// Whether every change asked for is in the file.
+    pub fn settled(&self) -> bool {
+        self.kept.waiting.load(std::sync::atomic::Ordering::SeqCst) == 0
+    }
+
+    /// What went wrong since this was last asked, each kind once.
+    pub fn problems(&self) -> Vec<Error> {
+        std::mem::take(&mut *self.kept.problems.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// How many writings this keeper has made.
+    pub fn writings(&self) -> u64 {
+        self.kept.writings.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether a writing was made without a lock (the folder gives none), once: the tool
+    /// warns the first time this says so.
+    pub fn wrote_unlocked(&self) -> bool {
+        self.kept.unlocked.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        // the channel closed: the thread writes what waits and ends
+        self.tx = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -431,10 +739,17 @@ mod tests {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
+    /// One key written; true when the file was.
     fn set(path: &Path, slot: Option<&str>, tool: &str, key: &str, v: Value) -> Result<bool, Error> {
         update(path, slot, tool, &|m| {
             m.insert(key.to_string(), v.clone());
         })
+        .map(|o| o != Outcome::Unchanged)
+    }
+
+    /// A lock asked for of a file system that gives none.
+    fn refused(_: &std::fs::File) -> Result<(), std::fs::TryLockError> {
+        Err(std::fs::TryLockError::Error(std::io::Error::from(std::io::ErrorKind::Unsupported)))
     }
 
     #[test]
@@ -465,17 +780,25 @@ mod tests {
         let d = folder("parts");
         let file = d.join(CASE_FILE);
         // nothing to keep: no file is made
-        assert!(!update(&file, Some("a.csv"), "caarea", &|_| {}).unwrap());
+        assert_eq!(update(&file, Some("a.csv"), "caarea", &|_| {}).unwrap(), Outcome::Unchanged);
         assert!(!file.exists());
         assert_eq!(read(&file, Some("a.csv"), "caarea").unwrap(), None);
         assert!(set(&file, Some("a.csv"), "caarea", "window", json!({"view": "hunt"})).unwrap());
-        assert_eq!(on_disk(&file), json!({"agentc00pr_file": 2, "timelines": {"a.csv": {"caarea": {"window": {"view": "hunt"}}}}}));
+        assert_eq!(on_disk(&file), json!({"agentc00pr_file": 2, "rev": 1, "timelines": {"a.csv": {"caarea": {"window": {"view": "hunt"}}}}}));
         assert!(!set(&file, Some("a.csv"), "caarea", "window", json!({"view": "hunt"})).unwrap(), "the same again is not a writing");
+        assert_eq!(rev(&file), Some(1), "and does not count as one");
         std::fs::write(&file, r#"{"agentc00pr_file": 2, "unknown": [1, {"x": 2}], "timelines": {"a.csv": {"caarea": {"window": {"view": "hunt"}, "later": 1}, "masstin": {"v": 1}}, "b.csv": {"faramir": {}}}}"#).unwrap();
         set(&file, Some("a.csv"), "caarea", "hunt", json!(3)).unwrap();
         set(&file, Some("b.csv"), "caarea", "x", json!(1)).unwrap();
         set(&file, Some("a.csv"), "masstin", "v", json!(2)).unwrap();
-        assert_eq!(on_disk(&file), json!({"agentc00pr_file": 2, "unknown": [1, {"x": 2}], "timelines": {"a.csv": {"caarea": {"window": {"view": "hunt"}, "later": 1, "hunt": 3}, "masstin": {"v": 2}}, "b.csv": {"faramir": {}, "caarea": {"x": 1}}}}));
+        assert_eq!(on_disk(&file), json!({"agentc00pr_file": 2, "rev": 3, "unknown": [1, {"x": 2}], "timelines": {"a.csv": {"caarea": {"window": {"view": "hunt"}, "later": 1, "hunt": 3}, "masstin": {"v": 2}}, "b.csv": {"faramir": {}, "caarea": {"x": 1}}}}), "a file with no count yet starts one: three writings");
+        // a change that puts its own count in the file does not move it
+        update(&file, Some("a.csv"), "caarea", &|m| {
+            m.insert("hunt".to_string(), json!(4));
+        })
+        .unwrap();
+        assert_eq!(rev(&file), Some(4));
+        assert_eq!(rev(&d.join("none")), None);
         // an object emptied is taken out, and the timeline with it when nothing else is in it
         update(&file, Some("b.csv"), "caarea", &|m| m.clear()).unwrap();
         assert_eq!(on_disk(&file)["timelines"]["b.csv"], json!({"faramir": {}}));
@@ -484,7 +807,7 @@ mod tests {
         set(&own, None, "caarea", "window", json!(1)).unwrap();
         std::fs::write(&own, r#"{"window": 1, "theirs": {"deep": [1]}}"#).unwrap();
         set(&own, None, "caarea", "hunt", json!(2)).unwrap();
-        assert_eq!(on_disk(&own), json!({"window": 1, "theirs": {"deep": [1]}, "hunt": 2}));
+        assert_eq!(on_disk(&own), json!({"window": 1, "theirs": {"deep": [1]}, "hunt": 2}), "a tool's own file is its object and nothing else: no count in it");
         assert_eq!(names(&d), ["WS01.caarea", CASE_FILE], "no lock file, no temporary file");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -573,6 +896,194 @@ mod tests {
         assert_eq!(v["timelines"]["shared.csv"]["caarea"]["all"], 4 * EACH);
         assert_eq!(v["timelines"]["shared.csv"]["masstin"]["all"], 4 * EACH);
         assert_eq!(names(&d), [CASE_FILE], "no temporary file is left");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn where_the_folder_gives_no_lock_the_writing_is_still_made_and_says_so() {
+        let d = folder("nolock");
+        let file = d.join(CASE_FILE);
+        let add = |m: &mut Map<String, Value>, key: &str| {
+            let n = m.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+            m.insert(key.to_string(), json!(n + 1));
+        };
+        // made, written, and the outcome says there was no lock
+        assert_eq!(update_with(&file, Some("a.csv"), "caarea", &|m| add(m, "n"), &refused).unwrap(), Outcome::WrittenUnlocked);
+        assert_eq!(update_with(&file, Some("a.csv"), "caarea", &|m| add(m, "n"), &refused).unwrap(), Outcome::WrittenUnlocked);
+        assert_eq!(update_with(&file, Some("a.csv"), "caarea", &|_| {}, &refused).unwrap(), Outcome::Unchanged);
+        assert_eq!(on_disk(&file), json!({"agentc00pr_file": 2, "rev": 2, "timelines": {"a.csv": {"caarea": {"n": 2}}}}));
+        // a file that does not read is still never written over
+        let broken = d.join("broken.agentc00pr");
+        std::fs::write(&broken, "{\"timelines\": ").unwrap();
+        assert!(matches!(update_with(&broken, Some("a.csv"), "caarea", &|m| add(m, "n"), &refused), Err(Error::Corrupt(_))));
+        assert_eq!(std::fs::read_to_string(&broken).unwrap(), "{\"timelines\": ");
+        std::fs::remove_file(&broken).unwrap();
+        // one writer after another, each on what the one before left: nothing lost
+        for _ in 0..20 {
+            update_with(&file, Some("a.csv"), "caarea", &|m| add(m, "n"), &refused).unwrap();
+            update_with(&file, Some("a.csv"), "masstin", &|m| add(m, "n"), &refused).unwrap();
+        }
+        let v = on_disk(&file);
+        assert_eq!((&v["timelines"]["a.csv"]["caarea"]["n"], &v["timelines"]["a.csv"]["masstin"]["n"]), (&json!(22), &json!(20)));
+        // several at once with no lock: the file is whole at every moment and at the end,
+        // every writer's object is there, and what each wrote last was read back before it
+        // went on (the one thing no check without a lock can rule out, two writings in the
+        // same instant, is what the warning is for)
+        let threads: Vec<_> = (0..4u64)
+            .map(|i| {
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    for n in 0..25u64 {
+                        let key = format!("k{}", i);
+                        assert_eq!(
+                            update_with(&file, Some("b.csv"), &format!("tool{}", i), &|m| {
+                                m.insert(key.clone(), json!(n));
+                            }, &refused)
+                            .unwrap(),
+                            Outcome::WrittenUnlocked
+                        );
+                        assert!(read(&file, Some("b.csv"), "caarea").is_ok(), "a reader never finds half a file");
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let v = on_disk(&file);
+        for i in 0..4u64 {
+            assert!(v["timelines"]["b.csv"][format!("tool{}", i)][format!("k{}", i)].as_u64().is_some(), "{v}");
+        }
+        assert_eq!(v["timelines"]["a.csv"]["caarea"]["n"], 22);
+        assert_eq!(names(&d), [CASE_FILE], "no temporary file is left");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_reader_tries_again_while_a_writer_is_in_the_file() {
+        let d = folder("reader");
+        let file = d.join(CASE_FILE);
+        // a file system where a writing is not one step: half a file for a moment, then whole
+        std::fs::write(&file, "{\"agentc00pr_file\": 2, \"timelines\": {\"a.csv\": {\"caa").unwrap();
+        let writer = {
+            let file = file.clone();
+            std::thread::spawn(move || {
+                for cut in [60, 80] {
+                    std::thread::sleep(Duration::from_millis(60));
+                    std::fs::write(&file, &r#"{"agentc00pr_file": 2, "timelines": {"a.csv": {"caarea": {"window": {"view": "hunt"}}}}}"#[..cut]).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(60));
+                std::fs::write(&file, r#"{"agentc00pr_file": 2, "timelines": {"a.csv": {"caarea": {"window": {"view": "hunt"}}}}}"#).unwrap();
+            })
+        };
+        assert_eq!(read(&file, Some("a.csv"), "caarea").unwrap(), json!({"window": {"view": "hunt"}}).as_object().cloned());
+        writer.join().unwrap();
+        // a file that is broken and stays so is said after a moment, not after the whole wait
+        std::fs::write(&file, "{\"timelines\": ").unwrap();
+        let began = Instant::now();
+        assert!(matches!(read(&file, Some("a.csv"), "caarea"), Err(Error::Corrupt(_))));
+        assert!(began.elapsed() < Duration::from_millis(500), "{:?}", began.elapsed());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_keeper_is_the_one_writer_puts_changes_together_and_never_makes_its_caller_wait() {
+        let d = folder("keeper");
+        let file = d.join(CASE_FILE);
+        std::fs::write(&file, r#"{"agentc00pr_file": 2, "timelines": {"a.csv": {"caarea": {"window": {"view": "timeline"}}, "masstin": {"v": 1}}}}"#).unwrap();
+        let keeper = Keeper::open(&file, Some("a.csv"), "caarea");
+        assert_eq!(keeper.snapshot().get("window"), Some(&json!({"view": "timeline"})), "read once, when opened");
+        // somebody holds the file: asking for a change still returns at once, and the
+        // snapshot has it
+        let held = std::fs::File::open(&file).unwrap();
+        held.lock().unwrap();
+        let began = Instant::now();
+        for n in 0..200u64 {
+            keeper.change(move |m| {
+                m.insert("n".to_string(), json!(n));
+            });
+        }
+        let first = keeper.snapshot();
+        assert!(began.elapsed() < Duration::from_millis(200), "two hundred changes asked for in {:?}", began.elapsed());
+        assert_eq!(first.get("n"), Some(&json!(199)));
+        assert!(!keeper.settled());
+        assert_eq!(on_disk(&file)["timelines"]["a.csv"]["caarea"].get("n"), None, "nothing is in the file while it is held");
+        // another program writes its part and a key of caarea's object before the keeper gets its turn
+        drop(held);
+        update(&file, Some("a.csv"), "masstin", &|m| {
+            m.insert("v".to_string(), json!(2));
+        })
+        .unwrap();
+        update(&file, Some("a.csv"), "caarea", &|m| {
+            m.insert("theirs".to_string(), json!("kept"));
+        })
+        .unwrap();
+        keeper.flush();
+        assert!(keeper.settled() && keeper.problems().is_empty());
+        let v = on_disk(&file);
+        assert_eq!(v["timelines"]["a.csv"]["caarea"], json!({"window": {"view": "timeline"}, "theirs": "kept", "n": 199}));
+        assert_eq!(v["timelines"]["a.csv"]["masstin"], json!({"v": 2}));
+        assert!(keeper.writings() <= 3, "two hundred changes went into {} writings", keeper.writings());
+        // the snapshot is swapped after the writing: it has what the other program wrote too,
+        // and the one taken before is as it was
+        assert_eq!(keeper.snapshot().get("theirs"), Some(&json!("kept")));
+        assert_eq!(first.get("theirs"), None);
+        // changes a moment apart: one writing every PACE at the most
+        let before = keeper.writings();
+        let began = Instant::now();
+        while began.elapsed() < PACE * 3 {
+            keeper.change(|m| {
+                let n = m.get("ticks").and_then(|v| v.as_u64()).unwrap_or(0);
+                m.insert("ticks".to_string(), json!(n + 1));
+            });
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let asked = keeper.snapshot().get("ticks").and_then(|v| v.as_u64()).unwrap();
+        keeper.flush();
+        assert!(asked > 20 && keeper.writings() - before <= 5, "{} changes, {} writings", asked, keeper.writings() - before);
+        assert_eq!(on_disk(&file)["timelines"]["a.csv"]["caarea"]["ticks"], asked, "and none of them is lost");
+        // the same asked again changes nothing: no writing
+        let before = keeper.writings();
+        keeper.change(|m| {
+            m.insert("n".to_string(), json!(199));
+        });
+        keeper.flush();
+        assert_eq!(keeper.writings(), before);
+        // a change made now, with its outcome
+        assert_eq!(keeper.now(&|m| {
+            m.insert("now".to_string(), json!(true));
+        })
+        .unwrap(), Outcome::Written);
+        assert_eq!(keeper.snapshot().get("now"), Some(&json!(true)));
+        // dropped with a change waiting: it is written before the keeper is gone
+        keeper.change(|m| {
+            m.insert("last".to_string(), json!("word"));
+        });
+        drop(keeper);
+        assert_eq!(on_disk(&file)["timelines"]["a.csv"]["caarea"]["last"], "word");
+        // a file that cannot be written: the change stays in the snapshot, the problem is
+        // said once, and it goes into the file when the file is put right
+        let keeper = Keeper::open(&file, Some("a.csv"), "caarea");
+        let good = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, "{\"timelines\": ").unwrap();
+        keeper.change(|m| {
+            m.insert("after".to_string(), json!(1));
+        });
+        keeper.flush();
+        keeper.change(|m| {
+            m.insert("after".to_string(), json!(2));
+        });
+        keeper.flush();
+        let problems = keeper.problems();
+        assert!(problems.len() == 1 && matches!(problems[0], Error::Corrupt(_)), "{:?}", problems);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"timelines\": ", "never written over");
+        assert_eq!(keeper.snapshot().get("after"), Some(&json!(2)));
+        std::fs::write(&file, good).unwrap();
+        keeper.flush();
+        assert_eq!(on_disk(&file)["timelines"]["a.csv"]["caarea"]["after"], 2);
+        assert!(keeper.settled());
+        drop(keeper);
+        assert_eq!(names(&d), [CASE_FILE]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

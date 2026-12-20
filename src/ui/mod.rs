@@ -1086,7 +1086,7 @@ impl App {
             if let Some(s) = summary {
                 c.last_run = s;
             }
-            if let Err(e) = c.save() {
+            if let Err(e) = c.save_soon() {
                 self.message = Some((format!("the case could not be written: {}", e), self.time, true));
             }
             timeline = Some(c.timeline_path());
@@ -1401,7 +1401,7 @@ impl App {
                 if let Some(c) = self.case.as_mut() {
                     if i < c.evidence.len() {
                         let e = c.evidence.remove(i);
-                        let _ = c.save();
+                        let _ = c.save_soon();
                         self.message = Some((format!("{} is no longer in the case: read the evidence again and its rows leave the timeline", short(&e.path, 60)), self.time, false));
                     }
                 }
@@ -1520,6 +1520,8 @@ impl App {
             return;
         }
         self.lab.keep(self.time, true);
+        // what the case still has to write goes into its file before the window is gone
+        crate::state::flush();
         if let Some(row) = self.selected.filter(|&r| r < self.t.rows.len()) {
             let mut mark = self.t.mark(row);
             if mark.notes != self.note {
@@ -1568,7 +1570,7 @@ impl App {
         if let Some(c) = self.case.as_mut() {
             if c.other.get("window") != Some(&now) && c.is_kept() {
                 c.other.insert("window".to_string(), now);
-                let _ = c.save();
+                let _ = c.save_soon();
             }
         }
     }
@@ -1661,7 +1663,7 @@ impl App {
                     let link = serde_json::json!({"case": folder});
                     if c.other.get("agentc00pr") != Some(&link) {
                         c.other.insert("agentc00pr".to_string(), link);
-                        let _ = c.save();
+                        let _ = c.save_soon();
                     }
                 }
                 self.say("opened in agentc00pr", false);
@@ -1860,6 +1862,14 @@ impl App {
         }
         self.lab.keep(self.time, false);
         self.keep_window();
+        // what the thread that writes the case found in its file, and what went wrong there
+        // (neither waits on the disk)
+        if let Some(c) = self.case.as_mut() {
+            c.refresh();
+        }
+        for problem in crate::state::problems() {
+            self.say(problem, true);
+        }
         // the text typed in Find is asked for a moment after the last key
         if let Some(due) = self.find_due {
             if self.time >= due {

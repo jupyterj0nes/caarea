@@ -71,7 +71,7 @@ pub const TABLE_KEYS: [&str; 2] = ["procs", "hunt"];
 
 /// Where what caarea keeps of a timeline is: a file, and in the file of a case the key of
 /// the timeline there (its path from the case folder, with forward slashes).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Home {
     pub file: PathBuf,
     pub slot: Option<String>,
@@ -125,6 +125,9 @@ pub const E_PART: &str = "E-STATE-05";
 pub const W_STALE: &str = "W-STATE-06";
 /// The file under the name this timeline would use is the one of another timeline.
 pub const E_OTHER: &str = "E-STATE-07";
+/// The folder gives no file locks (a network share): what caarea keeps is written and
+/// checked by reading back, but two programs saving in the same instant could lose a change.
+pub const W_NOLOCK: &str = "W-STATE-10";
 /// A table kept cannot be read back (cut, or packed in a way this caarea does not know).
 pub const W_TABLE: &str = "W-STATE-08";
 /// The case was written by a later caarea, in a format this one does not read.
@@ -252,7 +255,92 @@ pub fn update_at(home: &Home, change: &dyn Fn(&mut Map<String, Value>)) -> std::
     if is_agent_file(path) && home.slot.is_none() {
         return Err(coded(E_WRITE, format!("{} is a file of agentc00pr's next to a timeline, a place caarea no longer writes: what it keeps goes to its own file, or to the {} of the case", path.display(), CASE_FILE)));
     }
-    casefile::update(path, home.slot.as_deref(), TOOL, change).map(|_| ()).map_err(said)
+    // the file has one writer in this program: when a keeper has it, the writing is its own
+    // (the list of keepers is let go before the disk is touched: nobody waits on it)
+    let keeper = keepers().lock().unwrap_or_else(|e| e.into_inner()).get(home).cloned();
+    let done = match keeper {
+        Some(keeper) => keeper.now(change),
+        None => casefile::update(path, home.slot.as_deref(), TOOL, change),
+    };
+    if done.as_ref().is_ok_and(|o| *o == casefile::Outcome::WrittenUnlocked) {
+        no_lock(path);
+    }
+    done.map(|_| ()).map_err(said)
+}
+
+// ---------------------------------------------------------------- one writer, for the window
+
+type Keepers = std::sync::Mutex<std::collections::HashMap<Home, std::sync::Arc<casefile::Keeper>>>;
+
+fn keepers() -> &'static Keepers {
+    static KEEPERS: std::sync::OnceLock<Keepers> = std::sync::OnceLock::new();
+    KEEPERS.get_or_init(Default::default)
+}
+
+fn notes() -> &'static std::sync::Mutex<Vec<String>> {
+    static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    &NOTES
+}
+
+/// Says once for each folder (`W-STATE-10`) that it gives no file locks.
+fn no_lock(file: &Path) {
+    static SAID: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let folder = file.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.contains(&folder) {
+        return;
+    }
+    said.push(folder.clone());
+    let line = format!("[{}] {} gives no file locks (a network share does this): what caarea keeps there is written and read back to check it, but two programs saving in the same instant could lose a change. Keep the case on a local disk to rule that out", W_NOLOCK, folder.display());
+    eprintln!("{line}");
+    notes().lock().unwrap_or_else(|e| e.into_inner()).push(line);
+}
+
+/// Ask for a change of caarea's object at a place, to be written by the one thread that
+/// owns that file in this program (`casefile::Keeper`): this returns at once, changes that
+/// come close together go into one writing, and [`flush`] writes what waits. What goes
+/// wrong is said by [`problems`]. For the window, which must not wait on the disk.
+pub fn later(home: &Home, change: impl Fn(&mut Map<String, Value>) + Send + 'static) {
+    let keeper = keepers().lock().unwrap_or_else(|e| e.into_inner()).get(home).cloned();
+    let keeper = match keeper {
+        Some(keeper) => keeper,
+        None => {
+            // (read outside the list, so that opening one does not hold the others)
+            let new = std::sync::Arc::new(casefile::Keeper::open(&home.file, home.slot.as_deref(), TOOL));
+            keepers().lock().unwrap_or_else(|e| e.into_inner()).entry(home.clone()).or_insert(new).clone()
+        }
+    };
+    keeper.change(change);
+}
+
+/// caarea's object at a place as the keeper of [`later`] has it: last written or read, with
+/// the changes asked for since. None when nothing was asked of that place. No disk.
+pub fn snapshot(home: &Home) -> Option<(std::sync::Arc<Map<String, Value>>, bool)> {
+    let keepers = keepers().lock().unwrap_or_else(|e| e.into_inner());
+    keepers.get(home).map(|k| (k.snapshot(), k.settled()))
+}
+
+/// Write everything asked for with [`later`], now, and return when it is in its files.
+pub fn flush() {
+    let all: Vec<_> = keepers().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    for keeper in all {
+        keeper.flush();
+    }
+}
+
+/// What went wrong with the writings of [`later`], and the warnings of the file routine,
+/// since this was last asked: each a line with its code.
+pub fn problems() -> Vec<String> {
+    let mut out = std::mem::take(&mut *notes().lock().unwrap_or_else(|e| e.into_inner()));
+    let all: Vec<_> = keepers().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(h, k)| (h.clone(), k.clone())).collect();
+    for (home, keeper) in all.iter() {
+        if keeper.wrote_unlocked() {
+            no_lock(&home.file);
+            out.append(&mut notes().lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        out.extend(keeper.problems().into_iter().map(|e| said(e).to_string()));
+    }
+    out
 }
 
 // ---------------------------------------------------------------- the tables of a case, in its cache
@@ -996,7 +1084,7 @@ mod tests {
         assert_eq!(names(&tool), ["WS01.csv"], "next to the timeline: the CSV and nothing else");
         assert_eq!(names(&d), ["cache", CASE_FILE, CASE_MARK, "processed"]);
         // what is remembered in the file of the case; the table, which a run can write again, in its cache
-        assert_eq!(on_disk(&d.join(CASE_FILE)), json!({"agentc00pr_file": 2, "timelines": {"processed/WS01/caarea/WS01.csv": {"caarea": {"timeline": "WS01.csv", "window": {"view": "timeline"}}}}}));
+        assert_eq!(on_disk(&d.join(CASE_FILE)), json!({"agentc00pr_file": 2, "rev": 1, "timelines": {"processed/WS01/caarea/WS01.csv": {"caarea": {"timeline": "WS01.csv", "window": {"view": "timeline"}}}}}), "one writing: the table did not go through this file");
         let cache = d.join("cache").join("caarea").join("processed").join("WS01").join("caarea").join("WS01.csv.json");
         assert_eq!(cache_path(&t), Some(cache.clone()));
         assert_eq!(on_disk(&cache), json!({"cache_format": 1, "tool": "caarea", "timeline": "processed/WS01/caarea/WS01.csv", "procs": {"count": 1}}));
@@ -1493,6 +1581,19 @@ mod tests {
         assert!(said.iter().any(|l| l.contains("view hunt, 0 filter(s)")), "{:?}", said);
         assert_eq!(names(&tool), ["WS01.csv"]);
         let _ = std::fs::remove_dir_all(&c);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_folder_that_gives_no_locks_is_said_once_with_its_code() {
+        let d = folder("nolock_said");
+        no_lock(&d.join(CASE_FILE));
+        no_lock(&d.join(CASE_FILE));
+        no_lock(&d.join("WS01.caarea"));
+        let said: Vec<String> = problems().into_iter().filter(|l| l.contains(&d.display().to_string())).collect();
+        assert_eq!(said.len(), 1, "{:?}", said);
+        assert!(said[0].starts_with("[W-STATE-10]") && said[0].contains("gives no file locks") && said[0].contains("could lose a change"), "{}", said[0]);
+        assert!(problems().iter().all(|l| !l.contains(&d.display().to_string())), "and not again");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

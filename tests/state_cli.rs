@@ -221,6 +221,7 @@ fn several_processes_writing_the_file_of_a_case_at_once_lose_no_writing() {
         }
     }
     assert_eq!(sum, PROCESSES * TIMES, "every process counted");
+    assert_eq!(v["rev"], PROCESSES * TIMES, "and the file counted every writing");
     assert_eq!(v["unknown"], serde_json::json!({"deep": [1, {"x": 2}]}));
     assert_eq!(v["timelines"]["other.csv"], serde_json::json!({"faramir": {"k": [1]}}));
     assert_eq!(names(&d), ["case.agentc00pr", "case.json", "processed"], "no lock file and no temporary file is left");
