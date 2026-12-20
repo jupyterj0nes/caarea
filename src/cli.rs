@@ -228,7 +228,16 @@ pub fn build_cli() -> Command {
                 .long("ui-still")
                 .requires("ui")
                 .help_heading("Window")
-                .help("Open with motion off: nothing twinkles, drifts or runs")
+                .conflicts_with("ui_motion")
+                .help("Open with motion off: nothing twinkles, drifts or runs, and the window draws a frame only when something changes (a key, the pointer, a thread that has an answer). It is how the window opens by itself when the CPU draws it")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("ui_motion")
+                .long("ui-motion")
+                .requires("ui")
+                .help_heading("Window")
+                .help("Keep motion on where the window turns it off by itself: when the CPU draws it (--ui-renderer software or picture, a remote desktop, a machine without a GPU driver; every moving frame is rasterised whole by the CPU) and after frames that were slow for a while (24 frames in a row more than 80 ms apart, said once as W-DRAW-03). The Motion box in the header does the same from the window")
                 .action(ArgAction::SetTrue),
         )
         .arg(
@@ -238,7 +247,7 @@ pub fn build_cli() -> Command {
                 .requires("ui")
                 .help_heading("Window")
                 .value_parser(["glow", "software", "picture"])
-                .help("What draws the window: glow (OpenGL), software (the CPU: a remote desktop, a machine without a GPU) or picture (no window at all: the frames are drawn in memory until the picture --ui-shot asks for is written, for a host with no screen). Default: decided from the machine"),
+                .help("What draws the window: glow (OpenGL), software (the CPU: a remote desktop, a machine without a GPU) or picture (no window at all: the frames are drawn in memory until the picture --ui-shot asks for is written, for a host with no screen). Default: decided from the machine: the CPU on a remote desktop and where there is no GPU driver, OpenGL elsewhere; when OpenGL cannot open the window, one line says so (W-DRAW-01) and the same command starts again drawn by the CPU, and this one ends with its exit code. With glow asked for by name nothing else is tried (E-DRAW-02). The environment variable CAAREA_UI_RENDERER says the same when the option is not given. Drawn by the CPU the window opens with motion off (see --ui-motion)"),
         )
         .arg(
             Arg::new("ui_shot")
@@ -349,6 +358,14 @@ pub fn build_cli() -> Command {
                 .help_heading("Window")
                 .value_parser(clap::value_parser!(f32))
                 .help("With --ui-renderer picture: pixels for each point of the picture, 1 to 3 (default 1: 1500 x 940; 2 gives 3000 x 1880)"),
+        )
+        .arg(
+            Arg::new("ui_shot_size")
+                .long("ui-shot-size")
+                .value_name("WxH")
+                .requires("ui_shot")
+                .help_heading("Window")
+                .help("With --ui-renderer picture: the size of the window drawn, in points, as WIDTHxHEIGHT (default 1500x940; from 640x480 to 7680x4320). The picture has that many pixels times --ui-shot-scale: 1280x720 is a small laptop, 1920x1080 with --ui-shot-scale 2 is a 3840 x 2160 screen"),
         )
         .arg(
             Arg::new("follow_links")

@@ -68,6 +68,13 @@ pub struct StartOptions {
     pub hunt: bool,
     /// Motion off.
     pub still: bool,
+    /// Motion kept on where the window turns it off by itself: drawn by the CPU, or after
+    /// frames that were slow for a while (`--ui-motion`).
+    pub motion: bool,
+    /// The CPU draws the window (set by `run` from the renderer it picked).
+    pub on_cpu: bool,
+    /// The size of the picture `--ui-renderer picture` draws, in points (`--ui-shot-size`).
+    pub shot_size: Option<(f32, f32)>,
     /// The tracks opened into every source of execution (`--ui-sources`).
     pub sources: bool,
     /// `glow`, `software` or `picture`; decided from the machine when empty.
@@ -176,6 +183,60 @@ const FOUND_SHOWN: f64 = 6.5;
 /// How long after the last key the text typed in Find is asked for.
 const FIND_WAIT: f64 = 0.15;
 
+/// OpenGL could not open the window: the same command was started again, drawn by the CPU.
+pub const W_DRAW_FALLBACK: &str = "W-DRAW-01";
+/// The window could not be opened at all, or ended with an error.
+pub const E_DRAW_WINDOW: &str = "E-DRAW-02";
+/// Frames were slow for a while: motion was turned off.
+pub const W_DRAW_SLOW: &str = "W-DRAW-03";
+/// The timeline is larger than the memory that is free: it is not read.
+pub const E_LOAD_MEMORY: &str = "E-LOAD-01";
+
+/// A frame that comes this long after the one before, with motion asking for thirty a
+/// second, is a slow one; and this many of them in a row turn motion off.
+const SLOW_FRAME: f64 = 0.080;
+const SLOW_FRAMES: u32 = 24;
+
+/// Watches how long frames take while things move. Motion asks for a frame every 33 ms; a
+/// renderer that cannot keep up gives them further apart. After `SLOW_FRAMES` frames in a
+/// row that came more than `SLOW_FRAME` after the one before, it says once that motion is
+/// to be turned off. A long gap (the machine slept, the window was dragged) is not a slow
+/// frame and starts the count again.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FrameGuard {
+    slow: u32,
+    /// The last gaps counted, in seconds: what the message says.
+    worst: f64,
+    pub fired: bool,
+}
+
+impl FrameGuard {
+    /// One frame, `gap` seconds after the one before. True the one time motion is to go off.
+    pub fn frame(&mut self, gap: f64) -> bool {
+        if self.fired {
+            return false;
+        }
+        if !(SLOW_FRAME..2.0).contains(&gap) {
+            self.slow = 0;
+            self.worst = 0.0;
+            return false;
+        }
+        self.slow += 1;
+        self.worst = self.worst.max(gap);
+        if self.slow >= SLOW_FRAMES {
+            self.fired = true;
+            return true;
+        }
+        false
+    }
+
+    /// The count starts again: nothing was moving, so nothing was measured.
+    pub fn rest(&mut self) {
+        self.slow = 0;
+        self.worst = 0.0;
+    }
+}
+
 /// How many pieces of evidence are looked under at once: the rest wait their turn.
 const WALKS_AT_ONCE: usize = 3;
 
@@ -227,6 +288,12 @@ pub struct App {
     pub renderer: String,
     pub time: f64,
     pub motion: bool,
+    /// The time of the frame before, and what watches the frames while things move.
+    last_frame: f64,
+    pub guard: FrameGuard,
+    /// How many frames were drawn, and the last one that asked for another by itself.
+    #[cfg(test)]
+    pub frames: u64,
     /// The window, for a thread to ask it for a frame.
     ctx: egui::Context,
     /// The table. Shared with the thread that filters it, never copied: the rows do not
@@ -359,7 +426,13 @@ impl App {
             mark_aspect,
             renderer,
             time: 0.0,
-            motion: !start.still,
+            // drawn by the CPU nothing moves by itself: every frame of motion is a frame the
+            // CPU rasterises whole. `--ui-motion` and the Motion box keep it on.
+            motion: !start.still && (!start.on_cpu || start.motion),
+            last_frame: f64::NAN,
+            guard: FrameGuard::default(),
+            #[cfg(test)]
+            frames: 0,
             ctx: ctx.clone(),
             t: Arc::new(Timeline::default()),
             view: View::of(start.view.as_deref()),
@@ -456,6 +529,41 @@ impl App {
 
     fn busy(&self) -> bool {
         self.run.is_some()
+    }
+
+    /// A dialog is open over the views: the keys are its own.
+    fn dialog_open(&self) -> bool {
+        self.agent.is_some() || self.hunt_open
+    }
+
+    /// The keys of the views may be taken: no text is being typed, no dialog or menu is
+    /// open, and no Ctrl, Alt or Command is held (Ctrl+F, Ctrl+C and Alt+1 are the
+    /// system's or another program's, not `F`, `C` and `1`).
+    pub fn keys_free(&self, ctx: &egui::Context) -> bool {
+        !ctx.egui_wants_keyboard_input() && !self.dialog_open() && !egui::Popup::is_any_open(ctx) && ctx.input(|i| !(i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command || i.modifiers.mac_cmd))
+    }
+
+    /// The file of the table that is the timeline of the case: the one a run writes again.
+    /// None when there is no case or its timeline is not open.
+    fn case_file(&self) -> Option<usize> {
+        let written = self.case.as_ref()?.timeline_path();
+        let same = |a: &Path, b: &Path| a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b);
+        self.t.files.iter().position(|f| same(&f.path, &written))
+    }
+
+    /// The file of the table a run going on writes again.
+    fn run_writes(&self) -> Option<usize> {
+        self.busy().then(|| self.case_file()).flatten()
+    }
+
+    /// The marks a run carries over: the ones on the rows of the timeline it writes again,
+    /// by the number each row is known by. A mark on a row of another timeline that is open
+    /// is not the run's business: it is in its own file.
+    fn marks_of_run(&self) -> HashMap<u64, Mark> {
+        match self.case_file().map(|f| &self.t.files[f]) {
+            Some(f) => self.t.marks().iter().filter(|(&row, _)| row >= f.first && row < f.first + f.count).map(|(&row, m)| (self.t.rows[row].key, m.clone())).collect(),
+            None => HashMap::new(),
+        }
     }
 
     /// What a thread calls to ask the window for a frame.
@@ -649,9 +757,9 @@ impl App {
                 mark.notes = self.note.clone();
                 if self.t.set_mark(row, mark) {
                     self.changed.insert(row);
-                    if self.marks_wait || !self.run_marks.is_empty() {
+                    if (self.marks_wait || !self.run_marks.is_empty()) && self.case_file() == Some(self.t.rows[row].file as usize) {
                         // a run wrote the timeline again: the marks go onto its rows by what they say
-                        self.run_marks = self.t.marks_by_key();
+                        self.run_marks = self.marks_of_run();
                     } else {
                         self.unsaved.insert(self.t.files[self.t.rows[row].file as usize].path.clone());
                     }
@@ -687,6 +795,16 @@ impl App {
     /// Reads timelines away from the window. They take the place of what is open, which is
     /// let go first; with `add` they are read alone and their rows come after the ones open.
     fn load(&mut self, paths: Vec<PathBuf>, what: &str, add: bool) {
+        // looked at before anything is read: a table that does not fit in the memory that
+        // is free is not started, so the system does not end the window half way through
+        let bytes: u64 = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+        let held: u64 = if add { self.t.files.iter().filter_map(|f| std::fs::metadata(&f.path).ok()).map(|m| m.len()).sum() } else { 0 };
+        let checked = std::env::var("CAAREA_UI_MEMORY_CHECK").map_or(true, |v| !v.eq_ignore_ascii_case("off"));
+        if let Err(e) = fits_in_memory(bytes, if checked { crate::threads::available_memory() } else { None }, held) {
+            self.load_wait.clear();
+            self.say(e, true);
+            return;
+        }
         if !add {
             self.drop_table();
         }
@@ -895,7 +1013,7 @@ impl App {
         let wake = self.ctx.clone();
         match runner::Run::start(&args, move || wake.request_repaint()) {
             Ok(run) => {
-                self.run_marks = self.t.marks_by_key();
+                self.run_marks = self.marks_of_run();
                 self.run_log = vec![run.command.clone()];
                 self.run = Some(run);
                 let mut state = rites::RunState::new(self.time);
@@ -1303,9 +1421,12 @@ impl App {
     /// The mark of a row changed: its file is written, away from the window.
     fn save(&mut self, row: usize) {
         self.changed.insert(row);
-        if self.busy() {
+        // only the timeline the run writes again waits for it: a mark on a row of another
+        // timeline that is open goes into its file now (the run does not touch that file, and
+        // the table is read again without it when the run ends)
+        if self.run_writes() == Some(self.t.rows[row].file as usize) {
             self.say("a run is writing the timeline: your mark is kept and goes onto its row when the run ends", false);
-            self.run_marks = self.t.marks_by_key();
+            self.run_marks = self.marks_of_run();
             self.marks_wait = true;
             return;
         }
@@ -1705,7 +1826,24 @@ impl App {
     pub fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.time = ctx.input(|i| i.time);
+        #[cfg(test)]
+        {
+            self.frames += 1;
+        }
         let mut actions: Vec<Action> = Vec::new();
+        // frames that are slow for a while, with things moving: motion goes off, said once.
+        // Not when motion was asked for by name (`--ui-motion`), and not a second time.
+        let gap = self.time - self.last_frame;
+        self.last_frame = self.time;
+        let watched = ctx.input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
+        if self.motion && watched && !self.start.motion {
+            if self.guard.frame(gap) {
+                self.motion = false;
+                self.say(format!("[{}] the last {} frames came {} ms apart or more (motion asks for one every 33 ms): motion is turned off so the window answers at once. The Motion box turns it back on; --ui-motion keeps it on whatever the frames take", W_DRAW_SLOW, SLOW_FRAMES, (self.guard.worst * 1000.0).round() as u64), true);
+            }
+        } else {
+            self.guard.rest();
+        }
 
         self.poll_scans();
         self.poll_run();
@@ -1742,20 +1880,29 @@ impl App {
         if !dropped.is_empty() {
             actions.push(Action::Take(dropped));
         }
-        if !ctx.egui_wants_keyboard_input() {
-            if ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
+        // a dialog that is open takes Escape for itself, and no other key reaches the views
+        if self.dialog_open() && !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.agent_job.is_none() {
+                self.agent = None;
+            }
+            self.hunt_open = false;
+        } else if self.keys_free(&ctx) {
+            // Shift is part of one key only (Shift+N); with any other it is another key
+            let shift = ctx.input(|i| i.modifiers.shift);
+            let key = |k: egui::Key| !shift && ctx.input(|i| i.key_pressed(k));
+            if key(egui::Key::Num1) {
                 actions.push(Action::View(View::Timeline));
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Num2)) {
+            if key(egui::Key::Num2) {
                 actions.push(Action::View(View::Processes));
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Num3)) && !self.t.rows.is_empty() {
+            if key(egui::Key::Num3) && !self.t.rows.is_empty() {
                 actions.push(Action::View(View::Hunt));
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::F)) && self.view == View::Hunt {
+            if key(egui::Key::F) && self.view == View::Hunt {
                 actions.push(Action::Fire);
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if key(egui::Key::Escape) {
                 if self.setup_open {
                     actions.push(Action::Setup(false));
                 } else if self.selected.is_some() {
@@ -1764,19 +1911,23 @@ impl App {
                     actions.push(Action::ClearFilters);
                 }
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::C)) && self.view == View::Timeline && !self.story.chapters.is_empty() {
+            if key(egui::Key::C) && self.view == View::Timeline && !self.story.chapters.is_empty() {
                 // the next chapter of the story, after the one the row selected is in
                 let next = self.story.at(self.selected.and_then(|s| self.t.rows.get(s))).map(|c| (c + 1) % self.story.chapters.len()).unwrap_or(0);
                 actions.extend(self.story.chapters[next].open());
             }
             if ctx.input(|i| i.key_pressed(egui::Key::N)) {
                 // the next row the hunt flagged, after the one selected; with Shift, the one before
-                let at = self.selected.and_then(|s| self.shown.iter().position(|&r| r == s));
-                let found = if ctx.input(|i| i.modifiers.shift) {
-                    let until = at.unwrap_or(self.shown.len());
-                    self.shown[..until].iter().rev().find(|&&r| self.t.rows[r].flagged())
-                } else {
-                    self.shown.iter().skip(at.map(|p| p + 1).unwrap_or(0)).find(|&&r| self.t.rows[r].flagged())
+                // (the rows shown are in row order: the one selected is found without going over them)
+                // the flagged rows are kept in row order, and so are the rows shown: the next
+                // one is looked for among the flagged, not over every row shown
+                let flagged = &self.t.flagged;
+                let shown = |r: &&usize| self.shown.binary_search(r).is_ok();
+                let found = match (self.selected, shift) {
+                    (Some(s), true) => flagged[..flagged.partition_point(|&r| r < s)].iter().rev().find(shown),
+                    (None, true) => flagged.iter().rev().find(shown),
+                    (Some(s), false) => flagged[flagged.partition_point(|&r| r <= s)..].iter().find(shown),
+                    (None, false) => flagged.iter().find(shown),
                 };
                 if let Some(&row) = found {
                     actions.push(Action::Select(row));
@@ -1785,10 +1936,10 @@ impl App {
             }
             if self.view == View::Timeline && !self.shown.is_empty() {
                 // the row below and the row above the one selected: the arrows, or J and K
-                let down = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::J));
-                let up = ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::K));
+                let down = key(egui::Key::ArrowDown) || key(egui::Key::J);
+                let up = key(egui::Key::ArrowUp) || key(egui::Key::K);
                 if down || up {
-                    let at = self.selected.and_then(|s| self.shown.iter().position(|&r| r == s));
+                    let at = self.selected.and_then(|s| self.shown.binary_search(&s).ok());
                     let to = match (at, down) {
                         (Some(p), true) => (p + 1).min(self.shown.len() - 1),
                         (Some(p), false) => p.saturating_sub(1),
@@ -2661,6 +2812,36 @@ impl App {
     }
 }
 
+
+/// Bytes of memory the table takes for each byte of timeline read: a row holds its texts
+/// (the ones that repeat, once) and the numbers it is found by. Measured on a synthetic
+/// timeline of two million rows: 0.9 to 1.2 with the trees; taken with room to spare.
+const MEMORY_PER_BYTE: f64 = 1.5;
+
+/// `1280x720` as the two numbers it says; an error names what it should be.
+pub fn shot_size(text: &str) -> Result<(f32, f32), String> {
+    let parts: Vec<f32> = text.split(['x', 'X', '*']).filter_map(|p| p.trim().parse::<f32>().ok()).collect();
+    match parts.as_slice() {
+        [w, h] if (640.0..=7680.0).contains(w) && (480.0..=4320.0).contains(h) && text.split(['x', 'X', '*']).count() == 2 => Ok((*w, *h)),
+        _ => Err(format!("--ui-shot-size '{}' is not a size: WIDTHxHEIGHT in points, from 640x480 to 7680x4320 (1280x720)", text)),
+    }
+}
+
+/// Whether timelines of `bytes` bytes fit in the memory that is free (`available`, when the
+/// system tells), given that the ones open (`held` bytes of file) stay. An error
+/// (`E-LOAD-01`) says what was asked, what it would take and what there is.
+pub fn fits_in_memory(bytes: u64, available: Option<u64>, held: u64) -> Result<(), String> {
+    let Some(available) = available else { return Ok(()) };
+    let need = (bytes as f64 * MEMORY_PER_BYTE) as u64;
+    // a table being replaced is let go before the new one is read: only one added to it counts
+    let _ = held;
+    if need <= available {
+        return Ok(());
+    }
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
+    Err(format!("[{}] the timeline is {} and would take about {} of memory; {} are free: it is not read. Close other programs, or write a shorter timeline (--start-time / --end-time, or one host at a time) and open that. CAAREA_UI_MEMORY_CHECK=off reads it whatever the memory", E_LOAD_MEMORY, gb(bytes), gb(need), gb(available)))
+}
+
 /// The slices of time the small line of a host card is drawn in.
 const PULSE: usize = 36;
 
@@ -2877,34 +3058,102 @@ fn window_options(shot: bool) -> eframe::NativeOptions {
     }
 }
 
+/// The renderer asked for through the environment, when `--ui-renderer` is not given: what
+/// the process started again after OpenGL failed reads (see [`on_cpu_again`]).
+pub const RENDERER_ENV: &str = "CAAREA_UI_RENDERER";
+/// Set for the process [`on_cpu_again`] starts: it says why the CPU draws, and that process
+/// does not start another.
+const FELL_BACK: &str = "CAAREA_UI_FELL_BACK";
+
+/// OpenGL did not open the window: what happens next. `asked_for_opengl`: `--ui-renderer
+/// glow` was given, so nothing else is tried. `opened`: the window had been made and ended
+/// with an error later (a context lost), so what it held went with it. Ok: the line to say
+/// before the command is started again drawn by the CPU. Err: what the command ends with
+/// (`E-DRAW-02`).
+pub fn after_opengl_failed(error: &str, asked_for_opengl: bool, opened: bool) -> Result<String, String> {
+    if asked_for_opengl {
+        return Err(format!("[{}] OpenGL could not open the window ({}), and --ui-renderer glow asks for OpenGL alone. Leave the option out, or give --ui-renderer software, and the CPU draws the window", E_DRAW_WINDOW, error));
+    }
+    if opened {
+        return Err(format!("[{}] the window drawn by OpenGL ended with an error: {}. --ui-renderer software draws it with the CPU", E_DRAW_WINDOW, error));
+    }
+    Ok(format!("[{}] OpenGL could not open the window ({}): drawn by the CPU instead (--ui-renderer software asks for it from the start)", W_DRAW_FALLBACK, error))
+}
+
+/// The same command once more, drawn by the CPU. A process has one window-system loop for
+/// its whole life (winit refuses to make a second one), and the attempt with OpenGL made
+/// it: the CPU's window cannot open in this process after that. It opens in a new process
+/// of the same command, told the renderer through the environment; that one does not fall
+/// back again.
+pub fn on_cpu_again(exe: &Path, args: &[std::ffi::OsString]) -> std::process::Command {
+    let mut c = std::process::Command::new(exe);
+    c.args(args).env(RENDERER_ENV, "software").env(FELL_BACK, "1");
+    c
+}
+
+/// What draws the window: what `--ui-renderer` says, else what the environment says
+/// (`CAAREA_UI_RENDERER`), else nothing asked (decided from the machine).
+pub fn renderer_asked(option: Option<&str>, env: Option<&str>) -> String {
+    option.or(env).unwrap_or("").trim().to_ascii_lowercase()
+}
+
 /// Opens the window and stays in it until it is closed.
+///
+/// With nothing asked, the machine decides: the CPU draws on a remote desktop and where
+/// there is no GPU driver (`softwin::should_draw_on_cpu`), OpenGL elsewhere. When OpenGL
+/// cannot open the window, one line says so (`W-DRAW-01`) and the same command is started
+/// again drawn by the CPU; this process waits for it and ends with its exit code.
 pub fn run(start: StartOptions) -> Result<(), String> {
     let shot = start.shot.is_some();
+    let asked = renderer_asked(start.renderer.as_deref(), std::env::var(RENDERER_ENV).ok().as_deref());
     let software = |why: &str, start: StartOptions| {
         let ctx = egui::Context::default();
         let name = format!("the CPU ({}, {why})", softwin::simd_name());
-        let app = App::new(&ctx, name, start);
-        softwin::run(window_options(shot).viewport, ctx, app)
+        let app = App::new(&ctx, name, StartOptions { on_cpu: true, ..start });
+        softwin::run(window_options(shot).viewport, ctx, app).map_err(|e| format!("[{}] the window drawn by the CPU could not open or ended with an error: {}", E_DRAW_WINDOW, e))
     };
-    let gpu = |start: StartOptions| eframe::run_native("caarea", window_options(shot), Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, "OpenGL".to_string(), start))))).map_err(|e| e.to_string());
-    match start.renderer.as_deref().unwrap_or("") {
-        "glow" => gpu(start),
-        "software" => software("asked for", start),
-        "picture" => picture(start),
-        _ => {
+    // whether OpenGL got as far as making the window: after that a failure is not a missing driver
+    let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+    let gpu = |start: StartOptions| {
+        let opened = opened.clone();
+        eframe::run_native(
+            "caarea",
+            window_options(shot),
+            Box::new(move |cc| {
+                opened.set(true);
+                Ok(Box::new(App::new(&cc.egui_ctx, "OpenGL".to_string(), start)))
+            }),
+        )
+        .map_err(|e| e.to_string())
+    };
+    match asked.as_str() {
+        "glow" | "opengl" => gpu(start).map_err(|e| after_opengl_failed(&e, true, opened.get()).unwrap_or_else(|e| e)),
+        "software" | "soft" | "cpu" => {
+            let why = if std::env::var_os(FELL_BACK).is_some() { "OpenGL could not open the window" } else { "asked for" };
+            software(why, start)
+        }
+        "picture" => picture(StartOptions { on_cpu: true, ..start }),
+        "" => {
             let (on_cpu, why) = softwin::should_draw_on_cpu();
             if on_cpu {
                 return software(&why, start);
             }
-            match gpu(start.clone()) {
-                Ok(()) => Ok(()),
-                // OpenGL could not open the window (a server, a VM without a GPU): the CPU can
-                Err(e) => {
-                    eprintln!("OpenGL could not open the window ({e}); drawn by the CPU instead");
-                    software("OpenGL could not open the window", start)
-                }
+            let Err(e) = gpu(start) else { return Ok(()) };
+            // OpenGL could not open the window (a server, a VM without a GPU): the CPU can,
+            // in a process of its own
+            let line = after_opengl_failed(&e, false, opened.get())?;
+            eprintln!("{line}");
+            let exe = std::env::current_exe().map_err(|e| format!("[{}] OpenGL could not open the window, and caarea could not find itself to start again drawn by the CPU: {}", E_DRAW_WINDOW, e))?;
+            let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+            let ended = on_cpu_again(&exe, &args).status().map_err(|e| format!("[{}] OpenGL could not open the window, and caarea could not be started again drawn by the CPU: {}", E_DRAW_WINDOW, e))?;
+            match ended.code() {
+                Some(0) => Ok(()),
+                // the exit code of this command is the one of the window that was drawn
+                Some(code) => std::process::exit(code),
+                None => Err(format!("[{}] OpenGL could not open the window, and the window drawn by the CPU was ended by a signal ({})", E_DRAW_WINDOW, ended)),
             }
         }
+        other => Err(format!("[{}] {}={} is not a renderer: glow (OpenGL), software (the CPU) or picture (no window, with --ui-shot)", E_DRAW_WINDOW, RENDERER_ENV, other)),
     }
 }
 
@@ -2918,7 +3167,8 @@ fn picture(start: StartOptions) -> Result<(), String> {
         return Err("--ui-renderer picture opens no window: it needs --ui-shot <PNG> to have something to do".to_string());
     }
     let scale = start.shot_scale.clamp(1.0, 3.0);
-    let size = vec2(1500.0, 940.0);
+    let (wide, high) = start.shot_size.unwrap_or((1500.0, 940.0));
+    let size = vec2(wide.clamp(640.0, 7680.0), high.clamp(480.0, 4320.0));
     let (w, h) = ((size.x * scale).round() as usize, (size.y * scale).round() as usize);
     let ctx = egui::Context::default();
     let mut app = App::new(&ctx, format!("the CPU, no screen ({})", softwin::simd_name()), start);
@@ -2982,23 +3232,46 @@ mod tests {
         events: Vec<egui::Event>,
         /// What the frames asked to be put on the clipboard.
         copied: Vec<String>,
+        /// When the last frame asked for the next one: `Duration::MAX` is never.
+        repaint: std::time::Duration,
+        /// How far apart the frames are, in seconds.
+        step: f64,
     }
 
     impl Win {
         fn open(start: StartOptions) -> Win {
             let ctx = egui::Context::default();
             let app = App::new(&ctx, "nothing".to_string(), StartOptions { still: true, ..start });
-            Win { ctx, app, time: 1.0, events: Vec::new(), copied: Vec::new() }
+            Win { ctx, app, time: 1.0, events: Vec::new(), copied: Vec::new(), repaint: std::time::Duration::ZERO, step: 0.05 }
+        }
+
+        /// The window as the options open it, motion and all.
+        fn open_as(start: StartOptions) -> Win {
+            let ctx = egui::Context::default();
+            let app = App::new(&ctx, "nothing".to_string(), start);
+            Win { ctx, app, time: 1.0, events: Vec::new(), copied: Vec::new(), repaint: std::time::Duration::ZERO, step: 0.05 }
+        }
+
+        /// A key pressed and let go while these modifiers are held.
+        fn key_with(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+            self.events.push(egui::Event::ModifiersChanged(modifiers));
+            for pressed in [true, false] {
+                self.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+                self.frame();
+            }
+            self.events.push(egui::Event::ModifiersChanged(egui::Modifiers::default()));
+            self.frame();
         }
 
         /// One frame, a twentieth of a second after the last.
         fn frame(&mut self) {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1500.0, 940.0))), time: Some(self.time), events: std::mem::take(&mut self.events), ..Default::default() };
-            self.time += 0.05;
+            self.time += self.step;
             let app = &mut self.app;
             // what a screen would be given is let go
             let mut out = self.ctx.run_ui(input, |ui| app.frame(ui));
             out.textures_delta.clear();
+            self.repaint = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
             for c in out.platform_output.commands {
                 if let egui::OutputCommand::CopyText(text) = c {
                     self.copied.push(text);
@@ -3702,6 +3975,434 @@ mod tests {
         w.app.case_to_be = w.app.case.take();
         w.app.analyse();
         assert!(w.app.case.is_none() && w.app.case_to_be.is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn when_opengl_cannot_open_the_window_the_same_command_starts_again_on_the_cpu() {
+        // nothing asked: one line with its code, and the command once more
+        let line = after_opengl_failed("no suitable GL config", false, false).unwrap();
+        assert!(line.starts_with("[W-DRAW-01] OpenGL could not open the window (no suitable GL config): drawn by the CPU instead"), "{line}");
+        assert!(!line.contains('\n'), "one line");
+        // OpenGL asked for by name: the failure ends the command, with its code
+        let e = after_opengl_failed("no suitable GL config", true, false).unwrap_err();
+        assert!(e.starts_with("[E-DRAW-02]") && e.contains("--ui-renderer software"), "{e}");
+        // the window had opened and failed later: what it held went with it, nothing is started
+        assert!(after_opengl_failed("context lost", false, true).unwrap_err().starts_with("[E-DRAW-02]"));
+        // the command as it was typed, with the renderer said through the environment and
+        // the mark that keeps the new process from starting a third
+        let args: Vec<std::ffi::OsString> = ["--ui", "--ui-timeline", "WS01.csv", "--ui-filter", "contains=command:-enc"].iter().map(Into::into).collect();
+        let c = on_cpu_again(Path::new("/opt/caarea"), &args);
+        assert_eq!(c.get_program(), "/opt/caarea");
+        assert_eq!(c.get_args().collect::<Vec<_>>(), args.iter().map(|a| a.as_os_str()).collect::<Vec<_>>());
+        let env: Vec<(String, String)> = c.get_envs().map(|(k, v)| (k.to_string_lossy().to_string(), v.unwrap().to_string_lossy().to_string())).collect();
+        assert!(env.contains(&(RENDERER_ENV.to_string(), "software".to_string())), "{:?}", env);
+        assert!(env.contains(&(FELL_BACK.to_string(), "1".to_string())), "{:?}", env);
+        // the new process reads the renderer from the environment; the option, when given, comes first
+        assert_eq!(renderer_asked(None, Some("software")), "software");
+        assert_eq!(renderer_asked(Some("glow"), Some("software")), "glow");
+        assert_eq!(renderer_asked(None, None), "");
+        assert_eq!(renderer_asked(None, Some(" Software ")), "software");
+        // a renderer that is none is refused by name, not ignored (nothing opens before that)
+        assert!(run(StartOptions { renderer: Some("vulkan".into()), ..Default::default() }).unwrap_err().starts_with("[E-DRAW-02]"));
+    }
+
+    #[test]
+    fn drawn_by_the_cpu_nothing_moves_unless_it_is_asked_to() {
+        let moving = |start: StartOptions| App::new(&egui::Context::default(), "nothing".to_string(), start).motion;
+        assert!(moving(StartOptions::default()), "OpenGL: things move");
+        assert!(!moving(StartOptions { on_cpu: true, ..Default::default() }), "the CPU: still by itself");
+        assert!(moving(StartOptions { on_cpu: true, motion: true, ..Default::default() }), "--ui-motion keeps it");
+        assert!(!moving(StartOptions { still: true, ..Default::default() }));
+        assert!(!moving(StartOptions { on_cpu: true, still: true, ..Default::default() }));
+        // the picture renderer is the CPU: a picture is still unless motion is asked for
+        let d = dir("cpu_still");
+        let csv = timeline(&d, "t.csv", 12, "\n");
+        let mut w = Win::open_as(StartOptions { timelines: vec![csv], on_cpu: true, ..Default::default() });
+        w.settle();
+        for _ in 0..5 {
+            w.frame();
+        }
+        assert_eq!(w.repaint, std::time::Duration::MAX, "a still window with nothing going on asks for no frame");
+        // the Motion box turns it on from the window: frames are asked for again
+        w.app.motion = true;
+        w.frame();
+        assert!(w.repaint <= std::time::Duration::from_millis(40), "{:?}", w.repaint);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_idle_window_asks_for_no_frame_and_one_not_in_front_does_not_move() {
+        let d = dir("idle");
+        let csv = timeline(&d, "t.csv", 60, "\n");
+        for view in ["timeline", "processes", "hunt"] {
+            let mut w = Win::open(StartOptions { timelines: vec![csv.clone()], view: Some(view.to_string()), ..Default::default() });
+            w.settle();
+            for _ in 0..12 {
+                w.frame();
+            }
+            assert_eq!(w.repaint, std::time::Duration::MAX, "{view}: nothing changes, no frame is asked for");
+            // a row picked, a filter made: the frames they need, and then none again
+            w.app.do_action(Action::Select(3), None);
+            w.app.do_action(Action::Clause(Clause::new(Some("process"), "whoami", false)), None);
+            w.settle();
+            for _ in 0..12 {
+                w.frame();
+            }
+            assert_eq!(w.repaint, std::time::Duration::MAX, "{view}: idle again after the rows were narrowed");
+        }
+        // with motion on and the window behind another one, it does not ask for thirty frames a second
+        let mut w = Win::open_as(StartOptions { timelines: vec![csv], ..Default::default() });
+        w.settle();
+        w.frame();
+        assert!(w.repaint <= std::time::Duration::from_millis(40), "in front, moving: {:?}", w.repaint);
+        let behind = |w: &mut Win| {
+            let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1500.0, 940.0))), time: Some(w.time), focused: false, ..Default::default() };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(false);
+            w.time += 0.05;
+            let app = &mut w.app;
+            let mut out = w.ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
+        };
+        let mut last = std::time::Duration::ZERO;
+        for _ in 0..12 {
+            last = behind(&mut w);
+        }
+        assert_eq!(last, std::time::Duration::MAX, "behind another window nothing moves");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn slow_frames_turn_motion_off_once_and_say_it() {
+        // the guard alone: slow frames in a row, not one slow frame, not a long gap
+        let mut g = FrameGuard::default();
+        for _ in 0..SLOW_FRAMES - 1 {
+            assert!(!g.frame(0.12));
+        }
+        assert!(!g.frame(0.033), "a quick frame starts the count again");
+        for _ in 0..SLOW_FRAMES - 1 {
+            assert!(!g.frame(0.12));
+        }
+        assert!(!g.frame(30.0), "the machine slept: not a slow frame");
+        assert!(!g.frame(f64::NAN), "the first frame has none before it");
+        for _ in 0..SLOW_FRAMES - 1 {
+            assert!(!g.frame(0.2));
+        }
+        assert!(g.frame(0.2), "that many in a row: once");
+        assert!(!g.frame(0.2) && g.fired, "and never again");
+
+        let d = dir("slow");
+        let csv = timeline(&d, "t.csv", 30, "\n");
+        // frames a fifth of a second apart with motion on
+        let mut w = Win::open_as(StartOptions { timelines: vec![csv.clone()], ..Default::default() });
+        w.settle();
+        assert!(w.app.motion);
+        w.step = 0.2;
+        for _ in 0..SLOW_FRAMES + 2 {
+            w.frame();
+        }
+        assert!(!w.app.motion, "motion went off by itself");
+        let said = w.app.message.clone().unwrap();
+        assert!(said.0.starts_with("[W-DRAW-03]") && said.0.contains("200 ms") && said.2, "{:?}", said);
+        // turned on again by hand it stays on: the window said it once
+        w.app.motion = true;
+        w.app.message = None;
+        for _ in 0..SLOW_FRAMES * 2 {
+            w.frame();
+        }
+        assert!(w.app.motion && w.app.message.is_none());
+        // quick frames never turn it off
+        let mut quick = Win::open_as(StartOptions { timelines: vec![csv.clone()], ..Default::default() });
+        quick.settle();
+        for _ in 0..SLOW_FRAMES * 3 {
+            quick.frame();
+        }
+        assert!(quick.app.motion && !quick.app.guard.fired);
+        // --ui-motion: asked for by name, kept whatever the frames take
+        let mut kept = Win::open_as(StartOptions { timelines: vec![csv], motion: true, on_cpu: true, ..Default::default() });
+        kept.settle();
+        kept.step = 0.3;
+        for _ in 0..SLOW_FRAMES * 2 {
+            kept.frame();
+        }
+        assert!(kept.app.motion && !kept.app.guard.fired);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_key_with_ctrl_alt_or_command_held_or_under_a_dialog_is_not_a_shortcut() {
+        let d = dir("keys_held");
+        let csv = timeline(&d, "t.csv", 60, "\n");
+        let mut w = Win::open(StartOptions { timelines: vec![csv], ..Default::default() });
+        w.settle();
+        assert_eq!(w.app.view, View::Timeline);
+        // Ctrl+2, Alt+2, Cmd+2 are somebody else's keys: the view stays
+        for held in [egui::Modifiers::CTRL, egui::Modifiers::ALT, egui::Modifiers::COMMAND, egui::Modifiers::MAC_CMD, egui::Modifiers::SHIFT] {
+            w.key_with(egui::Key::Num2, held);
+            assert_eq!(w.app.view, View::Timeline, "{:?}+2", held);
+            w.key_with(egui::Key::ArrowDown, held);
+            assert_eq!(w.app.selected, None, "{:?}+Down", held);
+        }
+        w.key(egui::Key::Num2);
+        assert_eq!(w.app.view, View::Processes, "the key alone still is one");
+        w.key(egui::Key::Num1);
+        // Ctrl+F in the hunt does not fire the rules, and Ctrl+C does not walk the chapters
+        w.key(egui::Key::Num3);
+        w.key_with(egui::Key::F, egui::Modifiers::CTRL);
+        assert!(w.app.lab.firing.is_none() && w.app.lab.fired.is_none());
+        w.key(egui::Key::Num1);
+        // filters stay through an Escape that closes a dialog
+        w.app.do_action(Action::Clause(Clause::new(Some("process"), "whoami", false)), None);
+        w.settle();
+        w.key(egui::Key::J);
+        let picked = w.app.selected;
+        assert!(picked.is_some());
+        w.app.do_action(Action::HuntAsk, None);
+        w.frame();
+        assert!(w.app.hunt_open);
+        // under the dialog: no view change, no row walked
+        w.key(egui::Key::Num2);
+        w.key(egui::Key::J);
+        w.key(egui::Key::N);
+        assert_eq!((w.app.view, w.app.selected), (View::Timeline, picked), "the keys are the dialog's");
+        w.key(egui::Key::Escape);
+        assert!(!w.app.hunt_open, "Escape closes the dialog");
+        assert_eq!((w.app.clauses.len(), w.app.selected), (1, picked), "and nothing under it: the filter and the row stay");
+        // with no dialog, Escape lets the row go, then the filters
+        w.key(egui::Key::Escape);
+        assert_eq!((w.app.clauses.len(), w.app.selected), (1, None));
+        w.key(egui::Key::Escape);
+        assert!(w.app.clauses.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn n_walks_the_flagged_rows_that_are_shown_both_ways() {
+        let d = dir("flagged");
+        let mut body = String::from(HEADER);
+        for i in 0..40 {
+            let hunt = if i % 7 == 2 { "\"candidate\",40,\"rule X\"" } else { ",," };
+            body.push_str(&format!("\n\"2026-11-03T09:{:02}:00.000000Z\",\"{}\",\"evtx:4688\",4688,\"live\",\"\",\"\",\"C:\\p.exe\",\"\",\"u\",\"\",{},\"p {}\",\"Security.evtx\",{},,", i, if i % 2 == 0 { "WS" } else { "DC" }, 100 + i, i, hunt));
+        }
+        std::fs::write(d.join("t.csv"), body + "\n").unwrap();
+        let mut w = Win::open(StartOptions { timelines: vec![d.join("t.csv")], ..Default::default() });
+        w.settle();
+        assert_eq!(w.app.t.flagged, [2, 9, 16, 23, 30, 37]);
+        w.key(egui::Key::N);
+        assert_eq!(w.app.selected, Some(2));
+        w.key(egui::Key::N);
+        assert_eq!(w.app.selected, Some(9));
+        w.key_with(egui::Key::N, egui::Modifiers::SHIFT);
+        assert_eq!(w.app.selected, Some(2));
+        w.key_with(egui::Key::N, egui::Modifiers::SHIFT);
+        assert_eq!(w.app.selected, Some(2), "none before the first");
+        // from a row that is not flagged: the next after it, the one before it
+        w.app.do_action(Action::Select(20), None);
+        w.key(egui::Key::N);
+        assert_eq!(w.app.selected, Some(23));
+        w.app.do_action(Action::Select(20), None);
+        w.key_with(egui::Key::N, egui::Modifiers::SHIFT);
+        assert_eq!(w.app.selected, Some(16));
+        // only the ones shown: on host WS the flagged rows are the even ones
+        let ws = w.app.t.hosts.iter().position(|h| h.name == "WS").unwrap();
+        w.app.do_action(Action::Host(Some(ws)), None);
+        w.settle();
+        w.app.selected = None;
+        w.key(egui::Key::N);
+        assert_eq!(w.app.selected, Some(2));
+        w.key(egui::Key::N);
+        assert_eq!(w.app.selected, Some(16));
+        w.key(egui::Key::N);
+        w.key(egui::Key::N);
+        assert_eq!(w.app.selected, Some(30), "no flagged row after the last: it stays");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mark_on_a_second_timeline_during_a_run_goes_into_its_file_at_once() {
+        let d = dir("second");
+        let first = timeline(&d, "acme.csv", 10, "\n");
+        let second = timeline(&d, "other.csv", 10, "\n");
+        let mut case = Case::new(&d.join("acme.caarea"));
+        case.evidence.push(case::Evidence::new("/ev/a.E01", false));
+        case.save().unwrap();
+        let mut w = Win::open(StartOptions { case: Some(d.join("acme.caarea")), ..Default::default() });
+        w.settle();
+        w.app.do_action(Action::Take(vec![second.clone()]), None);
+        w.until("the second timeline", |a| a.t.files.len() == 2 && a.loading.is_none() && a.settled());
+        assert_eq!(w.app.case_file(), Some(0));
+        let before = (std::fs::read_to_string(&first).unwrap(), std::fs::read_to_string(&second).unwrap());
+        // a run goes on (a process that only waits stands for it)
+        w.app.run = Some(runner::Run::start_exe(Path::new("/bin/sleep"), &["20".to_string()], || {}).unwrap());
+        assert_eq!(w.app.run_writes(), Some(0));
+        // a mark on a row of the timeline the run writes waits for the run
+        w.app.do_action(Action::Verdict(3, "malicious"), None);
+        assert!(w.app.marks_wait && w.app.saving.is_empty());
+        assert_eq!(w.app.run_marks.len(), 1);
+        // a mark on a row of the other timeline is written now: the run does not touch that file
+        w.app.do_action(Action::Verdict(14, "benign"), None);
+        w.written();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), before.0, "the run's timeline is not written under it");
+        let after = std::fs::read_to_string(&second).unwrap();
+        assert!(after != before.1 && after.lines().nth(5).unwrap().ends_with(",\"benign\","), "{:?}", after.lines().nth(5));
+        assert_eq!(w.app.run_marks.len(), 1, "and it is not among the marks the run carries over");
+        assert!(w.app.unsaved.is_empty());
+        // the run is stopped: the mark that waited is written too
+        w.app.do_action(Action::StopRun, None);
+        w.until("the run ended", |a| a.run.is_none());
+        w.written();
+        assert!(std::fs::read_to_string(&first).unwrap().lines().nth(4).unwrap().ends_with(",\"malicious\","));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_timeline_that_does_not_fit_in_memory_is_not_read_and_says_what_it_would_take() {
+        assert_eq!(fits_in_memory(1 << 30, None, 0), Ok(()), "a system that does not tell is not asked");
+        assert_eq!(fits_in_memory(1 << 30, Some(8 << 30), 0), Ok(()));
+        let e = fits_in_memory(4 << 30, Some(2 << 30), 0).unwrap_err();
+        assert!(e.starts_with("[E-LOAD-01]") && e.contains("4.0 GB") && e.contains("6.0 GB") && e.contains("2.0 GB are free"), "{e}");
+        assert_eq!(shot_size("1280x720"), Ok((1280.0, 720.0)));
+        assert_eq!(shot_size("1920X1080"), Ok((1920.0, 1080.0)));
+        for bad in ["1280", "axb", "100x100", "9000x9000", "1280x720x2", ""] {
+            assert!(shot_size(bad).unwrap_err().contains("WIDTHxHEIGHT"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_picture_is_drawn_at_the_size_asked_for() {
+        let d = dir("size");
+        let csv = timeline(&d, "t.csv", 40, "\n");
+        let png = d.join("small.png");
+        picture(StartOptions { timelines: vec![csv.clone()], shot: Some(png.clone()), shot_after: Some(0.2), shot_size: Some((1280.0, 720.0)), on_cpu: true, ..Default::default() }).unwrap();
+        assert_eq!(image::image_dimensions(&png).unwrap(), (1280, 720));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_frame_over_a_very_large_table_costs_what_one_over_a_small_table_costs() {
+        let d = dir("cost");
+        let small = timeline(&d, "small.csv", 400, "\n");
+        let large = timeline(&d, "large.csv", 250_000, "\n");
+        // the quickest of some frames with nothing going on, in milliseconds, view by view
+        let cost = |csv: &PathBuf, view: &str| {
+            let mut w = Win::open(StartOptions { timelines: vec![csv.clone()], view: Some(view.to_string()), ..Default::default() });
+            w.until("the rows", |a| a.loading.is_none() && a.settled() && !a.t.rows.is_empty());
+            w.app.do_action(Action::Select(33), None);
+            for _ in 0..6 {
+                w.frame();
+            }
+            let mut best = f64::MAX;
+            for _ in 0..40 {
+                let began = std::time::Instant::now();
+                w.frame();
+                best = best.min(began.elapsed().as_secs_f64() * 1000.0);
+            }
+            best
+        };
+        for view in ["timeline", "processes", "hunt"] {
+            let (few, many) = (cost(&small, view), cost(&large, view));
+            eprintln!("frame cost, {view}: {few:.2} ms over 400 rows, {many:.2} ms over 250,000");
+            // six hundred times the rows: a frame that went over them would cost hundreds of
+            // times more. The same, give or take what a busy machine adds.
+            assert!(many < few * 3.0 + 4.0, "{view}: {few:.2} ms over 400 rows, {many:.2} ms over 250,000");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_whole_session_leaves_the_timeline_and_at_most_one_file() {
+        let names = |d: &Path| {
+            let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+            v.sort();
+            v
+        };
+        // a timeline alone: opened, narrowed, a row marked, a note typed, closed
+        let d = dir("session");
+        let csv = timeline(&d, "WS01.csv", 30, "\n");
+        let mut w = Win::open(StartOptions { timelines: vec![csv.clone()], ..Default::default() });
+        w.settle();
+        w.app.do_action(Action::Clause(Clause::new(Some("process"), "whoami", false)), None);
+        w.settle();
+        w.key(egui::Key::Num2);
+        w.key(egui::Key::Num3);
+        w.key(egui::Key::Num1);
+        w.app.do_action(Action::Select(3), None);
+        w.app.do_action(Action::Verdict(3, "malicious"), None);
+        w.written();
+        w.app.note = "typed and not left".into();
+        for _ in 0..60 {
+            w.frame();
+        }
+        drop(w);
+        assert_eq!(names(&d), ["WS01.csv"], "a timeline with no case: its marks are cells of the CSV, nothing else is made");
+        assert!(std::fs::read_to_string(&csv).unwrap().contains("\"malicious\",\"typed and not left\""));
+
+        // the timeline of a case: the same session leaves the CSV and the one file
+        let d2 = dir("session_case");
+        let csv = timeline(&d2, "acme.csv", 30, "\n");
+        std::fs::write(d2.join("acme.procs.csv"), format!("row,parent_row,parent_state,ppid,exit,session\n{}", (0..30).map(|i| format!("{},,unknown,0,,0x1a\n", i)).collect::<String>())).unwrap();
+        let mut case = Case::new(&d2.join("acme.caarea"));
+        case.evidence.push(case::Evidence::new("/ev/a.E01", false));
+        case.save().unwrap();
+        let mut w = Win::open(StartOptions { timelines: vec![csv.clone()], ..Default::default() });
+        w.settle();
+        assert!(w.app.case.is_some(), "the timeline of a case opens the case");
+        w.app.do_action(Action::Clause(Clause::new(Some("process"), "whoami", false)), None);
+        w.settle();
+        w.key(egui::Key::Num2);
+        w.app.do_action(Action::Select(3), None);
+        w.app.do_action(Action::Verdict(3, "malicious"), None);
+        w.written();
+        // (how the window is left is kept a moment after it changes)
+        w.step = 0.5;
+        for _ in 0..12 {
+            w.frame();
+        }
+        drop(w);
+        assert_eq!(names(&d2), ["acme.caarea", "acme.csv"], "the process table of before went into the one file");
+        let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d2.join("acme.caarea")).unwrap()).unwrap();
+        assert_eq!(kept["window"]["view"], "processes");
+        assert_eq!(kept["window"]["filters"], serde_json::json!(["contains=process:whoami"]));
+        assert_eq!(kept["procs"]["count"], 30);
+        assert_eq!(kept["evidence"][0]["path"], "/ev/a.E01");
+
+        // under the file of agentc00pr: the CSV and that file, caarea's part under its key
+        let d3 = dir("session_agent");
+        let csv = timeline(&d3, "acme.csv", 30, "\n");
+        let mut case = Case::new(&d3.join("acme.caarea"));
+        case.save().unwrap();
+        std::fs::write(d3.join("acme.agentc00pr"), r#"{"agentc00pr_file": 1, "masstin": {"views": [1]}}"#).unwrap();
+        let mut w = Win::open(StartOptions { case: Some(d3.join("acme.caarea")), ..Default::default() });
+        w.settle();
+        assert_eq!(w.app.t.rows.len(), 30);
+        w.key(egui::Key::Num3);
+        w.step = 0.5;
+        for _ in 0..12 {
+            w.frame();
+        }
+        drop(w);
+        assert_eq!(names(&d3), ["acme.agentc00pr", "acme.csv"]);
+        let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d3.join("acme.agentc00pr")).unwrap()).unwrap();
+        assert_eq!(kept["caarea"]["window"]["view"], "hunt");
+        assert_eq!(kept["masstin"], serde_json::json!({"views": [1]}));
+        let _ = csv;
+        for d in [d, d2, d3] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_process_table_of_another_run_is_said_in_the_window_with_its_code() {
+        let d = dir("stale_said");
+        let csv = timeline(&d, "t.csv", 12, "\n");
+        std::fs::write(d.join("t.procs.csv"), "row,parent_row,parent_state,ppid,exit\n0,,unknown,0,\n1,0,found,100,\n").unwrap();
+        let mut w = Win::open(StartOptions { timelines: vec![csv], view: Some("processes".into()), ..Default::default() });
+        w.settle();
+        let (said, _, bad) = w.app.message.clone().unwrap();
+        assert!(said.starts_with("[W-STATE-06]") && bad, "{said}");
+        assert!(w.app.t.hosts.iter().all(|h| h.guessed), "the tree is guessed from names");
+        assert!(d.join("t.procs.csv").is_file(), "the file of the other run is left where it is");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

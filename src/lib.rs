@@ -390,6 +390,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 fire: matches.get_flag("ui_fire"),
                 rule: matches.get_one::<String>("ui_rule").cloned(),
                 still: matches.get_flag("ui_still"),
+                motion: matches.get_flag("ui_motion"),
+                on_cpu: false,
+                shot_size: match matches.get_one::<String>("ui_shot_size") {
+                    Some(text) => Some(ui::shot_size(text)?),
+                    None => None,
+                },
                 sources: matches.get_flag("ui_sources"),
                 renderer: matches.get_one::<String>("ui_renderer").cloned(),
                 shot: matches.get_one::<String>("ui_shot").map(std::path::PathBuf::from),

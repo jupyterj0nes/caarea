@@ -164,7 +164,7 @@ impl Run {
     }
 
     /// Starts a program and reads what it says, line by line.
-    fn start_exe(exe: &std::path::Path, args: &[String], wake: impl Fn() + Send + Clone + 'static) -> Result<Run, String> {
+    pub(super) fn start_exe(exe: &std::path::Path, args: &[String], wake: impl Fn() + Send + Clone + 'static) -> Result<Run, String> {
         let mut cmd = Command::new(exe);
         cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // the window and, over remote desktop, the session that carries it need a core of

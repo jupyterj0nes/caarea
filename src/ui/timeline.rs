@@ -844,7 +844,7 @@ fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     if ground.contains_pointer() {
         scroll.by(-ui.input(|i| i.smooth_scroll_delta.y), total, height);
     }
-    if !ui.ctx().egui_wants_keyboard_input() {
+    if app.keys_free(ui.ctx()) {
         let page = (height - ROW_H).max(ROW_H);
         for (key, pixels) in [(egui::Key::PageDown, page), (egui::Key::PageUp, -page), (egui::Key::End, f32::INFINITY), (egui::Key::Home, f32::NEG_INFINITY)] {
             if ui.input(|i| i.key_pressed(key)) {
