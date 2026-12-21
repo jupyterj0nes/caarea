@@ -397,6 +397,9 @@ pub struct App {
     closed: bool,
     start: StartOptions,
     window_saved_at: f64,
+    /// The parts of the case this caarea does not read (`W-STATE-11`), to be said once the
+    /// timeline is in.
+    unread_said: Option<String>,
     message: Option<(String, f64, bool)>,
     shot: Option<PathBuf>,
     shot_after: f64,
@@ -498,6 +501,7 @@ impl App {
             closed: false,
             start: start.clone(),
             window_saved_at: 0.0,
+            unread_said: None,
             message: None,
             shot: start.shot.clone(),
             shot_after: start.shot_after.unwrap_or(2.0),
@@ -736,11 +740,22 @@ impl App {
                 self.loading = None;
                 self.load_wait.clear();
                 let name = c.name.clone();
+                // the parts of it this caarea does not read: said once, here and on the console
+                let unread = c.unread();
                 self.case = Some(c);
+                if !unread.is_empty() {
+                    for line in &unread {
+                        eprintln!("{line}");
+                    }
+                    self.unread_said = Some(if unread.len() == 1 { unread[0].clone() } else { format!("{} ({} more part(s) the same way: `caarea --state` lists them)", unread[0], unread.len() - 1) });
+                }
                 if timeline.is_file() {
                     self.load(vec![timeline], "Reading the case", false);
                 } else {
-                    self.say(format!("case {} opened: its evidence has not been read yet", name), false);
+                    match self.unread_said.take() {
+                        Some(unread) => self.say(format!("case {} opened: its evidence has not been read yet; {}", name, unread), true),
+                        None => self.say(format!("case {} opened: its evidence has not been read yet", name), false),
+                    }
                     self.setup_open = true;
                 }
             }
@@ -851,7 +866,8 @@ impl App {
         let Some(Loaded { mut t, mut errors, carried }) = l.got.take() else { return };
         let rows = t.rows.len();
         // what the reading says that is no error: a process table not used, a file of before taken in
-        let notes = std::mem::take(&mut t.notes);
+        let mut notes = std::mem::take(&mut t.notes);
+        notes.extend(self.unread_said.take());
         let mut said = false;
         if l.add {
             // the rows shown stay what they are until the new ones are asked about
@@ -869,6 +885,11 @@ impl App {
                 self.run_marks.clear();
             }
             self.t = Arc::new(t);
+            // no process table, and none can be made from the CSV: said on the console
+            // with the commands; the Processes view says it where the tree is drawn
+            if let Some(how) = &self.t.how_to_table {
+                eprintln!("{how}");
+            }
             if let Some(c) = carried {
                 // the marks are on their rows; their files do not have them yet
                 self.changed.extend(c.changed.iter().copied());
@@ -1562,12 +1583,10 @@ impl App {
         }
         self.window_saved_at = self.time;
         let host = self.host.and_then(|h| self.t.hosts.get(h)).map(|h| h.name.clone());
-        let now = serde_json::json!({
-            "view": self.view.word(),
-            "host": host,
-            "filters": self.clauses.iter().map(|c| c.spec()).collect::<Vec<_>>(),
-        });
+        let filters: Vec<String> = self.clauses.iter().map(|c| c.spec()).collect();
         if let Some(c) = self.case.as_mut() {
+            // over what the file has there: a key or a part this caarea does not read stays as found
+            let now = case::window_kept(c.other.get("window"), self.view.word(), host.as_deref(), &filters);
             if c.other.get("window") != Some(&now) && c.is_kept() {
                 c.other.insert("window".to_string(), now);
                 let _ = c.save_soon();
@@ -3119,6 +3138,10 @@ pub fn renderer_asked(option: Option<&str>, env: Option<&str>) -> String {
 /// again drawn by the CPU; this process waits for it and ends with its exit code.
 pub fn run(start: StartOptions) -> Result<(), String> {
     let shot = start.shot.is_some();
+    // a picture only looks: nothing kept is written, no file of before is taken in or removed
+    if shot {
+        crate::state::only_look();
+    }
     let asked = renderer_asked(start.renderer.as_deref(), std::env::var(RENDERER_ENV).ok().as_deref());
     let software = |why: &str, start: StartOptions| {
         let ctx = egui::Context::default();
@@ -4625,6 +4648,64 @@ mod tests {
             eprintln!("MEASURE kept: {}", csv.display());
             return;
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_session_on_a_case_with_parts_this_caarea_does_not_read_says_them_once_and_leaves_them_as_found() {
+        let d = dir("unread_session");
+        let csv = timeline(&d, "acme.csv", 30, "\n");
+        let later = serde_json::json!({
+            "caarea_case": 1, "name": "acme", "created": "2026-11-01T00:00:00Z", "timeline": "acme.csv",
+            "settings": {"modules": "cloud", "threads": "many", "hunt": true, "pace": 2},
+            "evidence": [{"path": "/ev/a.E01", "is_dir": "no", "status": "read"}],
+            "last_run": null,
+            "window": {"view": "galaxy", "host": "DC", "filters": ["contains=process:whoami", 7, "glob=*.exe"], "pinned": true}
+        });
+        let file = d.join("acme.caarea");
+        std::fs::write(&file, serde_json::to_string_pretty(&later).unwrap()).unwrap();
+        let mut w = Win::open(StartOptions { timelines: vec![csv.clone()], ..Default::default() });
+        w.settle();
+        // the case opens, with what it does read: the host and the filter kept; the view it
+        // has no name for opens as the timeline
+        assert!(w.app.case.is_some(), "one value of another type does not keep the case from opening");
+        assert_eq!(w.app.view, View::Timeline);
+        assert_eq!(w.app.clauses.iter().map(|c| c.spec()).collect::<Vec<_>>(), ["contains=process:whoami"]);
+        assert_eq!(w.app.host.map(|h| w.app.t.hosts[h].name.clone()).as_deref(), Some("DC"));
+        assert_eq!((w.app.settings.modules.as_str(), w.app.settings.threads, w.app.settings.hunt), ("all", 0, true));
+        let (said, _, bad) = w.app.message.clone().expect("the parts not read are said");
+        assert!(bad && said.starts_with("[W-STATE-11]") && said.contains("5 more part(s)") && said.contains("caarea --state"), "{said}");
+        assert!(w.app.unread_said.is_none(), "said once");
+        // a session: another view, another filter, a mark; the window is left and closed
+        w.app.do_action(Action::Clause(Clause::new(Some("command"), "/all", false)), None);
+        w.settle();
+        w.key(egui::Key::Num2);
+        w.app.do_action(Action::Select(3), None);
+        w.app.do_action(Action::Verdict(3, "malicious"), None);
+        w.written();
+        w.step = 0.5;
+        for _ in 0..12 {
+            w.frame();
+        }
+        drop(w);
+        crate::state::flush();
+        let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        // what this caarea reads is written; what it does not is as it was found
+        let mut want = later.clone();
+        want["window"] = serde_json::json!({"view": "galaxy", "host": "DC", "filters": ["contains=process:whoami", "contains=command:/all", 7, "glob=*.exe"], "pinned": true});
+        assert_eq!(kept["window"], want["window"], "the view of a later caarea is not replaced by this window's, its filters stay, so does the key this one does not know");
+        for k in ["modules", "threads", "hunt", "pace"] {
+            assert_eq!(kept["settings"][k], later["settings"][k], "{k}: \"modules\": \"cloud\" and \"threads\": \"many\" are never replaced by the defaults");
+        }
+        for k in ["caarea_case", "name", "created", "timeline", "evidence", "last_run"] {
+            assert_eq!(kept[k], later[k], "{k}");
+        }
+        let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        assert_eq!(left, ["acme.caarea", "acme.csv"]);
+        // opened again: the same parts, as they were
+        let again = Case::load(&file).unwrap();
+        assert_eq!(again.unread().len(), 6);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

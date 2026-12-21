@@ -189,6 +189,55 @@ pub struct Case {
     /// The snapshot of the writer thread last taken in (its address), so that it is taken
     /// in once.
     seen: usize,
+    /// The parts of the file this caarea does not read (`state::unread`: a value of
+    /// another type, a word a later caarea added), each with where it goes back: the field
+    /// they would fill has its default, and every writing puts them back as found.
+    aside: Vec<(Aside, Value)>,
+    /// The same parts, for a message (`W-STATE-11`), those of `window` and `agentc00pr` too.
+    unread: Vec<state::Unread>,
+}
+
+/// Where a part that was not read goes back when the case is written.
+#[derive(Debug, Clone, PartialEq)]
+enum Aside {
+    /// a key of the object
+    Top(String),
+    /// a key of `settings`
+    Setting(String),
+    /// a key of the piece of evidence with this path
+    Evidence(String, String),
+}
+
+/// How the window was left, to be written under `window`, over what the file had there
+/// (`was`): the view, the host and the filters of this window, with every key of `was`
+/// that caarea does not know kept, and every part of `was` that this caarea does not read
+/// (a view it has no name for, a filter it cannot parse) kept as found, never replaced by
+/// what this window shows.
+pub fn window_kept(was: Option<&Value>, view: &str, host: Option<&str>, filters: &[String]) -> Value {
+    let mut out = match was {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        // not an object: not read, and left as found
+        Some(other) => return other.clone(),
+    };
+    if out.get("view").is_none_or(|v| v.as_str().is_some_and(|w| state::VIEWS.contains(&w))) {
+        out.insert("view".into(), json!(view));
+    }
+    if out.get("host").is_none_or(|v| v.is_null() || v.is_string()) {
+        out.insert("host".into(), json!(host));
+    }
+    match out.get("filters") {
+        Some(Value::Array(had)) => {
+            // the ones not read stay, after the ones of this window
+            let aside: Vec<Value> = had.iter().filter(|f| !f.as_str().is_some_and(state::filter_reads)).cloned().collect();
+            out.insert("filters".into(), Value::Array(filters.iter().map(|f| json!(f)).chain(aside).collect()));
+        }
+        Some(_) => {}
+        None => {
+            out.insert("filters".into(), json!(filters));
+        }
+    }
+    Value::Object(out)
 }
 
 /// What to write when the file may have changed since it was read: of each key, ours when
@@ -278,7 +327,14 @@ impl Case {
             home: None,
             place: None,
             seen: 0,
+            aside: Vec::new(),
+            unread: Vec::new(),
         }
+    }
+
+    /// The parts of the file this caarea does not read, each as its warning (`W-STATE-11`).
+    pub fn unread(&self) -> Vec<String> {
+        self.unread.iter().map(|u| u.said()).collect()
     }
 
     /// Where the case is kept, for a message: its file, or the file of the agentc00pr case
@@ -351,6 +407,38 @@ impl Case {
 
     /// Takes what a case file holds: what caarea knows into its fields, the rest kept beside.
     fn take(&mut self, map: &Map<String, Value>) {
+        // read part by part: a part that does not read is set aside alone, with where it
+        // goes back, and the rest is read without it (its field has its default)
+        self.unread = state::unread(map);
+        self.aside.clear();
+        let mut clean = map.clone();
+        for u in &self.unread {
+            use state::Step::{Item, Key};
+            match u.at.as_slice() {
+                [Key(k)] if OWN_KEYS.contains(&k.as_str()) => {
+                    clean.remove(k);
+                    self.aside.push((Aside::Top(k.clone()), u.value.clone()));
+                }
+                [Key(s), Key(k)] if s == "settings" => {
+                    if let Some(settings) = clean.get_mut("settings").and_then(|x| x.as_object_mut()) {
+                        settings.remove(k);
+                    }
+                    self.aside.push((Aside::Setting(k.clone()), u.value.clone()));
+                }
+                [Key(e), Item(i), Key(k)] if e == "evidence" => {
+                    let path = map.get("evidence").and_then(|x| x.get(*i)).and_then(|x| x.get("path")).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                    if let Some(entry) = clean.get_mut("evidence").and_then(|x| x.get_mut(*i)).and_then(|x| x.as_object_mut()) {
+                        entry.remove(k);
+                    }
+                    self.aside.push((Aside::Evidence(path, k.clone()), u.value.clone()));
+                }
+                // (`window`, `agentc00pr` and the tables are not fields of the case: they
+                // are held as found, and whoever writes them keeps what is not read)
+                _ => {}
+            }
+        }
+        // (the keys set aside are not "other" keys either: they go back from `aside`)
+        let map = &clean;
         let s = |k: &str| map.get(k).and_then(|x| x.as_str()).map(|x| x.to_string());
         if let Some(n) = s("name") {
             self.name = n;
@@ -398,6 +486,25 @@ impl Case {
         for (k, v) in &self.other {
             if !OWN_KEYS.contains(&k.as_str()) {
                 m.insert(k.clone(), v.clone());
+            }
+        }
+        // what was not read goes back as it was found, never the default in its place
+        for (at, v) in &self.aside {
+            match at {
+                Aside::Top(k) => {
+                    m.insert(k.clone(), v.clone());
+                }
+                Aside::Setting(k) => {
+                    if let Some(settings) = m.get_mut("settings").and_then(|x| x.as_object_mut()) {
+                        settings.insert(k.clone(), v.clone());
+                    }
+                }
+                Aside::Evidence(path, k) => {
+                    let entry = m.get_mut("evidence").and_then(|x| x.as_array_mut()).and_then(|list| list.iter_mut().find(|e| e.get("path").and_then(|p| p.as_str()) == Some(path.as_str())));
+                    if let Some(entry) = entry.and_then(|e| e.as_object_mut()) {
+                        entry.insert(k.clone(), v.clone());
+                    }
+                }
             }
         }
         Value::Object(m)
@@ -969,5 +1076,123 @@ mod tests {
         assert!(state::problems().iter().all(|p| !p.contains(&d.display().to_string())), "nothing went wrong here");
         assert_eq!(names(&tool), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_part_that_is_not_read_is_set_aside_alone_and_written_back_as_found() {
+        let d = dir("unread");
+        let file = d.join("acme.caarea");
+        // what a later caarea could write: values of another type, words this one does not know
+        let later = json!({
+            "caarea_case": 1, "name": 7, "created": "2026-11-01T00:00:00Z", "timeline": "acme.csv",
+            "settings": {"carve": "deep", "hunt": false, "modules": "cloud", "threads": "many", "tz": "Europe/Madrid", "pace": 2},
+            "evidence": [
+                {"path": "/ev/a.E01", "is_dir": "no", "status": 4, "sha256": "abc"},
+                {"path": "/ev/triage", "is_dir": true, "status": "read"},
+                {"id": 9}
+            ],
+            "last_run": {"rows": 5},
+            "window": {"view": "galaxy", "host": "WS01", "filters": ["contains=process:x", 7], "pinned": true},
+            "later_key": [1, {"x": 2}]
+        });
+        std::fs::write(&file, serde_json::to_string_pretty(&later).unwrap()).unwrap();
+        let mut c = Case::load(&file).expect("one value of another type does not make the case unread");
+        // the rest is read as usual; the parts not read have their defaults
+        assert_eq!((c.created.as_str(), c.timeline.as_str(), c.name.as_str()), ("2026-11-01T00:00:00Z", "acme.csv", "acme"));
+        assert_eq!((c.settings.hunt, c.settings.tz.as_str()), (false, "Europe/Madrid"), "what reads is read");
+        assert_eq!((c.settings.carve, c.settings.modules.as_str(), c.settings.threads), (false, "all", 0), "what does not has its default");
+        assert_eq!(c.settings.other["pace"], 2);
+        assert_eq!(c.evidence.len(), 2);
+        assert_eq!((c.evidence[0].is_dir, c.evidence[0].status.as_str(), c.evidence[1].is_dir, c.evidence[1].status.as_str()), (false, "new", true, "read"));
+        assert!(!c.settings.flags().iter().any(|f| f == "cloud"), "a word this caarea does not know is never handed to a run: {:?}", c.settings.flags());
+        let said = c.unread();
+        assert_eq!(said.len(), 8, "{:?}", said);
+        for part in ["`name` holds 7", "`settings.carve` holds \"deep\"", "`settings.modules` holds \"cloud\"", "`settings.threads` holds \"many\"", "`evidence[0].is_dir` holds \"no\"", "`evidence[0].status` holds 4", "`window.view` holds \"galaxy\"", "`window.filters[1]` holds 7"] {
+            assert!(said.iter().any(|l| l.starts_with("[W-STATE-11]") && l.contains(part)), "{part}: {:?}", said);
+        }
+        // written with nothing changed: every value found is as found (the settings the file
+        // did not have are written with their defaults, as always)
+        let same = |back: &Value, want: &Value| {
+            for (k, v) in want.as_object().unwrap() {
+                if k == "settings" {
+                    for (sk, sv) in v.as_object().unwrap() {
+                        assert_eq!(&back["settings"][sk], sv, "settings.{sk}");
+                    }
+                } else {
+                    assert_eq!(&back[k], v, "{k}");
+                }
+            }
+            assert_eq!(back.as_object().unwrap().len(), want.as_object().unwrap().len(), "{back}");
+        };
+        same(&c.json(), &later);
+        c.save().unwrap();
+        same(&on_disk(&file), &later);
+        // the window changes what it does read, and saves: the parts not read are as found
+        c.settings.hunt = true;
+        c.settings.tz = "UTC".into();
+        c.evidence[1].status = "new".into();
+        c.evidence.insert(0, Evidence::new("/ev/first.vmdk", false));
+        c.other.insert("window".into(), window_kept(c.other.get("window"), "hunt", Some("SRV01"), &["contains=command:-enc".to_string()]));
+        c.save().unwrap();
+        let back = on_disk(&file);
+        let mut want = later.clone();
+        want["settings"]["hunt"] = json!(true);
+        want["settings"]["tz"] = json!("UTC");
+        want["evidence"] = json!([{"path": "/ev/first.vmdk", "is_dir": false, "status": "new"}, {"path": "/ev/a.E01", "is_dir": "no", "status": 4, "sha256": "abc"}, {"id": 9}, {"path": "/ev/triage", "is_dir": true, "status": "new"}]);
+        want["window"] = json!({"view": "galaxy", "host": "SRV01", "filters": ["contains=command:-enc", 7], "pinned": true});
+        for k in ["carve", "hunt", "modules", "threads", "tz", "pace"] {
+            assert_eq!(back["settings"][k], want["settings"][k], "{k}: \"carve\": \"deep\", \"modules\": \"cloud\" and \"threads\": \"many\" are as found, never the defaults");
+        }
+        assert_eq!(back["name"], 7);
+        assert_eq!(back["window"], want["window"], "the view this caarea has no name for stays, with the filter it cannot read and the key it does not know");
+        let ev = back["evidence"].as_array().unwrap();
+        assert!(ev.contains(&json!({"path": "/ev/a.E01", "is_dir": "no", "status": 4, "sha256": "abc"})), "a piece of evidence keeps its parts wherever it is in the list now: {back}");
+        assert!(ev.contains(&json!({"id": 9})) && ev.contains(&json!({"path": "/ev/first.vmdk", "is_dir": false, "status": "new"})) && ev.contains(&json!({"path": "/ev/triage", "is_dir": true, "status": "new"})), "{back}");
+        assert_eq!((back["later_key"].clone(), back["last_run"].clone()), (later["later_key"].clone(), later["last_run"].clone()));
+        // a change made here to the very part that was not read is not kept
+        c.settings.threads = 8;
+        c.name = "renamed".into();
+        c.save().unwrap();
+        let back = on_disk(&file);
+        assert_eq!((back["settings"]["threads"].clone(), back["name"].clone()), (json!("many"), json!(7)));
+        // opened again: the same parts, the same warnings
+        let again = Case::load(&file).unwrap();
+        assert_eq!(again.unread().len(), 8);
+        assert_eq!(again.json(), back);
+        // a whole key of another type: the settings as a text, the evidence as a number
+        let odd = json!({"caarea_case": 1, "name": "acme", "timeline": "acme.csv", "settings": "fast", "evidence": 3, "window": [1], "agentc00pr": "x"});
+        std::fs::write(&file, odd.to_string()).unwrap();
+        let mut c = Case::load(&file).unwrap();
+        assert_eq!((c.settings.clone(), c.evidence.len()), (Settings::default(), 0));
+        assert_eq!(c.unread().len(), 4, "{:?}", c.unread());
+        c.other.insert("window".into(), window_kept(c.other.get("window"), "hunt", None, &[]));
+        c.created = "2026-12-01T00:00:00Z".into();
+        c.save().unwrap();
+        let back = on_disk(&file);
+        assert_eq!((back["settings"].clone(), back["evidence"].clone(), back["window"].clone(), back["agentc00pr"].clone()), (json!("fast"), json!(3), json!([1]), json!("x")));
+        assert_eq!(back["created"], "2026-12-01T00:00:00Z");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn how_the_window_was_left_is_written_over_what_was_there() {
+        let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert_eq!(window_kept(None, "timeline", None, &[]), json!({"view": "timeline", "host": null, "filters": []}));
+        assert_eq!(window_kept(Some(&Value::Null), "hunt", Some("WS01"), &f(&["contains=x"])), json!({"view": "hunt", "host": "WS01", "filters": ["contains=x"]}));
+        // what reads is replaced; a key caarea does not know stays
+        let was = json!({"view": "processes", "host": "SRV01", "filters": ["contains=process:a"], "pinned": true, "zoom": {"x": 2}});
+        assert_eq!(window_kept(Some(&was), "hunt", None, &f(&["not-contains=host:SRV01"])), json!({"view": "hunt", "host": null, "filters": ["not-contains=host:SRV01"], "pinned": true, "zoom": {"x": 2}}));
+        // what does not read stays as found
+        let was = json!({"view": 3, "host": ["a"], "filters": "all"});
+        assert_eq!(window_kept(Some(&was), "hunt", Some("WS01"), &f(&["contains=x"])), was);
+        let was = json!({"view": "Hunt", "filters": [{"glob": "*"}, "contains=process:a", "matches=^a", "contains="]});
+        assert_eq!(window_kept(Some(&was), "timeline", None, &f(&["contains=y"])), json!({"view": "Hunt", "host": null, "filters": ["contains=y", {"glob": "*"}, "matches=^a", "contains="]}));
+        // every filter this caarea writes is one it reads, and the check of what reads is the one of the window
+        for spec in ["contains=process:whoami", "not-contains=host:SRV01", "contains=free text", "contains=command: -enc ", "glob=*.exe", "contains=", "matches", "", "contains =x", "not-contains=   "] {
+            assert_eq!(state::filter_reads(spec), super::super::data::Clause::parse(spec).is_ok(), "`{spec}`");
+        }
+        for view in state::VIEWS {
+            assert_eq!(super::super::View::of(Some(view)).word(), view);
+        }
     }
 }

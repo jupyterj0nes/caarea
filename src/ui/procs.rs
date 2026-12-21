@@ -393,7 +393,11 @@ fn starts_panel(app: &mut App, ui: &mut egui::Ui, host_ix: usize, actions: &mut 
         let host = &t.hosts[host_ix];
         let rows = &t.rows;
         if host.guessed {
-            ui.colored_label(theme::BROOM, "Tree guessed from names: this timeline has no process table (run caarea with --process-tree).");
+            // why, and the commands that give the table: it cannot be worked out from the CSV
+            let said = ui.colored_label(theme::BROOM, format!("[{}] Tree guessed from names: no process table is kept for this timeline, and the CSV cannot give one (it has no creator PID and no logon session). Point here for the commands that do.", crate::state::W_NO_TABLE));
+            if let Some(how) = &t.how_to_table {
+                said.on_hover_text(how.as_str());
+            }
         }
         ui.add_space(2.0);
         let sessions_said = if host.sessions.is_empty() { "Sessions".to_string() } else { format!("Sessions \u{b7} {}", host.sessions.len()) };

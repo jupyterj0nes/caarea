@@ -55,6 +55,8 @@ cargo build --release          # binary in target/release/caarea[.exe]
 
 Add `--hunt` to any of them. Add `-m evtx`, `-m registry`, `-m windows` or `-m linux` to run one parser family only, `--overwrite` to replace an existing CSV. Every flag: [command reference](docs/cli.md).
 
+What caarea remembers of a timeline (the process table, the findings, the case of the window) is in one file next to it, `WS01.caarea`, or in the `case.agentc00pr` of an agentc00pr case. `caarea --state WS01.csv` says where and what; `caarea --state WS01.csv --state-adopt old/WS01.procs.csv old/WS01.caarea` takes in the files an older caarea left in another folder or under another name, without changing them (`--state-json` for a program). [What is kept of a timeline](docs/cli.md#what-is-kept-of-a-timeline-one-file).
+
 ## What comes out
 
 One RFC 4180 CSV with nineteen columns: fourteen that describe the event and the analysis tail that [masstin](https://github.com/jupyterj0nes/masstin), faramir and allymacb close their timelines with (`hunt, hunt_score, hunt_why, verdict, notes`). The fourteen sit in the verticals of masstin's timeline, each under the masstin column closest in meaning (time, host, event type, id, how the row was obtained, who it ran as, the image, its parent, who ran it, the process id, the command line, the file it was read from; two `reserved_` columns where masstin's domains have no execution equivalent), so the four timelines of one case read side by side and a case tool maps each header once. Timestamps are UTC with a fixed width, so sorting the text sorts the time. Open it in Timeline Explorer or Excel.

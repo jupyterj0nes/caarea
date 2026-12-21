@@ -1,3 +1,4 @@
+pub mod adopt;
 pub mod carve;
 pub mod casefile;
 mod cli;
@@ -371,6 +372,29 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             println!("{} writings made, {} waits that ended busy", times, busy);
+            return Ok(());
+        }
+        if let Some(files) = matches.get_many::<String>("state_adopt") {
+            // files an older caarea left, taken into what is kept for this timeline
+            use std::io::Write;
+            let files: Vec<String> = files.cloned().collect();
+            let as_json = matches.get_flag("state_json");
+            let report = adopt::adopt(Path::new(csv), &files)?;
+            if as_json {
+                // the standard output holds the object and nothing else
+                for line in report.lines() {
+                    eprintln!("{}", line);
+                }
+                println!("{}", serde_json::to_string_pretty(&report.json())?);
+            } else {
+                for line in report.lines() {
+                    println!("{}", line);
+                }
+            }
+            if report.error.is_some() {
+                let _ = std::io::stdout().flush();
+                std::process::exit(adopt::EXIT_NOT_WRITTEN);
+            }
             return Ok(());
         }
         return state_command(Path::new(csv), matches.get_one::<String>("state_part").map(|s| s.as_str()), matches.get_one::<String>("state_output").map(|s| s.as_str()), matches.get_flag("overwrite"));

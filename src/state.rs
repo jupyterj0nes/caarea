@@ -133,6 +133,27 @@ pub const W_TABLE: &str = "W-STATE-08";
 /// The case was written by a later caarea, in a format this one does not read.
 pub const E_LATER: &str = "E-STATE-09";
 
+/// A part of what is kept holds a value this caarea does not read (a value of another type,
+/// a word of an enumeration a later caarea added): that part alone is left aside, kept in
+/// the file as found, and written back as found.
+pub const W_UNREAD: &str = "W-STATE-11";
+/// `--state-adopt`: the timeline already keeps that key or that table: it is never written over.
+pub const W_ADOPT_KEPT: &str = "W-STATE-12";
+/// `--state-adopt`: a file with nothing in it to take.
+pub const W_ADOPT_EMPTY: &str = "W-STATE-13";
+/// `--state-adopt`: a file that is not one caarea keeps things in.
+pub const W_ADOPT_NOT_MINE: &str = "W-STATE-14";
+/// `--state-adopt`: the timeline named is not there, or is not a caarea timeline.
+pub const E_NO_TIMELINE: &str = "E-STATE-15";
+/// No table is kept for the timeline (or the one kept is of another content), and it cannot
+/// be worked out from the timeline alone: the message says the command that writes it.
+pub const W_NO_TABLE: &str = "W-STATE-16";
+
+/// The code a message starts with (`[E-STATE-02] ...`), when it is one of this module's.
+pub fn code_in(message: &str) -> Option<&'static str> {
+    [E_CORRUPT, E_WRITE, E_ADOPT, E_BUSY, E_PART, W_STALE, E_OTHER, W_TABLE, E_LATER, W_NOLOCK, W_UNREAD, W_ADOPT_KEPT, W_ADOPT_EMPTY, W_ADOPT_NOT_MINE, E_NO_TIMELINE, W_NO_TABLE].into_iter().find(|c| message.contains(&format!("[{}]", c)))
+}
+
 /// How a table is packed in its record: its CSV text, deflated, in base64.
 pub const PACKING: &str = "csv.deflate.base64";
 
@@ -238,6 +259,20 @@ pub fn read_at(home: &Home) -> std::io::Result<Option<Map<String, Value>>> {
     }
 }
 
+static LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For a run that only looks (a picture of the window, `--ui-shot`): from now on this
+/// process writes nothing of what is kept and removes no file of before. A file of before
+/// is read where it is; a change asked for is dropped without an error.
+pub fn only_look() {
+    LOOKING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether [`only_look`] was asked.
+pub fn looking() -> bool {
+    LOOKING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Change caarea's object in its own file at `path` and write it (see [`update_at`]).
 pub fn update_object(path: &Path, change: &dyn Fn(&mut Map<String, Value>)) -> std::io::Result<()> {
     update_at(&Home::own(path), change)
@@ -252,6 +287,9 @@ pub fn update_object(path: &Path, change: &dyn Fn(&mut Map<String, Value>)) -> s
 /// `E-STATE-04`.
 pub fn update_at(home: &Home, change: &dyn Fn(&mut Map<String, Value>)) -> std::io::Result<()> {
     let path = home.file.as_path();
+    if looking() {
+        return Ok(());
+    }
     if is_agent_file(path) && home.slot.is_none() {
         return Err(coded(E_WRITE, format!("{} is a file of agentc00pr's next to a timeline, a place caarea no longer writes: what it keeps goes to its own file, or to the {} of the case", path.display(), CASE_FILE)));
     }
@@ -301,6 +339,9 @@ fn no_lock(file: &Path) {
 /// come close together go into one writing, and [`flush`] writes what waits. What goes
 /// wrong is said by [`problems`]. For the window, which must not wait on the disk.
 pub fn later(home: &Home, change: impl Fn(&mut Map<String, Value>) + Send + 'static) {
+    if looking() {
+        return;
+    }
     let keeper = keepers().lock().unwrap_or_else(|e| e.into_inner()).get(home).cloned();
     let keeper = match keeper {
         Some(keeper) => keeper,
@@ -360,23 +401,100 @@ fn cached_tables(timeline: &Path) -> Map<String, Value> {
     TABLE_KEYS.iter().filter_map(|k| whole.remove(*k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v))).collect()
 }
 
-/// Writes the tables of a timeline into the cache of its case, whole; with none to keep
-/// the file is removed.
-fn cache_tables(timeline: &Path, tables: &Map<String, Value>) -> std::io::Result<()> {
+/// Changes the tables kept in the cache of a case for a timeline: `change` is given the
+/// tables as the cache has them now (`procs`, `hunt`; none when there is no cache) and
+/// leaves them as they are to be. It is made under a lock on the cache file itself, by the
+/// routine that writes the file of a case (`casefile::update`): two programs each adding a
+/// table at the same moment both find theirs there afterwards. `change` may be called more
+/// than once. With no table left the file is removed. A cache that does not read is made
+/// again: it holds only what a run can write again.
+pub(crate) fn cache_update(timeline: &Path, change: &dyn Fn(&mut Map<String, Value>)) -> std::io::Result<()> {
     let Some(path) = cache_path(timeline) else { return Ok(()) };
-    if tables.is_empty() {
-        return match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(coded(E_WRITE, format!("{} cannot be removed: {}", path.display(), e))),
-            _ => Ok(()),
-        };
+    if looking() {
+        return Ok(());
     }
-    let mut whole = Map::new();
-    whole.insert("cache_format".to_string(), Value::from(1));
-    whole.insert("tool".to_string(), Value::from(TOOL));
-    whole.insert("timeline".to_string(), Value::from(case_of(timeline).map(|(_, slot)| slot).unwrap_or_default()));
-    whole.extend(tables.clone());
-    let text = serde_json::to_string(&Value::Object(whole)).map_err(std::io::Error::other)?;
-    casefile::write_whole(&path, TOOL, &text).map_err(|e| coded(E_WRITE, format!("{} cannot be written: {}. The tables of the run are not kept: the window guesses the tree from names until a run writes them", path.display(), e)))
+    let cannot = |e: &dyn std::fmt::Display| coded(E_WRITE, format!("{} cannot be written: {}. The tables are not kept: the window guesses the tree from names until they are written", path.display(), e));
+    let slot = case_of(timeline).map(|(_, slot)| slot).unwrap_or_default();
+    let tables_of = |whole: &Map<String, Value>| -> Map<String, Value> { TABLE_KEYS.iter().filter_map(|k| whole.get(*k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone()))).collect() };
+    let with_tables = |whole: &mut Map<String, Value>, tables: Map<String, Value>| {
+        for k in TABLE_KEYS {
+            whole.remove(k);
+        }
+        if tables.is_empty() {
+            // (what is left names the cache and nothing else: no file is kept for it)
+            whole.clear();
+            return;
+        }
+        // the three keys that say what the file is first, then the tables, then what else was there
+        let rest = std::mem::take(whole);
+        whole.insert("cache_format".to_string(), Value::from(1));
+        whole.insert("tool".to_string(), Value::from(TOOL));
+        whole.insert("timeline".to_string(), Value::from(slot.clone()));
+        whole.extend(tables);
+        for (k, v) in rest {
+            whole.entry(k).or_insert(v);
+        }
+    };
+    // nothing to change: nothing is made, not even the folders
+    let before = cached_tables(timeline);
+    let mut after = before.clone();
+    change(&mut after);
+    if after == before {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.is_dir()) {
+        std::fs::create_dir_all(dir).map_err(|e| cannot(&e))?;
+    }
+    let done = casefile::update(&path, None, TOOL, &|whole| {
+        let mut tables = tables_of(whole);
+        change(&mut tables);
+        with_tables(whole, tables);
+    });
+    match done {
+        Ok(_) => {}
+        // a cache that does not read holds nothing worth keeping: written anew
+        Err(casefile::Error::Corrupt(_)) => {
+            let mut whole = Map::new();
+            let mut tables = Map::new();
+            change(&mut tables);
+            with_tables(&mut whole, tables);
+            if whole.is_empty() {
+                std::fs::remove_file(&path).map_err(|e| cannot(&e))?;
+            } else {
+                let text = serde_json::to_string(&Value::Object(whole)).map_err(std::io::Error::other)?;
+                casefile::write_whole(&path, TOOL, &text).map_err(|e| cannot(&e))?;
+            }
+        }
+        Err(casefile::Error::Busy(p)) => return Err(said(casefile::Error::Busy(p))),
+        Err(e) => return Err(cannot(&e)),
+    }
+    // left with no table: the file goes
+    if std::fs::read_to_string(&path).ok().and_then(|t| parse(&t)).is_some_and(|whole| whole.is_empty()) {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(coded(E_WRITE, format!("{} cannot be removed: {}", path.display(), e))),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Writes into the cache of a case what changed between two sets of tables of a timeline:
+/// each table that is not what it was is put (or taken out), the others are left as the
+/// cache has them by then.
+fn cache_tables(timeline: &Path, before: &Map<String, Value>, after: &Map<String, Value>) -> std::io::Result<()> {
+    cache_update(timeline, &|tables| {
+        for k in TABLE_KEYS {
+            match (before.get(k), after.get(k)) {
+                (b, a) if a == b => {}
+                (_, Some(v)) => {
+                    tables.insert(k.to_string(), v.clone());
+                }
+                (_, None) => {
+                    tables.remove(k);
+                }
+            }
+        }
+    })
 }
 
 /// Tables found in caarea's object of the file of a case (a `BASE.caarea` of before taken
@@ -386,13 +504,13 @@ fn tables_out_of_the_case_file(timeline: &Path, home: &Home) -> std::io::Result<
     if !TABLE_KEYS.iter().any(|k| object.contains_key(*k)) {
         return Ok(());
     }
-    let mut tables = cached_tables(timeline);
-    for k in TABLE_KEYS {
-        if let Some(v) = object.get(k).filter(|v| !v.is_null()) {
-            tables.entry(k.to_string()).or_insert_with(|| v.clone());
+    cache_update(timeline, &|tables| {
+        for k in TABLE_KEYS {
+            if let Some(v) = object.get(k).filter(|v| !v.is_null()) {
+                tables.entry(k.to_string()).or_insert_with(|| v.clone());
+            }
         }
-    }
-    cache_tables(timeline, &tables)?;
+    })?;
     update_at(home, &|m| {
         for k in TABLE_KEYS {
             m.remove(k);
@@ -469,6 +587,9 @@ pub fn home_of(timeline: &Path) -> Home {
 /// A failure (`E-STATE-03`, or the code of what stopped it) leaves the files as they were.
 /// `E-STATE-07` when the name is taken by a timeline that has no other name to go to.
 pub fn settle(timeline: &Path) -> std::io::Result<Home> {
+    if looking() {
+        return Ok(home_of(timeline));
+    }
     if let Some(home) = case_home(timeline) {
         if read_at(&home)?.is_none() {
             if let Some(from) = old_holding(timeline) {
@@ -600,7 +721,7 @@ pub fn change(timeline: &Path, with: &dyn Fn(&mut Map<String, Value>)) -> std::i
     })?;
     let after = after.into_inner();
     if after != before {
-        cache_tables(timeline, &after)?;
+        cache_tables(timeline, &before, &after)?;
     }
     Ok(home)
 }
@@ -682,6 +803,14 @@ impl Print {
     /// Of the bytes of a timeline. The header is not a row; neither is a blank line, nor a
     /// record with fewer than fourteen fields (the window does not show those as rows either).
     pub fn of_reader(src: impl Read) -> std::io::Result<Print> {
+        Print::scan(src, &mut |_, _, _| {})
+    }
+
+    /// The same reading, with every record shown to `each` as it goes by: the row it is
+    /// (counted from 0, as the window and the process table count them; None for the
+    /// header), its bytes, and where each of its fields is in them (quotes included). A
+    /// record that is no row (blank, fewer than fourteen fields) is not shown.
+    pub fn scan(src: impl Read, each: &mut dyn FnMut(Option<u64>, &[u8], &[(usize, usize)])) -> std::io::Result<Print> {
         let mut r = std::io::BufReader::with_capacity(1 << 20, src);
         let mut print = Print::default();
         let mut rec: Vec<u8> = Vec::new();
@@ -689,10 +818,6 @@ impl Print {
         let (mut quoted, mut header) = (false, true);
         let mut end = |rec: &mut Vec<u8>, print: &mut Print| {
             if rec.is_empty() {
-                return;
-            }
-            if std::mem::take(&mut header) {
-                rec.clear();
                 return;
             }
             fields.clear();
@@ -706,8 +831,11 @@ impl Print {
                 }
             }
             fields.push((start, rec.len()));
-            if fields.len() >= 14 {
+            if std::mem::take(&mut header) {
+                each(None, rec, &fields);
+            } else if fields.len() >= 14 {
                 let f = |i: usize| &rec[fields[i].0..fields[i].1];
+                each(Some(print.rows), rec, &fields);
                 print.row(f(0), f(2), f(11));
             }
             rec.clear();
@@ -832,6 +960,209 @@ pub fn table_for(object: &Map<String, Value>, key: &str, print: &Print) -> Resul
     table_text(record).map(Some)
 }
 
+// ---------------------------------------------------------------- read part by part
+
+/// A step from the object down to a part of it: a key, or a place in a list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    Key(String),
+    Item(usize),
+}
+
+/// A part of what is kept that this caarea does not read: a value of another type than the
+/// one it knows there, or a word of an enumeration it does not know (a later caarea's).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unread {
+    /// Where it is, from caarea's object down.
+    pub at: Vec<Step>,
+    /// The value, as found.
+    pub value: Value,
+    /// What was expected there.
+    pub why: String,
+}
+
+impl Unread {
+    /// Where it is, as one word: `settings.threads`, `evidence[1].is_dir`, `window.filters[2]`.
+    pub fn path(&self) -> String {
+        let mut out = String::new();
+        for step in &self.at {
+            match step {
+                Step::Key(k) if out.is_empty() => out.push_str(k),
+                Step::Key(k) => {
+                    out.push('.');
+                    out.push_str(k);
+                }
+                Step::Item(i) => out.push_str(&format!("[{}]", i)),
+            }
+        }
+        out
+    }
+
+    /// The warning (`W-STATE-11`), one line.
+    pub fn said(&self) -> String {
+        let mut value = self.value.to_string();
+        if value.chars().count() > 80 {
+            value = format!("{}...", value.chars().take(80).collect::<String>());
+        }
+        format!("[{}] `{}` holds {}, which this caarea does not read ({}): that part alone is left aside and its default is used, the rest is read as usual. It stays in the file as found and every writing puts it back as found. Open the timeline with the caarea that wrote it, or correct the value in the file", W_UNREAD, self.path(), value, self.why)
+    }
+}
+
+/// The words `window.view` is read as.
+pub const VIEWS: [&str; 3] = ["timeline", "processes", "hunt"];
+
+/// Whether a filter kept (`contains=COLUMN:TEXT`, `not-contains=TEXT`) is one this caarea
+/// reads: what `--ui-filter` takes.
+pub fn filter_reads(spec: &str) -> bool {
+    match spec.split_once('=') {
+        Some((kind, rest)) => matches!(kind.trim(), "contains" | "not-contains") && !rest.trim().is_empty(),
+        None => false,
+    }
+}
+
+/// The parts of caarea's object that this caarea does not read, each alone: the object is
+/// read key by key, and one value it cannot read never makes the rest unread. A key caarea
+/// does not know at all is not in this list: it is somebody else's, kept as found.
+///
+/// What is expected: `name`, `created`, `timeline` texts; `caarea_case` a number;
+/// `settings` an object of `carve`, `hunt`, `low_priority`, `follow_links` (true or false),
+/// `modules` (one of the words of `--modules`), `start`, `end`, `tz`, `hunt_from`, `hunt_to`
+/// (texts) and `threads` (a number); `evidence` a list, each entry that has a `path` with
+/// `is_dir` (true or false) and `status` (a text); `window` an object of `view` (one of
+/// [`VIEWS`]), `host` (a text or null) and `filters` (a list of filters); `agentc00pr` an
+/// object whose `case` is a text; `procs` and `hunt` objects (what is inside a table has its
+/// own checks, `W-STATE-06` and `W-STATE-08`).
+pub fn unread(object: &Map<String, Value>) -> Vec<Unread> {
+    let mut out = Vec::new();
+    let key = |k: &str| Step::Key(k.to_string());
+    let text = |v: &Value| v.is_string();
+    let flag = |v: &Value| v.is_boolean();
+    let mut miss = |at: Vec<Step>, v: &Value, why: &str| out.push(Unread { at, value: v.clone(), why: why.to_string() });
+    for k in ["name", "created", "timeline"] {
+        if let Some(v) = object.get(k).filter(|v| !text(v)) {
+            miss(vec![key(k)], v, "a text is expected");
+        }
+    }
+    if let Some(v) = object.get("caarea_case").filter(|v| !v.is_u64()) {
+        miss(vec![key("caarea_case")], v, "the number of the case format is expected");
+    }
+    match object.get("settings") {
+        None => {}
+        Some(Value::Object(settings)) => {
+            for (k, v) in settings {
+                let why = match k.as_str() {
+                    "carve" | "hunt" | "low_priority" | "follow_links" if !flag(v) => "true or false is expected".to_string(),
+                    "start" | "end" | "tz" | "hunt_from" | "hunt_to" if !text(v) => "a text is expected".to_string(),
+                    "threads" if !v.is_u64() => "a number of threads is expected, 0 for every core".to_string(),
+                    "modules" if !v.as_str().is_some_and(|m| crate::cli::VALID_MODULES.contains(&m)) => format!("one of {} is expected", crate::cli::VALID_MODULES.join(", ")),
+                    _ => continue,
+                };
+                miss(vec![key("settings"), key(k)], v, &why);
+            }
+        }
+        Some(v) => miss(vec![key("settings")], v, "an object is expected"),
+    }
+    match object.get("evidence") {
+        None => {}
+        Some(Value::Array(list)) => {
+            for (i, e) in list.iter().enumerate() {
+                // (an entry with no path is not evidence as caarea knows it: somebody else's)
+                if !e.get("path").is_some_and(text) {
+                    continue;
+                }
+                for (k, good, why) in [("is_dir", flag(e.get("is_dir").unwrap_or(&Value::Bool(false))), "true or false is expected"), ("status", text(e.get("status").unwrap_or(&Value::String(String::new()))), "a text is expected")] {
+                    if !good {
+                        miss(vec![key("evidence"), Step::Item(i), key(k)], &e[k], why);
+                    }
+                }
+            }
+        }
+        Some(v) => miss(vec![key("evidence")], v, "a list is expected"),
+    }
+    match object.get("window") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(window)) => {
+            if let Some(v) = window.get("view").filter(|v| !v.as_str().is_some_and(|w| VIEWS.contains(&w))) {
+                miss(vec![key("window"), key("view")], v, &format!("one of {} is expected", VIEWS.join(", ")));
+            }
+            if let Some(v) = window.get("host").filter(|v| !(v.is_null() || text(v))) {
+                miss(vec![key("window"), key("host")], v, "the name of a host is expected");
+            }
+            match window.get("filters") {
+                None => {}
+                Some(Value::Array(filters)) => {
+                    for (i, f) in filters.iter().enumerate() {
+                        if !f.as_str().is_some_and(filter_reads) {
+                            miss(vec![key("window"), key("filters"), Step::Item(i)], f, "a filter is expected: contains=COLUMN:TEXT or not-contains=COLUMN:TEXT");
+                        }
+                    }
+                }
+                Some(v) => miss(vec![key("window"), key("filters")], v, "a list of filters is expected"),
+            }
+        }
+        Some(v) => miss(vec![key("window")], v, "an object is expected"),
+    }
+    match object.get("agentc00pr") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(link)) => {
+            if let Some(v) = link.get("case").filter(|v| !text(v)) {
+                miss(vec![key("agentc00pr"), key("case")], v, "the folder of a case is expected");
+            }
+        }
+        Some(v) => miss(vec![key("agentc00pr")], v, "an object is expected"),
+    }
+    for k in TABLE_KEYS {
+        if let Some(v) = object.get(k).filter(|v| !(v.is_null() || v.is_object())) {
+            miss(vec![key(k)], v, "the record of a table is expected");
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- a table that is not kept
+
+/// What a field of a CSV record says: without the quotes around it, a doubled quote as one.
+pub fn unquoted(field: &[u8]) -> String {
+    let text = String::from_utf8_lossy(field);
+    let text = text.trim();
+    match text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        Some(inner) if text.len() >= 2 => inner.replace("\"\"", "\""),
+        _ => text.to_string(),
+    }
+}
+
+/// Why neither table can be worked out from the timeline, and the commands that write one
+/// (`W-STATE-16`). `key` is `procs` or `hunt`; `object` is what is kept of the timeline,
+/// which names the evidence when the timeline is of a case made in the window.
+///
+/// The process table holds, for each process, the PID of its creator, the row of that
+/// creator found by that PID (or by the Sysmon process GUID), when it exited and its logon
+/// session. The parsers read those from the evidence and the nineteen columns of the CSV
+/// carry none of them: a table made from the CSV would have every creator unknown and no
+/// session. The findings are what the rules say over that same tree and over rows the
+/// time window of the run left out of the CSV: they cannot be told from the CSV either.
+pub fn no_table(timeline: &Path, key: &str, object: Option<&Map<String, Value>>) -> String {
+    let (option, what, lacks) = match key {
+        "hunt" => ("--hunt", "The findings of the hunt (the `hunt` part)", "they are what the rules say over the process tree, which needs the creator PID, the process GUIDs and the logon session of each process, and over the rows the time window of the run left out. The CSV holds none of those (its hunt, hunt_score and hunt_why columns hold the verdict of each row, and stay)"),
+        _ => ("--process-tree", "The process table (the `procs` part)", "it holds the creator PID of each process, the creator found by that PID or by the Sysmon process GUID, the exit and the logon session. The parsers read them from the evidence and the nineteen columns of the CSV hold none of them. Without it the window guesses the tree from the names of the processes and shows no session"),
+    };
+    // the evidence, when the timeline is of a case made in the window
+    let evidence: Vec<String> = object
+        .and_then(|m| m.get("evidence"))
+        .and_then(|e| e.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(format!("{} \"{}\"", if e.get("is_dir").and_then(|d| d.as_bool()).unwrap_or(false) { "-d" } else { "-f" }, e.get("path")?.as_str()?)))
+        .collect();
+    let evidence = if evidence.is_empty() { "-d <EVIDENCE>".to_string() } else { evidence.join(" ") };
+    let name = timeline.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let stem = base_of(&name_of(timeline)).to_string();
+    let shown = timeline.display();
+    format!(
+        "[{W_NO_TABLE}] {what} is not kept for {name} and cannot be worked out from the timeline alone: {lacks}. To have it without touching this timeline: (1) read the same evidence with the same options into another file: caarea {evidence} -o again/{stem}.csv {option} (2) take its table: caarea --state \"{shown}\" --state-adopt again/{stem}.caarea (it is taken only when it fits the rows of this timeline). A table an older caarea left (NAME.procs.csv, NAME.hunt.csv, NAME.caarea) is taken the same way with --state-adopt. Writing this timeline again (-o \"{shown}\" --overwrite {option}) keeps the table too, and loses the verdicts and notes typed into it unless the run is made from the window"
+    )
+}
+
 // ---------------------------------------------------------------- the command line
 
 /// What `--state` says of a timeline: where caarea's part is kept and what it holds, one
@@ -870,6 +1201,16 @@ pub fn describe(timeline: &Path) -> Vec<String> {
             let print = if m.contains_key("procs") || m.contains_key("hunt") { Print::of_file(timeline).ok() } else { None };
             for (k, v) in &m {
                 out.push(format!("  {:<14} {}", k, summary(k, v, print.as_ref())));
+            }
+            // the parts this caarea does not read: left as they are, the rest in use
+            for u in unread(&m) {
+                out.push(u.said());
+            }
+            // a table of another content is as good as none: how to have it
+            for key in TABLE_KEYS {
+                if m.get(key).is_some_and(|v| !v.is_null() && print.as_ref().is_some_and(|p| !p.is(v.get("of")))) {
+                    out.push(no_table(timeline, key, Some(&m)));
+                }
             }
         }
     }
@@ -913,13 +1254,15 @@ fn summary(key: &str, v: &Value, print: Option<&Print>) -> String {
 pub fn part(timeline: &Path, key: &str) -> std::io::Result<String> {
     let all = read_all(timeline)?;
     let Some(mut m) = all else {
-        return Err(coded(E_PART, format!("nothing is kept of {} yet: there is no part `{}` to write", timeline.display(), key)));
+        let how = if TABLE_KEYS.contains(&key) { format!(". {}", no_table(timeline, key, None)) } else { String::new() };
+        return Err(coded(E_PART, format!("nothing is kept of {} yet: there is no part `{}` to write{}", timeline.display(), key, how)));
     };
     if key == "all" {
         return serde_json::to_string_pretty(&Value::Object(m)).map_err(std::io::Error::other);
     }
     let Some(v) = m.remove(key) else {
-        return Err(coded(E_PART, format!("`{}` is not a part kept of {}. The parts it has: {}, or `all`", key, timeline.display(), m.keys().cloned().collect::<Vec<_>>().join(", "))));
+        let how = if TABLE_KEYS.contains(&key) { format!(". {}", no_table(timeline, key, Some(&m))) } else { String::new() };
+        return Err(coded(E_PART, format!("`{}` is not a part kept of {}. The parts it has: {}, or `all`{}", key, timeline.display(), m.keys().cloned().collect::<Vec<_>>().join(", "), how)));
     };
     if matches!(key, "procs" | "hunt") && v.get("table").is_some() {
         return table_text(&v).map_err(std::io::Error::other);
@@ -974,7 +1317,7 @@ pub fn old_hunt_path(timeline: &Path) -> PathBuf {
 /// that key. A failure (`E-STATE-03`, or the code of what stopped it) leaves the old file.
 pub fn adopt_table(timeline: &Path, key: &str, old: &Path, print: &Print) -> std::io::Result<bool> {
     let Some(text) = text_of(old)? else { return Ok(false) };
-    if get(timeline, key).is_some() {
+    if looking() || get(timeline, key).is_some() {
         return Ok(false);
     }
     let mut lines = text.lines();
@@ -1595,5 +1938,126 @@ mod tests {
         assert!(said[0].starts_with("[W-STATE-10]") && said[0].contains("gives no file locks") && said[0].contains("could lose a change"), "{}", said[0]);
         assert!(problems().iter().all(|l| !l.contains(&d.display().to_string())), "and not again");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn what_is_kept_is_read_part_by_part() {
+        let object = |v: Value| v.as_object().unwrap().clone();
+        // what this caarea writes has no part it does not read
+        let good = object(json!({
+            "caarea_case": 1, "name": "acme", "created": "2026-11-01T00:00:00Z", "timeline": "acme.csv",
+            "settings": {"carve": true, "hunt": false, "modules": "evtx", "start": "", "end": "", "tz": "", "threads": 0, "low_priority": true, "hunt_from": "", "hunt_to": "", "follow_links": true, "later": {"x": 1}},
+            "evidence": [{"path": "/ev/a", "is_dir": false, "status": "read", "sha256": "abc"}, {"path": "/ev/b"}, {"url": "s3://x", "is_dir": 7}, "a note"],
+            "last_run": {"rows": 5, "when": 3},
+            "window": {"view": "hunt", "host": null, "filters": ["contains=process:a", "not-contains=x"], "pinned": true},
+            "agentc00pr": {"case": "/cases/one", "since": 4},
+            "procs": {"count": 1}, "hunt": null,
+            "somebody": [1, {"deep": true}]
+        }));
+        assert_eq!(unread(&good), Vec::new());
+        assert_eq!(unread(&Map::new()), Vec::new());
+        // one of each
+        let bad = object(json!({
+            "caarea_case": "1", "name": 7, "created": null, "timeline": ["a"],
+            "settings": {"carve": 1, "hunt": "yes", "modules": "cloud", "start": 5, "threads": -1, "low_priority": null, "follow_links": "on", "later": {"x": 1}},
+            "evidence": [{"path": "/ev/a", "is_dir": "no", "status": 4}, {"path": 9, "is_dir": "no"}],
+            "window": {"view": "Timeline", "host": 3, "filters": ["contains=a", 7, "matches=^a", "contains="]},
+            "agentc00pr": {"case": 5},
+            "procs": "table", "hunt": [1]
+        }));
+        let paths: Vec<String> = unread(&bad).iter().map(|u| u.path()).collect();
+        assert_eq!(paths, ["name", "created", "timeline", "caarea_case", "settings.carve", "settings.hunt", "settings.modules", "settings.start", "settings.threads", "settings.low_priority", "settings.follow_links", "evidence[0].is_dir", "evidence[0].status", "window.view", "window.host", "window.filters[1]", "window.filters[2]", "window.filters[3]", "agentc00pr.case", "procs", "hunt"]);
+        let whole = object(json!({"settings": [1], "evidence": {"a": 1}, "window": "hunt", "agentc00pr": 3}));
+        assert_eq!(unread(&whole).iter().map(|u| u.path()).collect::<Vec<_>>(), ["settings", "evidence", "window", "agentc00pr"]);
+        let said = unread(&bad)[6].said();
+        assert!(said.starts_with("[W-STATE-11] `settings.modules` holds \"cloud\"") && said.contains("one of all, evtx, registry, windows, linux is expected") && said.contains("back as found"), "{said}");
+        let long = object(json!({"name": ["x".repeat(400)]}));
+        assert!(unread(&long)[0].said().len() < 500, "a long value is cut in the message");
+        assert!(filter_reads("contains=process:a") && filter_reads("not-contains=x") && !filter_reads("contains=") && !filter_reads("glob=*") && !filter_reads("x"));
+        assert_eq!(code_in("[E-STATE-02] x cannot be written"), Some(E_WRITE));
+        assert_eq!(code_in("no code here"), None);
+    }
+
+    #[test]
+    fn two_writers_of_the_cache_of_a_case_each_find_their_table_there() {
+        let (d, tool) = case("cache_two");
+        let t = tool.join("WS01.csv");
+        std::fs::write(&t, "").unwrap();
+        // each adds its own table, many times over, both at once: neither takes the other's out
+        for round in 0..20 {
+            let threads: Vec<_> = TABLE_KEYS
+                .iter()
+                .map(|key| {
+                    let t = t.clone();
+                    std::thread::spawn(move || {
+                        cache_update(&t, &|tables| {
+                            tables.insert(key.to_string(), json!({"count": round}));
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            for th in threads {
+                th.join().unwrap();
+            }
+            assert_eq!((get(&t, "procs"), get(&t, "hunt")), (Some(json!({"count": round})), Some(json!({"count": round}))), "round {round}");
+            forget(&t, &["procs", "hunt"]).unwrap();
+            assert!(!cache_path(&t).unwrap().exists(), "with no table left the file goes");
+        }
+        // through `set`, the way a run writes them: the same
+        let threads: Vec<_> = TABLE_KEYS
+            .iter()
+            .map(|key| {
+                let t = t.clone();
+                std::thread::spawn(move || {
+                    for n in 0..15 {
+                        set(&t, key, json!({"count": n})).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for th in threads {
+            th.join().unwrap();
+        }
+        assert_eq!((get(&t, "procs"), get(&t, "hunt")), (Some(json!({"count": 14})), Some(json!({"count": 14}))));
+        // a key of the cache caarea does not know stays through a change
+        let cache = cache_path(&t).unwrap();
+        let mut v = on_disk(&cache);
+        v["later"] = json!([1]);
+        std::fs::write(&cache, v.to_string()).unwrap();
+        forget(&t, &["hunt"]).unwrap();
+        assert_eq!(on_disk(&cache), json!({"cache_format": 1, "tool": "caarea", "timeline": "processed/WS01/caarea/WS01.csv", "procs": {"count": 14}, "later": [1]}));
+        assert_eq!(names(cache.parent().unwrap()), ["WS01.csv.json"], "no temporary file is left");
+        assert!(!d.join(CASE_FILE).exists(), "tables alone make no file of the case");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn why_a_table_cannot_be_worked_out_from_the_timeline_and_how_to_have_it() {
+        let t = Path::new("/c/WS01.caarea.csv");
+        let said = no_table(t, "procs", None);
+        assert!(said.starts_with("[W-STATE-16] The process table (the `procs` part) is not kept for WS01.caarea.csv and cannot be worked out from the timeline alone"), "{said}");
+        assert!(said.contains("caarea -d <EVIDENCE> -o again/WS01.csv --process-tree (2)") && said.contains("--state-adopt again/WS01.caarea"), "{said}");
+        assert!(said.contains("loses the verdicts and notes"), "{said}");
+        // the evidence of a case made in the window is named as the command takes it
+        let kept = json!({"evidence": [{"path": "/ev/disk one.E01", "is_dir": false}, {"path": "/ev/triage", "is_dir": true}, {"id": 3}]});
+        let said = no_table(t, "hunt", kept.as_object());
+        assert!(said.starts_with("[W-STATE-16] The findings of the hunt (the `hunt` part)") && said.contains("caarea -f \"/ev/disk one.E01\" -d \"/ev/triage\" -o again/WS01.csv --hunt (2)"), "{said}");
+        assert_eq!(unquoted(b"\"a \"\"b\"\", c\""), "a \"b\", c");
+        assert_eq!(unquoted(b" 4688 "), "4688");
+        assert_eq!(unquoted(b"\"\""), "");
+        assert_eq!(unquoted(b"\""), "\"");
+    }
+
+    #[test]
+    fn a_reading_of_the_timeline_shows_each_row_once_with_its_number() {
+        let rows = [("2026-11-03T09:00:00.000000Z", "evtx:4688", "10", ""), ("2026-11-03T09:01:00.000000Z", "registry:shimcache", "11", ""), ("2026-11-03T09:02:00.000000Z", "evtx:sysmon:1", "12", "")];
+        let text = csv(&rows).replace('\n', "\r\n") + "\r\nnot,a,row\r\n";
+        let mut seen: Vec<(Option<u64>, String, String)> = Vec::new();
+        let print = Print::scan(text.as_bytes(), &mut |row, rec, f| seen.push((row, unquoted(&rec[f[0].0..f[0].1]), unquoted(&rec[f[2].0..f[2].1])))).unwrap();
+        assert_eq!(print, Print::of_reader(text.as_bytes()).unwrap());
+        assert_eq!(print.rows, 3);
+        assert_eq!(seen[0], (None, "timestamp".to_string(), "artifact".to_string()), "the header first, as no row");
+        assert_eq!(seen[1..].iter().map(|s| (s.0, s.2.as_str())).collect::<Vec<_>>(), [(Some(0), "evtx:4688"), (Some(1), "registry:shimcache"), (Some(2), "evtx:sysmon:1")]);
     }
 }

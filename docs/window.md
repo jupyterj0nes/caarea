@@ -108,7 +108,7 @@ caarea --ui --ui-timeline case.csv --ui-event "2026-10-28T20:19:57,,cmd.exe,SRV0
 
 ## The process tree needs the process table
 
-The CSV names the parent of a process but not its PID, so it cannot say which of ten `svchost.exe` started a row. `--process-tree` keeps, in the one file next to the timeline (part `procs`; `--process-tree-output` also writes it as a CSV): for each row that starts a process, the row of its parent as the hunt's tree resolved it, whether that parent had already exited, the parent PID, the exit time when the logs give one, and the logon session the process ran in (`session`: the logon ID of Windows, the `ses` of auditd). A run from the window always writes it. Without it the tree is guessed from names and the window says so.
+The CSV names the parent of a process but not its PID, so it cannot say which of ten `svchost.exe` started a row. `--process-tree` keeps, in the one file next to the timeline (part `procs`; `--process-tree-output` also writes it as a CSV): for each row that starts a process, the row of its parent as the hunt's tree resolved it, whether that parent had already exited, the parent PID, the exit time when the logs give one, and the logon session the process ran in (`session`: the logon ID of Windows, the `ses` of auditd). A run from the window always writes it. Without it the tree is guessed from names and the window says so: the Processes view carries a line that starts with `[W-STATE-16]`, and pointing at it shows the two commands that give the table (the evidence read again into another file with `--process-tree`, then `caarea --state THIS.csv --state-adopt again/NAME.caarea`). caarea does not compute the table when the timeline is opened: the creator PID, the process GUIDs and the logon sessions it is resolved from are not columns of the CSV (see "A table that is not kept cannot be made from the CSV" in [cli.md](cli.md)).
 
 ## Options
 
@@ -137,7 +137,7 @@ The CSV names the parent of a process but not its PID, so it cannot say which of
 | `--ui-motion` | Keep motion on where the window turns it off by itself: drawn by the CPU, and after frames that were slow for a while (`W-DRAW-03`). |
 | `--ui-shot-size WxH` | With `--ui-renderer picture`: the size drawn, in points (default `1500x940`, from `640x480` to `7680x4320`). `1920x1080` with `--ui-shot-scale 2` is a 3840 x 2160 picture. |
 | `--ui-renderer glow\|software\|picture` | `glow` draws on the GPU; `software` on the CPU, for a remote desktop or a machine without a usable GPU. Chosen by itself when not given. `picture` opens no window: the same frames are drawn in memory until the picture `--ui-shot` asks for is written, for a host with no screen (a server over SSH, a build machine). `--ui-shot-scale 2` doubles its pixels (3000 x 1880). |
-| `--ui-shot <PNG>` `--ui-shot-after <SECONDS>` | Save a picture of the window and close. Without the seconds, the picture waits for the run to end. |
+| `--ui-shot <PNG>` `--ui-shot-after <SECONDS>` | Save a picture of the window and close. Without the seconds, the picture waits for the run to end. A picture looks and does not write: no state file is made or changed, files of an older version stay where they are, the case is not saved. |
 
 ## `--progress-json`
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Files of an older caarea taken in from any folder, a state read part by part
+
+- `caarea --state <CSV> --state-adopt <FILE>...` takes files an older caarea left (`NAME.procs.csv`, `NAME.hunt.csv`, `NAME.caarea`, caarea's object of a per-timeline `NAME.agentc00pr`, the file of a case's cache) into what is kept for the timeline, from any folder and under the name of another timeline: for a timeline copied into a case of agentc00pr, the files that stayed next to the original. Inside a case nothing is written next to the timeline: the keys go into `case.agentc00pr`, the tables into `<case>/cache/caarea/`. A table is taken only when it is one and fits the rows of this timeline (a line for exactly each row that starts a process, creators with the PID the line gives; findings at the time of a row); a state file gives each key but the one that names the other timeline. The files given are only read. A key or a table in use that is already kept is never written over (`W-STATE-12`); a file of another tool is left alone (`W-STATE-14`). A second run writes nothing: the same bytes, the same `"rev"`. `--state-json` prints the result as one object (`caarea_adopt`, the field names of masstin's `--adopt --json`). Exit code 0, or 3 when what is kept could not be written, 1 when the timeline is not one (`E-STATE-15`).
+- A table that is not kept is no longer only "guessed from names": the window (Processes view), `--state` and `--state-part` say `W-STATE-16` with the two commands that give it. caarea does not compute it when the timeline is opened, because it cannot: the creator PID, the Sysmon process GUIDs and the logon sessions the tree is resolved from are not columns of the CSV, and the findings depend on that tree and on rows the timeline may not hold.
+- What is kept is read part by part. A value of another type or a word a later caarea added (`"threads": "many"`, `"view": "galaxy"`) no longer costs anything else: that part alone is left aside, named once (`W-STATE-11`, in `--state` and in the window), and written back exactly as found by every writing. Before, the window read its default and the next save wrote the default over the value, and a save of how the window was left replaced the whole `window` object with the three keys this version knows.
+- A picture (`--ui-shot`) writes nothing. Before, opening a timeline for a picture took in and removed the files of an older version next to it and made the state file.
+- Inside a case, two programs keeping a table each at the same moment (one `procs`, one `hunt`) both find theirs in the cache: the file of the cache is now written under its own lock, a change at a time.
+- New codes, in docs/cli.md ("Codes"): `W-STATE-11` to `W-STATE-14`, `E-STATE-15`, `W-STATE-16`.
+
 ## v0.5.0 (2026-12-14)
 
 ### One file for what is kept of a timeline, and a window that adapts to the machine
