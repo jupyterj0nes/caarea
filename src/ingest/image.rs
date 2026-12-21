@@ -651,36 +651,16 @@ fn dump_ntfs_stream<R: Read + Seek>(
     let data_attr = data_item.to_attribute().map_err(|e| io::Error::other(e.to_string()))?;
     let data_val = data_attr.value(reader).map_err(|e| io::Error::other(e.to_string()))?;
     let mtime = file.info().ok().and_then(|i| filetime_to_systemtime(i.modification_time().nt_timestamp()));
+    // The length is the one the run list gives, holes included: a stream that is written
+    // whole is refused here when it is over the limit, before a byte goes to the disk. The
+    // change journal is mostly hole and is measured as it is copied.
+    let (file_limit, hole_limit) = (super::stage_limit(), super::sparse_limit());
+    if !trim_leading_zeros && data_val.len() > file_limit {
+        return Err(io::Error::other(super::over_stage_limit(Some(data_val.len()), file_limit)));
+    }
     let mut attached = data_val.attach(reader);
     let mut out_file = File::create(out_path)?;
-    let written = (|| -> io::Result<()> {
-        let mut buf = vec![0u8; 65536];
-        let mut seen_data = !trim_leading_zeros;
-        loop {
-            let mut filled = 0usize;
-            while filled < buf.len() {
-                match attached.read(&mut buf[filled..]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(e) => return Err(e),
-                }
-            }
-            if filled == 0 {
-                break;
-            }
-            if !seen_data {
-                if buf[..filled].iter().all(|&b| b == 0) {
-                    continue;
-                }
-                seen_data = true;
-            }
-            out_file.write_all(&buf[..filled])?;
-            if filled < buf.len() {
-                break;
-            }
-        }
-        Ok(())
-    })();
+    let written = super::copy_stream(&mut attached, &mut out_file, trim_leading_zeros, file_limit, hole_limit);
     if let Err(e) = written {
         drop(out_file);
         let _ = fs::remove_file(out_path);
@@ -957,6 +937,10 @@ fn dump_ntfs_file_data<R: Read + Seek>(file: &ntfs::NtfsFile, reader: &mut R, ou
         None
     };
     let total = data_val.len();
+    // the length the run list gives, holes included: a few bytes of it can claim any size
+    if total > super::stage_limit() {
+        return Err(io::Error::other(super::over_stage_limit(Some(total), super::stage_limit())));
+    }
     let mut attached = data_val.attach(reader);
 
     let mut out_file = File::create(out_path)?;

@@ -499,6 +499,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         Some(spec) => Some(HostTimezone::from_spec(spec).ok_or_else(|| cli::refused(cli::E_ARG_ZONE, format!("cannot parse --tz value '{}' (use an IANA name such as Europe/Madrid, UTC, or ±HH:MM)", spec)))?),
         None => None,
     };
+    let mut limits: [Option<u64>; 2] = [None, None];
+    for (n, (id, name)) in [("stage_limit", "--stage-limit"), ("sparse_limit", "--sparse-limit")].into_iter().enumerate() {
+        if let Some(text) = matches.get_one::<String>(id) {
+            limits[n] = Some(ingest::parse_size(text).ok_or_else(|| cli::refused(cli::E_ARG_VALUE, format!("{} '{}' is not a size: a number of bytes from 1 on, or one with K, M, G or T after it (64G, 500M)", name, text)))?);
+        }
+    }
     let carve = matches.get_flag("carve");
     let hunt = matches.get_flag("hunt");
     // The findings and the process table are kept in the one file of the timeline; each is
@@ -567,6 +573,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     // Prepare evidence targets (unpacking triage archives, ZIP, TAR.GZ, disk images if present)
     let stage_dir = matches.get_one::<String>("stage_dir").map(std::path::PathBuf::from);
+    ingest::set_stage_limits(limits[0], limits[1]);
     // said on every run: the switch is of the process, and the window runs several
     ingest::follow_links_outside(matches.get_flag("follow_links"));
     let workspace = {

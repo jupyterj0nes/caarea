@@ -23,6 +23,10 @@ caarea [OPTIONS] --output <PATH>
       --process-tree-output <PATH>  Also write that table as a CSV at this path
       --state <CSV>           Say what is kept of a timeline and where (--state-part, --state-output)
       --stage-dir <PATH>      Keep the artifacts extracted from images, live volumes and archives here
+      --stage-limit <SIZE>    The most bytes one file may take when it is unpacked or copied out of an
+                              image (default 64G; K, M, G, T); over it: not staged, E-STAGE-01
+      --sparse-limit <SIZE>   The longest hole read at the start of a sparse stream of an image, as
+                              $UsnJrnl:$J has (default 4T); over it: not staged, E-STAGE-02
       --follow-links          Follow the links and junctions that lead out of a folder given with -d
       --overwrite             Replace the output file if it exists
       --threads <N>           Worker threads for the parsers and the hunt (default: the cores but one,
@@ -210,6 +214,8 @@ Every failure of the above, and of the drawing of the window, carries a code at 
 | `W-STATE-10` | The folder gives no file locks (a network share). The file is written and read back to check it, but two programs saving in the same instant could lose a change. Said once a folder. | Keep the case on a local disk, or do not save from two programs at once. |
 | `W-STATE-11` | A part of what is kept holds a value this caarea does not read (another type, a word a later caarea added). That part alone is left aside, the rest is read, and every writing puts it back as found. | Open the timeline with the caarea that wrote it, or correct the value in the file. |
 | `W-STATE-16` | A process table or the findings are needed and none is kept that fits the timeline. They cannot be worked out from the CSV (no creator PID, no process GUID, no logon session in its columns): the window guesses the tree from names. | Run the command the message gives: caarea again on the evidence, writing this timeline, with `--process-tree` / `--hunt` (the verdicts and notes typed into the timeline are not in the new one). Or `Fire` in the window, which keeps them. |
+| `E-STAGE-01` | One file would take more bytes on the staging disk than `--stage-limit` allows (64G unless given): an entry of an archive by the length the archive gives for it, a file of a disk image by the length of its run list, holes included. A few kilobytes of archive, or a run list of a few bytes, can claim any length. The file is not staged and is named; the rest is read and the run ends with exit code 0. | If the file is evidence (a disk image inside a zip, a very large `$MFT`), run again with `--stage-limit` above the size the message gives. |
+| `E-STAGE-02` | The hole at the start of a sparse stream of a disk image (`$UsnJrnl:$J`) is longer than `--sparse-limit` allows (4T unless given). The hole is read looking for the data and is never written. The stream is not staged and is named. | `--sparse-limit` with a larger size, if the volume is that old and that busy. |
 | `W-DRAW-01` | OpenGL could not open the window. The same command was started again drawn by the CPU (`CAAREA_UI_RENDERER=software`), and this one ends with its exit code. | Nothing; `--ui-renderer software` asks for it from the start. |
 | `E-DRAW-02` | The window could not be opened or ended with an error: OpenGL asked for by name and failed, the CPU window failed, a renderer name that is none. | Leave `--ui-renderer` out, or use `software` or `picture`. |
 | `W-DRAW-03` | 24 frames in a row came more than 80 ms apart while things moved. Motion was turned off; said once. | The `Motion` box turns it on again; `--ui-motion` keeps it on. |

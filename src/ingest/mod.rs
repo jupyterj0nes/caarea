@@ -138,6 +138,106 @@ static FOLLOW_OUTSIDE: AtomicBool = AtomicBool::new(false);
 /// The real paths of the folders given as evidence to the run in hand.
 static EVIDENCE_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// One file put on the staging disk holds more bytes than `--stage-limit` allows.
+pub const E_STAGE_FILE: &str = "E-STAGE-01";
+/// The hole at the start of a sparse stream is longer than `--sparse-limit` allows.
+pub const E_STAGE_HOLE: &str = "E-STAGE-02";
+/// `--stage-limit` when it is not given: 64 GiB a file.
+pub const STAGE_LIMIT: u64 = 64 << 30;
+/// `--sparse-limit` when it is not given: 4 TiB of hole.
+pub const SPARSE_LIMIT: u64 = 4 << 40;
+static STAGE_LIMIT_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(STAGE_LIMIT);
+static SPARSE_LIMIT_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(SPARSE_LIMIT);
+
+/// Sets, for this process, the most bytes one file may take on the staging disk
+/// (`--stage-limit`) and the longest hole read at the start of a sparse stream
+/// (`--sparse-limit`). `None` leaves a limit as it is.
+pub fn set_stage_limits(file: Option<u64>, hole: Option<u64>) {
+    if let Some(f) = file {
+        STAGE_LIMIT_NOW.store(f, Ordering::Relaxed);
+    }
+    if let Some(h) = hole {
+        SPARSE_LIMIT_NOW.store(h, Ordering::Relaxed);
+    }
+}
+
+/// The most bytes one staged file may take ([`set_stage_limits`]).
+pub fn stage_limit() -> u64 {
+    STAGE_LIMIT_NOW.load(Ordering::Relaxed)
+}
+
+/// The longest hole read at the start of a sparse stream ([`set_stage_limits`]).
+pub fn sparse_limit() -> u64 {
+    SPARSE_LIMIT_NOW.load(Ordering::Relaxed)
+}
+
+/// A size as an option takes it: a whole number of bytes, or one with K, M, G or T after it
+/// (powers of 1024; `KB`, `MiB` and lower case are the same). `None` for anything else,
+/// zero included.
+pub fn parse_size(text: &str) -> Option<u64> {
+    let t = text.trim().to_ascii_uppercase();
+    let t = t.strip_suffix("IB").or_else(|| t.strip_suffix('B')).unwrap_or(&t);
+    let (digits, shift) = match t.chars().last()? {
+        'K' => (&t[..t.len() - 1], 10),
+        'M' => (&t[..t.len() - 1], 20),
+        'G' => (&t[..t.len() - 1], 30),
+        'T' => (&t[..t.len() - 1], 40),
+        _ => (t, 0),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok().and_then(|n| n.checked_mul(1u64 << shift)).filter(|n| *n > 0)
+}
+
+/// Why a file of `bytes` bytes is not staged under a limit of `limit`, as it is said.
+pub fn over_stage_limit(bytes: Option<u64>, limit: u64) -> String {
+    let holds = bytes.map(|b| format!("its {} bytes are", b)).unwrap_or_else(|| "it is".to_string());
+    format!("[{}] {} over the {} bytes one staged file may take: it is not staged. --stage-limit SIZE raises the limit (--stage-limit {})", E_STAGE_FILE, holds, limit, bytes.map(|b| b.to_string()).unwrap_or_else(|| "128G".to_string()))
+}
+
+/// Copies a stream out in blocks of 64 KiB, under the two limits. With `trim` the blocks of
+/// zeros before the first data are not written (the hole at the start of a sparse change
+/// journal); they are read, and a hole longer than `hole_limit` ends the copy (`E-STAGE-02`):
+/// a run list of a few bytes can claim a hole of any length. What is written after that,
+/// zeros of later holes included, ends the copy when it passes `file_limit` (`E-STAGE-01`).
+/// Gives the bytes written. The caller removes what was written when it fails.
+pub fn copy_stream(from: &mut dyn std::io::Read, to: &mut dyn std::io::Write, trim: bool, file_limit: u64, hole_limit: u64) -> std::io::Result<u64> {
+    let mut buf = vec![0u8; 65536];
+    let mut seen_data = !trim;
+    let (mut hole, mut written) = (0u64, 0u64);
+    loop {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match from.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => return Err(e),
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        if !seen_data && buf[..filled].iter().all(|&b| b == 0) {
+            hole += filled as u64;
+            if hole > hole_limit {
+                return Err(std::io::Error::other(format!("[{}] the hole at its start is longer than the {} bytes read looking for its data: it is not staged. --sparse-limit SIZE raises the limit", E_STAGE_HOLE, hole_limit)));
+            }
+        } else {
+            seen_data = true;
+            written += filled as u64;
+            if written > file_limit {
+                return Err(std::io::Error::other(over_stage_limit(None, file_limit)));
+            }
+            to.write_all(&buf[..filled])?;
+        }
+        if filled < buf.len() {
+            break;
+        }
+    }
+    Ok(written)
+}
+
 /// Tells every walk of the evidence to follow the links that lead out of the folder given
 /// (`true`), as a case folder made of links to folders elsewhere needs. Left alone, such a
 /// link is not followed: in a mounted image or a copied tree an absolute link
@@ -1107,4 +1207,66 @@ mod tests {
         assert!(given.exists(), "evidence is never removed");
         let _ = fs::remove_dir_all(&d);
     }
+
+    /// The run list of a sparse file is a few bytes and can claim a hole, or zeros after
+    /// the data, of any length. The copy reads the hole up to its limit and writes up to
+    /// the limit of a staged file; past either it stops with the code of that limit.
+    #[test]
+    fn a_stream_is_copied_under_the_two_limits() {
+        use std::io::Read;
+        let data: Vec<u8> = (0..100_000u32).map(|n| (n % 251) as u8 + 1).collect();
+        let stream = |hole: u64, tail: u64| std::io::repeat(0).take(hole).chain(std::io::Cursor::new(data.clone())).chain(std::io::repeat(0).take(tail));
+        // the change journal: a hole of three megabytes of 64 KiB blocks, then its data
+        let mut out = Vec::new();
+        let hole = 48 * 65536;
+        assert_eq!(copy_stream(&mut stream(hole, 0), &mut out, true, 1 << 20, 4 << 20).unwrap(), data.len() as u64);
+        assert_eq!(out, data, "the hole is not written, the data is, whole");
+        // the same stream when the hole may only be one megabyte long: refused, nothing written
+        let mut out = Vec::new();
+        let e = copy_stream(&mut stream(hole, 0), &mut out, true, 1 << 20, 1 << 20).unwrap_err().to_string();
+        assert!(e.starts_with("[E-STAGE-02]") && e.contains("--sparse-limit") && out.is_empty(), "{e}");
+        // a hole that never ends (a run list that claims an exabyte) ends at the limit too
+        let e = copy_stream(&mut std::io::repeat(0), &mut Vec::new(), true, 1 << 20, 1 << 20).unwrap_err().to_string();
+        assert!(e.starts_with("[E-STAGE-02]"), "{e}");
+        // zeros after the data count as the file: over the limit of a staged file
+        let mut out = Vec::new();
+        let e = copy_stream(&mut stream(hole, 8 << 20), &mut out, true, 1 << 20, 4 << 20).unwrap_err().to_string();
+        assert!(e.starts_with("[E-STAGE-01]") && e.contains("--stage-limit") && out.len() as u64 <= 1 << 20, "{e}");
+        // a stream written whole: its zeros at the start are its bytes
+        let mut out = Vec::new();
+        assert_eq!(copy_stream(&mut stream(65536, 0), &mut out, false, 1 << 20, 0).unwrap(), 65536 + data.len() as u64);
+        assert!(copy_stream(&mut stream(2 << 20, 0), &mut Vec::new(), false, 1 << 20, 0).unwrap_err().to_string().starts_with("[E-STAGE-01]"));
+    }
+
+    #[test]
+    fn a_size_is_a_number_of_bytes_or_one_with_its_unit() {
+        for (text, bytes) in [("1", 1), ("4096", 4096), ("64K", 64 << 10), ("500m", 500 << 20), ("64G", 64 << 30), ("4T", 4 << 40), ("2GiB", 2 << 30), ("10MB", 10 << 20), (" 3g ", 3 << 30)] {
+            assert_eq!(parse_size(text), Some(bytes), "{text}");
+        }
+        for bad in ["", "0", "0G", "-5M", "1.5G", "lots", "G", "12X", "99999999999T", "5 G"] {
+            assert_eq!(parse_size(bad), None, "{bad}");
+        }
+        assert_eq!((STAGE_LIMIT, SPARSE_LIMIT), (parse_size("64G").unwrap(), parse_size("4T").unwrap()));
+    }
+
+    /// An entry of an archive under the limit of a staged file: one that says it holds more
+    /// is not opened, one that says nothing is cut off at the limit and removed.
+    #[test]
+    fn an_archive_entry_over_the_limit_leaves_no_file() {
+        let d = std::env::temp_dir().join(format!("caarea_entry_limit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let zeros = vec![0u8; 300_000];
+        let out = d.join("a.log");
+        assert!(archive::write_entry_within(&mut &zeros[..], &out, Some(300_000), 300_000).is_ok());
+        assert_eq!(std::fs::metadata(&out).unwrap().len(), 300_000);
+        std::fs::remove_file(&out).unwrap();
+        for size in [Some(300_000), None] {
+            let e = archive::write_entry_within(&mut &zeros[..], &out, size, 100_000).unwrap_err().to_string();
+            assert!(e.starts_with("[E-STAGE-01]") && e.contains("100000"), "{e}");
+            assert!(!out.exists(), "nothing of it is left");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
 }

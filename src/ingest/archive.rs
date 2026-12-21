@@ -339,6 +339,16 @@ pub(crate) fn free_bytes(_dir: &Path) -> Option<u64> {
 /// artifact is never parsed as a whole one. `size` is the length the archive gives for the
 /// entry, when it gives one: a stream that ends early reads as a short file with no error.
 pub(crate) fn write_entry<R: Read>(from: &mut R, out_path: &Path, size: Option<u64>) -> io::Result<File> {
+    write_entry_within(from, out_path, size, crate::ingest::stage_limit())
+}
+
+/// [`write_entry`] under a limit of bytes given here: an entry that says it holds more is
+/// not opened, and one that says nothing of its length is written up to the limit and
+/// removed when it has more (`E-STAGE-01`).
+pub(crate) fn write_entry_within<R: Read>(from: &mut R, out_path: &Path, size: Option<u64>, limit: u64) -> io::Result<File> {
+    if size.is_some_and(|whole| whole > limit) {
+        return Err(io::Error::other(crate::ingest::over_stage_limit(size, limit)));
+    }
     if let Some(parent) = out_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -351,12 +361,10 @@ pub(crate) fn write_entry<R: Read>(from: &mut R, out_path: &Path, size: Option<u
         }
     }
     let mut out_file = File::create(out_path)?;
-    let mut bounded: Box<dyn Read> = match size {
-        Some(whole) => Box::new(from.take(whole.saturating_add(1))),
-        None => Box::new(from),
-    };
+    let mut bounded = from.take(size.unwrap_or(limit).saturating_add(1));
     let copied = io::copy(&mut bounded, &mut out_file).and_then(|n| match size {
         Some(whole) if n != whole => Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("{} of its {} bytes are in the archive", n, whole))),
+        None if n > limit => Err(io::Error::other(crate::ingest::over_stage_limit(None, limit))),
         _ => Ok(n),
     });
     match copied {
@@ -1117,7 +1125,9 @@ mod tests {
         // and one that says it holds more than the disk has free is not started
         #[cfg(unix)]
         {
-            let e = write_entry(&mut Endless, &cut, Some(u64::MAX / 2)).unwrap_err();
+            // (with the limit of a staged file out of the way: that one is met first, E-STAGE-01)
+            assert!(write_entry(&mut Endless, &cut, Some(u64::MAX / 2)).unwrap_err().to_string().starts_with("[E-STAGE-01]"));
+            let e = write_entry_within(&mut Endless, &cut, Some(u64::MAX / 2), u64::MAX).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::StorageFull, "{e}");
             assert!(free_bytes(cut.parent().unwrap()).is_some_and(|f| f > 0));
         }

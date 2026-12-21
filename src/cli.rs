@@ -46,6 +46,8 @@ const AFTER_HELP: &str = "Exit codes:
   0  done: the timeline is written, the question answered, the window closed
   1  the work failed: evidence that could not be read, a file that could not be written,
      a state file that does not read (E-STATE-..), a window that could not open (E-DRAW-..)
+     (a file left out of the staging for its size, E-STAGE-01 / E-STAGE-02, is said and
+     the run goes on: exit code 0, see --stage-limit and --sparse-limit)
   2  an option could not be honoured. Nothing was read and nothing written. The standard
      error holds one line that starts with its code, the standard output nothing:
        E-ARG-01  the command line could not be read: an option that is none, a value missing or
@@ -63,7 +65,7 @@ const AFTER_HELP: &str = "Exit codes:
        E-ARG-05  --tz that is no IANA name, UTC or +HH:MM / -HH:MM
        E-ARG-06  a value outside what the option takes: --threads 0, RAYON_NUM_THREADS that is no
                  number, --ui-shot-scale outside 1 to 3, --ui-shot-after below 0, --ui-shot-size
-                 that is no WIDTHxHEIGHT, a --ui-event, a line of --ui-events-file or a
+                 that is no WIDTHxHEIGHT, --stage-limit or --sparse-limit that is no size, a --ui-event, a line of --ui-events-file or a
                  --ui-filter that cannot be read
        E-ARG-07  the evidence or the place of an output: no -d and no -f, no -o, a folder or a file that
                  is not there, an output in a folder that is not there, two outputs (-o,
@@ -454,6 +456,18 @@ pub fn build_cli() -> Command {
                 .long("stage-dir")
                 .value_name("PATH")
                 .help("Keep the artifacts extracted from images, live volumes and archives in this folder instead of a temporary one that is deleted at the end"),
+        )
+        .arg(
+            Arg::new("stage_limit")
+                .long("stage-limit")
+                .value_name("SIZE")
+                .help("The most bytes one file may take on the staging disk when it is unpacked from an archive or copied out of a disk image: a number of bytes, or one with K, M, G or T (powers of 1024). Not given: 64G. A few kilobytes of archive, or the run list of a sparse file in an image, can claim any length; a file over the limit is not staged, is named with E-STAGE-01 and the run goes on with the rest. Raise it for an archive that holds a disk image larger than that (--stage-limit 300G). A value that is no size, or 0, is refused (E-ARG-06)"),
+        )
+        .arg(
+            Arg::new("sparse_limit")
+                .long("sparse-limit")
+                .value_name("SIZE")
+                .help("The longest hole read at the start of a sparse stream of a disk image before its data, which is how the NTFS change journal ($UsnJrnl:$J) is kept: the hole is as long as everything the journal ever held, the data its last megabytes. SIZE as in --stage-limit. Not given: 4T. A stream whose hole is longer is not staged and is named with E-STAGE-02. A value that is no size, or 0, is refused (E-ARG-06)"),
         )
         .arg(
             Arg::new("overwrite")

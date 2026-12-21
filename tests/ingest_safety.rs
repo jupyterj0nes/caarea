@@ -113,3 +113,52 @@ fn archives_with_the_same_name_do_not_overwrite_each_other() {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+/// A few kilobytes of archive can hold any number of bytes. One file is staged only up to
+/// `--stage-limit`: over it, the entry is not written at all, it is named with its code
+/// (`E-STAGE-01`) and the rest of the archive is read. The option raises the limit.
+#[test]
+fn an_entry_over_the_stage_limit_is_not_staged_and_is_said_with_its_code() {
+    let d = temp_dir("stage_limit");
+    let zip = d.join("triage.zip");
+    // two megabytes of one byte: some two kilobytes in the archive
+    let big = vec![b'\n'; 2 << 20];
+    let history = b"#1710766331\nid\n";
+    make_zip(&zip, &[("home/alice/.bash_history", history), ("var/log/auth.log", &big)]);
+    assert!(fs::metadata(&zip).unwrap().len() < 16 << 10, "the archive itself is small");
+    let run = |limit: Option<&str>, stage: &str| {
+        let out = d.join(format!("{stage}.csv"));
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_caarea"));
+        c.args(["-f", zip.to_str().unwrap(), "-o", out.to_str().unwrap(), "--stage-dir", d.join(stage).to_str().unwrap(), "-m", "linux"]);
+        if let Some(l) = limit {
+            c.args(["--stage-limit", l]);
+        }
+        let o = c.output().unwrap();
+        (o.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)), list_files(&d.join(stage)), fs::read_to_string(&out).unwrap_or_default())
+    };
+    // one megabyte a file: the log is over it
+    let (exit, said, staged, csv) = run(Some("1M"), "small");
+    assert_eq!(exit, 0, "{said}");
+    assert!(said.contains("[E-STAGE-01]") && said.contains("var/log/auth.log") && said.contains("--stage-limit"), "{said}");
+    assert!(staged.iter().any(|f| f.ends_with("home/alice/.bash_history")) && !staged.iter().any(|f| f.ends_with("auth.log")), "{staged:?}");
+    assert!(csv.contains("linux:shell:bash_history"), "what fits is still read: {csv}");
+    // the limit raised, and the limit as it comes: staged whole
+    for limit in [Some("4M"), None] {
+        let (exit, said, staged, _) = run(limit, if limit.is_some() { "raised" } else { "default" });
+        assert!(exit == 0 && !said.contains("E-STAGE-"), "{said}");
+        let log = staged.iter().find(|f| f.ends_with("var/log/auth.log")).expect("the log is staged");
+        let stage = d.join(if limit.is_some() { "raised" } else { "default" });
+        assert_eq!(fs::metadata(stage.join(log)).unwrap().len(), 2 << 20);
+    }
+    // a limit that is no size is refused before anything is read
+    for bad in ["lots", "0", "-5M", "1.5X"] {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea")).args(["-f", zip.to_str().unwrap(), "-o", d.join("no.csv").to_str().unwrap(), &format!("--stage-limit={bad}")]).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.code() == Some(2) && err.contains("[E-ARG-06]") && err.contains("--stage-limit"), "{bad}: {err}");
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea")).args(["-f", zip.to_str().unwrap(), "-o", d.join("no.csv").to_str().unwrap(), &format!("--sparse-limit={bad}")]).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.code() == Some(2) && err.contains("[E-ARG-06]") && err.contains("--sparse-limit"), "{bad}: {err}");
+    }
+    assert!(!d.join("no.csv").exists());
+    let _ = fs::remove_dir_all(&d);
+}
