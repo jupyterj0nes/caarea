@@ -375,25 +375,38 @@ pub fn carve_source(
             },
             SIG_JOURNAL => {
                 let Some(size) = linux::journal_size(window) else { return HitAction::Continue };
-                if !linux {
-                    return HitAction::SkipTo(offset + size);
+                // The header says how long the file is, and nothing else here vouches for
+                // it: journald asks for the file megabytes ahead of what it has written, a
+                // file in several runs has another file's clusters after its first one, and
+                // eight bytes of signature can be part of any text. What is taken, and
+                // stepped over, is the objects that follow the header one after the other.
+                let header_size = u64::from_le_bytes(window[0x58..0x60].try_into().unwrap_or_default());
+                let (end, objects) = linux::journal_objects(src, offset, header_size, size);
+                if objects == 0 {
+                    return HitAction::Continue;
                 }
-                let mut data = window[..window.len().min(size as usize)].to_vec();
-                while (data.len() as u64) < size {
-                    let want = (size - data.len() as u64).min(4 << 20) as usize;
-                    match src.read_block(offset + data.len() as u64, want) {
-                        Ok(b) if !b.is_empty() => data.extend_from_slice(&b),
-                        _ => break,
-                    }
+                if !linux {
+                    return HitAction::SkipTo(offset + end);
                 }
                 let dir = out_dir.join(format!("journal_{:012x}", offset)).join("var").join("log").join("journal").join("carved");
-                if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(dir.join(format!("carved_{:x}.journal", offset)), &data).is_ok() {
+                let written = std::fs::create_dir_all(&dir).ok().and_then(|_| std::fs::File::create(dir.join(format!("carved_{:x}.journal", offset))).ok()).map(|mut file| {
+                    use std::io::Write;
+                    let mut done = 0u64;
+                    while done < end {
+                        match src.read_block(offset + done, (end - done).min(4 << 20) as usize) {
+                            Ok(b) if !b.is_empty() && file.write_all(&b).is_ok() => done += b.len() as u64,
+                            _ => break,
+                        }
+                    }
+                    done
+                });
+                if let Some(bytes) = written.filter(|b| *b > header_size) {
                     stats.journals += 1;
                     let mut prov = tag(offset);
-                    prov.detail = format!("{} journal {} bytes", prov.detail, data.len());
+                    prov.detail = format!("{} journal {} bytes", prov.detail, bytes);
                     dirs.push((out_dir.join(format!("journal_{:012x}", offset)), prov));
                 }
-                HitAction::SkipTo(offset + size)
+                HitAction::SkipTo(offset + end)
             }
             _ => {
                 let parsed = std::panic::catch_unwind(|| prefetch::parse(window)).ok().and_then(|r| r.ok());
@@ -801,4 +814,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out_dir);
         let _ = std::fs::remove_dir_all(&out_linux);
     }
+    /// A journal file as journald writes it: a header of 256 bytes that says how long the
+    /// file is (`arena` bytes after the header, most of them not written yet), then one
+    /// entry with these fields.
+    fn journal(arena: u64, fields: &[&str], realtime: u64) -> Vec<u8> {
+        let mut j = vec![0u8; 0x100];
+        j[..8].copy_from_slice(linux::JOURNAL_MAGIC);
+        j[0x58..0x60].copy_from_slice(&0x100u64.to_le_bytes());
+        j[0x60..0x68].copy_from_slice(&arena.to_le_bytes());
+        let object = |kind: u8, body: &[u8]| {
+            let mut o = vec![kind, 0, 0, 0, 0, 0, 0, 0];
+            o.extend_from_slice(&(16 + body.len() as u64).to_le_bytes());
+            o.extend_from_slice(body);
+            o.resize(o.len().div_ceil(8) * 8, 0);
+            o
+        };
+        let mut items = Vec::new();
+        for f in fields {
+            items.extend_from_slice(&(j.len() as u64).to_le_bytes());
+            items.extend_from_slice(&[0u8; 8]);
+            j.extend(object(1, &[&[0u8; 48][..], f.as_bytes()].concat()));
+        }
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&1u64.to_le_bytes());
+        entry.extend_from_slice(&realtime.to_le_bytes());
+        entry.extend_from_slice(&[0u8; 32]);
+        entry.extend(items);
+        j.extend(object(3, &entry));
+        j
+    }
+
+    /// The header of a journal says how long the file is, and journald asks for the file
+    /// eight megabytes at a time: most of that length holds no object yet, and on a disk the
+    /// clusters after the first run are another file's. Only the objects that follow the
+    /// header one after the other are the journal: they are what is written out and what
+    /// the scan steps over. What lies after them is scanned like the rest of the disk, and
+    /// eight bytes that only look like a header hide nothing.
+    #[test]
+    fn a_journal_is_carved_as_far_as_its_objects_go_and_hides_nothing_after_them() {
+        let sudo = |user: &str, command: &str| vec!["_COMM=sudo".to_string(), "_HOSTNAME=web01".to_string(), format!("MESSAGE={user} : TTY=pts/0 ; PWD=/home/{user} ; USER=root ; COMMAND={command}")];
+        let fields = |v: &[String]| -> Vec<u8> { journal(8 << 20, &v.iter().map(|s| s.as_str()).collect::<Vec<_>>(), 1_793_091_662_000_000) };
+        let (first, second) = (fields(&sudo("alice", "/usr/bin/id -u")), fields(&sudo("bob", "/usr/bin/cat /etc/shadow")));
+        let mut disk = vec![0u8; 4 << 20];
+        let mut put = |at: usize, bytes: &[u8]| disk[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0x10000, &first);
+        // inside the eight megabytes the first header speaks of: a line of an access log, a
+        // line of the program compatibility log, and a second journal
+        put(0x80000, b"10.0.0.9 - - [23/Sep/2026:15:54:00 +0200] \"POST /up.php HTTP/1.1\" 200 12\n");
+        put(0x90000, b"C:\\Tools\\procexp64.exe|2026-10-27 09:01:02.123\r\n");
+        put(0x100000, &second);
+        // eight bytes that look like a header, a length of a gigabyte, and no object after them
+        let mut fake = journal(1 << 30, &[], 0)[..0x100].to_vec();
+        fake.extend_from_slice(b"the signature of a journal file is LPKSHHRH, said a manual page");
+        put(0x200000, &fake);
+        put(0x280000, b"10.0.0.9 - - [23/Sep/2026:15:55:00 +0200] \"POST /sh.php HTTP/1.1\" 200 12\n");
+
+        let out_dir = std::env::temp_dir().join(format!("caarea_carve_journal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let mut src = MemorySource::from_bytes(disk.clone(), "disk.img");
+        let out = carve_source(&mut src, &out_dir, &HashSet::new(), &HashSet::new(), None, "web01", true, true, true);
+        assert_eq!((out.stats.journals, out.stats.web_lines), (2, 2), "{}", out.summary());
+        let journals: Vec<&(PathBuf, Provenance)> = out.dirs.iter().filter(|(d, _)| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("journal_"))).collect();
+        assert_eq!(journals.iter().map(|(_, p)| p.detail.clone()).collect::<Vec<_>>(), [format!("@0x10000 journal {} bytes", first.len()), format!("@0x100000 journal {} bytes", second.len())], "the bytes of its objects, not the eight megabytes of its header");
+        let mut commands = Vec::new();
+        for (dir, _) in &journals {
+            let file = dir.join("var").join("log").join("journal").join("carved");
+            let file = std::fs::read_dir(&file).unwrap().next().unwrap().unwrap().path();
+            let rows = crate::parsers::linux::journald::parse_file(&file, "web01");
+            commands.push(rows.iter().map(|e| (e.artifact.clone(), e.subject_username.clone(), e.commandline.clone().unwrap_or_default())).collect::<Vec<_>>());
+        }
+        assert_eq!(
+            commands,
+            vec![
+                vec![("linux:journal:sudo".to_string(), "alice".to_string(), "/usr/bin/id -u (CWD: /home/alice)".to_string())],
+                vec![("linux:journal:sudo".to_string(), "bob".to_string(), "/usr/bin/cat /etc/shadow (CWD: /home/bob)".to_string())],
+            ],
+            "each journal gives its own entry, once"
+        );
+        // a Windows source carves no journal, and a journal header still hides nothing there
+        let other = std::env::temp_dir().join(format!("caarea_carve_journal_win_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&other);
+        let mut src = MemorySource::from_bytes(disk, "disk.img");
+        let out = carve_source(&mut src, &other, &HashSet::new(), &HashSet::new(), None, "WS01", false, true, true);
+        assert_eq!((out.stats.journals, out.stats.pca_lines), (0, 1), "{}", out.summary());
+        for d in [out_dir, other] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
 }

@@ -11,6 +11,40 @@ use crate::parsers::evtx::Event;
 use crate::parsers::linux::{pacct, utmp};
 
 pub use blockcarve::linux::{journal_size, JOURNAL_MAGIC};
+
+/// How far the objects of a journal go: from the end of its header (`header_size` bytes
+/// after `start`), one object after the other, each rounded up to eight bytes, for as long
+/// as each is one (a type journald writes, 1 to 7; only compression flags; six reserved
+/// bytes at zero; a length of at least its own header that ends inside `size`, the length
+/// of the file its header gives, and inside the source). Gives the offset after the last
+/// such object, from `start`, and how many there were. None after the header: not a journal
+/// that can be told from eight bytes of text.
+///
+/// The length in the header is not a measure of what is on the disk: journald asks for the
+/// file megabytes ahead of what it has written, and a file in several runs has another
+/// file's clusters after its first one.
+pub fn journal_objects(src: &mut dyn blockcarve::BlockSource, start: u64, header_size: u64, size: u64) -> (u64, u64) {
+    const PIECE: u64 = 1 << 20;
+    let limit = size.min(src.size().saturating_sub(start));
+    let (mut at, mut objects) = (header_size, 0u64);
+    let (mut piece, mut piece_at): (Vec<u8>, u64) = (Vec::new(), 0);
+    while at.checked_add(16).is_some_and(|end| end <= limit) {
+        if at < piece_at || at + 16 > piece_at + piece.len() as u64 {
+            match src.read_block(start + at, PIECE.min(limit - at) as usize) {
+                Ok(b) if b.len() >= 16 => (piece, piece_at) = (b, at),
+                _ => break,
+            }
+        }
+        let h = &piece[(at - piece_at) as usize..][..16];
+        let length = u64::from_le_bytes(h[8..16].try_into().unwrap_or_default());
+        if !(1..=7).contains(&h[0]) || h[1] & !0x07 != 0 || h[2..8] != [0u8; 6] || length < 16 || length > limit - at {
+            break;
+        }
+        objects += 1;
+        at += length.div_ceil(8) * 8;
+    }
+    (at.min(limit), objects)
+}
 const AUDIT_NEEDLE: &[u8] = b" msg=audit(";
 const MAX_LINE: usize = 8192;
 

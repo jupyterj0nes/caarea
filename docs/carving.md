@@ -13,7 +13,7 @@
 | `$I30` index blocks (`INDX`) | fixups, then the entries left in the slack after a deletion | the deleted child's name and times |
 | USN journal records | coherent length, version 2 or 3, plausible time, printable name | the same rows as the live journal: Prefetch runs, drops, renames, deletions, log truncation |
 | Prefetch (`MAM`, `SCCA`) | the file decompresses and parses | one row per run |
-| systemd journal files (`LPKSHHRH`) | header with the file's own size | the file, read by the journal parser (Linux images and blobs) |
+| systemd journal files (`LPKSHHRH`) | header, then at least one object that follows it (a type journald writes, reserved bytes at zero, a length that fits) | the header and the objects that follow it one after the other, read by the journal parser (Linux images and blobs). The length the header gives is not used as a measure: journald asks for the file megabytes ahead of what it has written, and a file in several runs has another file's clusters after its first one. The scan goes on right after the last object, so what lies inside the length the header speaks of is still carved |
 | `pacct` records | version 3, printable command, start time between 2000 and 2040, small ids | one row per process, same columns as the live parser |
 | utmp records | session type, printable user and line, plausible time, zero padding | logins, logouts, boots |
 | auditd lines | `type=... msg=audit(<10-digit epoch>...)` at the start of a text run | assembled like `audit.log`: `execve` with argv and cwd, `USER_CMD` |
