@@ -681,7 +681,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         all_events.extend(dir_events);
     }
 
-    // Process individual files
+    // Process individual files. A hive without a computer name of its own (NTUSER.DAT,
+    // Amcache.hve, SOFTWARE) and a Windows artifact given alone take it from a SYSTEM hive
+    // given with -f in the same run: the one in the same folder, else the one name every
+    // SYSTEM given says. SYSTEM hives of two hosts and none next to it: `Unknown` stays.
+    let file_hosts = system_hosts_given(&workspace.files);
     for file in &workspace.files {
         let path = Path::new(file);
         let rows_before = all_events.len();
@@ -719,6 +723,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 all_events.extend(linux_events);
             }
             FileRoute::Skip(why) => log_message(silent, &why),
+        }
+        // each row says the file it came from, as a row of a folder does (a Linux file has
+        // said it already), and a row without its host takes the one of a SYSTEM given
+        let rows = &mut all_events[rows_before..];
+        utils::stamp_source_file(rows, &utils::source_file_name(path, path));
+        if let Some(host) = host_for_file(path, &file_hosts) {
+            for e in rows.iter_mut().filter(|e| e.computer == "Unknown") {
+                e.computer = host.clone();
+            }
         }
         targets_done += 1;
         progress::emit("target_done", serde_json::json!({"n": targets_done, "of": targets_total, "target": file, "rows": all_events.len() - rows_before, "total": all_events.len()}));
@@ -875,9 +888,48 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+
+/// The computer name each SYSTEM hive given with -f says, with the folder it is in.
+fn system_hosts_given(files: &[String]) -> Vec<(std::path::PathBuf, String)> {
+    files
+        .iter()
+        .map(Path::new)
+        .filter(|p| registry::is_system_hive_name(p))
+        .filter_map(|p| registry::detect_computer_name(p).map(|c| (p.parent().map(Path::to_path_buf).unwrap_or_default(), c)))
+        .collect()
+}
+
+/// The host of a file given with -f that does not say its own: the SYSTEM hive in its folder,
+/// else the one name all the SYSTEM hives given agree on. None when none was given, or they
+/// name two hosts and none is next to the file.
+fn host_for_file(path: &Path, hosts: &[(std::path::PathBuf, String)]) -> Option<String> {
+    let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    if let Some((_, c)) = hosts.iter().find(|(f, _)| *f == folder) {
+        return Some(c.clone());
+    }
+    let first = hosts.first()?;
+    hosts.iter().all(|(_, c)| c.eq_ignore_ascii_case(&first.1)).then(|| first.1.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_given_alone_takes_the_host_of_the_system_hive_given_with_it() {
+        let h = |dir: &str, name: &str| (std::path::PathBuf::from(dir), name.to_string());
+        let amcache = Path::new("/ev/Windows/AppCompat/Programs/Amcache.hve");
+        // none given: nothing to take
+        assert_eq!(host_for_file(amcache, &[]), None);
+        // one given, in another folder: it is the only host there is
+        assert_eq!(host_for_file(amcache, &[h("/ev/Windows/System32/config", "WS01")]).as_deref(), Some("WS01"));
+        // two hosts: the one next to the file, else none
+        let two = [h("/a/config", "WS01"), h("/b/config", "SRV01")];
+        assert_eq!(host_for_file(Path::new("/b/config/SOFTWARE"), &two).as_deref(), Some("SRV01"));
+        assert_eq!(host_for_file(amcache, &two), None);
+        // one host written two ways is one host
+        assert_eq!(host_for_file(amcache, &[h("/a", "WS01"), h("/b", "ws01")]).as_deref(), Some("WS01"));
+    }
 
     fn ev(ts: &str, proc_name: &str, cmd: &str, pid: u32) -> Event {
         Event {

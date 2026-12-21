@@ -97,7 +97,7 @@ pub fn build_cli() -> Command {
                 .short('f')
                 .long("file")
                 .value_name("PATH")
-                .help("Single artifact, archive or disk image to process: EVTX, hive, E01/RAW/VMDK/VHD(X)/QCOW2 or any file whose content is a disk image (a cloud snapshot with no extension), ZIP/TAR, log (repeatable)")
+                .help("Single artifact, archive or disk image to process: EVTX, hive, E01/RAW/VMDK/VHD(X)/QCOW2 or any file whose content is a disk image (a cloud snapshot with no extension), ZIP/TAR, log (repeatable). Each row says the file it came from in source_file. A file that does not name its computer (NTUSER.DAT, Amcache.hve, SOFTWARE, a Prefetch) takes the ComputerName of a SYSTEM hive given with -f in the same run: the one in its folder, else the one name all of them say; SYSTEM hives of two computers and none next to it leave Unknown")
                 .action(ArgAction::Append),
         )
         .arg(

@@ -47,7 +47,7 @@ caarea [OPTIONS] --output <PATH>
 | A running Linux host (as root) | `caarea -f /dev/sda1 -o out.csv` |
 | Triage packages (KAPE, Velociraptor, UAC, Cortex XDR, CyLR), zipped or not | `caarea -d /path/to/packages -o out.csv` |
 | A folder you collected by hand (`C:\Windows\System32\winevt\Logs`, `/var/log`, ...) | `caarea -d /path/to/folder -o out.csv` |
-| Single files (an EVTX, a hive, an `audit.log`) | `caarea -f Security.evtx -f SYSTEM -f audit.log -o out.csv` |
+| Single files (an EVTX, a hive, an `audit.log`). Each row names its file in `source_file`; a file that does not name its computer (NTUSER.DAT, Amcache.hve, SOFTWARE) takes it from a SYSTEM hive given with it: the one in its folder, else the one name they all say, else `Unknown` | `caarea -f Security.evtx -f SYSTEM -f Amcache.hve -f audit.log -o out.csv` |
 | A pagefile, a memory dump, a blob of unallocated clusters | `caarea -f pagefile.sys -o out.csv --carve` |
 
 `-d` and `-f` repeat and mix. `-m` runs one parser family only (`evtx`, `registry`, `windows` for Prefetch and the other Windows file artifacts, `linux`), which is also the way to get one CSV per family when you need to know which source a row came from.
