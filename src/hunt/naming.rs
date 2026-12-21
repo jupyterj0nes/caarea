@@ -54,10 +54,27 @@ fn names_no_program(e: &Event) -> bool {
     e.artifact.starts_with("linux:web:") && e.commandline.as_deref().is_some_and(|c| c.contains("(Status: 4") || c.contains("(Status: 5"))
 }
 
-/// What the row says the file did: an NTFS row is a write, anything else a run.
+/// What the row proves of the file it names, as the title of a finding says it. A finding
+/// must not say "ran" of a row that is not a run:
+/// - the file system (`ntfs:*`) says a file was written;
+/// - Amcache, Syscache and ShimCache say a file was there (ShimCache says it ran only where
+///   the Windows that wrote it kept the flag and the flag is set);
+/// - a service, an autorun, a task as it is registered and a compatibility layer say what is
+///   set to run, not that it did;
+/// - a Recent shortcut, a Jump List, RecentDocs and Office's trusted documents say a file was
+///   opened;
+/// - everything else this tool takes is evidence of a run.
 fn verb(e: &Event) -> &'static str {
-    if e.artifact.starts_with("ntfs:") {
+    let a = crate::provenance::artifact_base(&e.artifact);
+    let is = |prefix: &str| a == prefix || a.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(':'));
+    if is("ntfs") {
         "was written to"
+    } else if is("registry:amcache") || is("registry:syscache") || (is("registry:shimcache") && !e.commandline.as_deref().is_some_and(|c| c.contains("Executed: True"))) {
+        "was in"
+    } else if ["registry:services", "registry:runkeys", "registry:persistence", "registry:tasks:registered", "registry:appcompat:layers", "task:xml", "evtx:7045", "evtx:4697", "evtx:4698", "evtx:4699", "evtx:4700", "evtx:4701", "evtx:4702", "evtx:taskscheduler:106", "evtx:taskscheduler:140", "evtx:taskscheduler:141", "evtx:taskscheduler:142", "wmi:event_filter", "linux:cron:scheduled_job", "linux:systemd:service", "linux:systemd:timer"].iter().any(|p| is(p)) {
+        "is set to run from"
+    } else if is("lnk") || is("jumplist") || is("registry:recentdocs") || is("registry:msoffice") || is("linux:gui:recently_used") || is("linux:editor:vim_file_edit") {
+        "was opened from"
     } else {
         "ran from"
     }
@@ -255,9 +272,14 @@ fn linux_rules(events: &[Event], tree: &ProcessTree, i: usize, out: &mut Vec<Fin
     if !raw.starts_with('/') && !is_process_record {
         return;
     }
+    // a request to a web server names a page by its address, not a file of the host by its
+    // path: `/tmp/x.php` asked of a server is not in `/tmp`. Its name is judged, its folder is not
+    let web = e.artifact.starts_with("linux:web:");
     // a bare name is a whole name even with a slash in it (`kworker/u8:2`); in a path a
     // bracketed name is one component (`/tmp/[kworker/0:1]`)
-    let (dir, name) = if !raw.starts_with('/') {
+    let (dir, name) = if web {
+        (String::new(), raw.rsplit('/').next().unwrap_or(&raw).to_string())
+    } else if !raw.starts_with('/') {
         (String::new(), raw.clone())
     } else if let Some(b) = raw.find('[') {
         (raw[..b].trim_end_matches('/').to_string(), raw[b..].to_string())
@@ -282,7 +304,7 @@ fn linux_rules(events: &[Event], tree: &ProcessTree, i: usize, out: &mut Vec<Fin
             "The name is displayed differently from how it is spelled. Nothing legitimate ships with one.".to_string(),
         );
     }
-    if names::is_kernel_thread_name(&name) && (e.artifact.starts_with("linux:audit:execve") || raw.starts_with('/')) {
+    if !web && names::is_kernel_thread_name(&name) && (e.artifact.starts_with("linux:audit:execve") || raw.starts_with('/')) {
         push(
             "NAM-FAKE-KERNEL",
             "",
@@ -390,6 +412,45 @@ mod tests {
             parentprocessname: String::new(),
             meta: None,
         }
+    }
+
+    /// A finding says what its row proves: "ran" only for a row that is a run.
+    #[test]
+    fn a_title_says_ran_only_of_a_row_that_is_a_run() {
+        let title = |artifact: &str, name: &str, cmd: Option<&str>| {
+            let events = vec![Event { commandline: cmd.map(str::to_string), ..ev(artifact, name) }];
+            let tree = ProcessTree::build(&events);
+            run(&events, &tree).into_iter().find(|f| f.rule_id == "PATH-SCRATCH").map(|f| f.title).unwrap_or_else(|| panic!("{} {}", artifact, name))
+        };
+        let exe = r"C:\Users\Public\upd.exe";
+        // a run
+        for artifact in ["evtx:4688", "evtx:sysmon:1", "prefetch", "registry:bam", "registry:userassist", "srum:app", "recentfilecache", "registry:tasks:last_start"] {
+            assert_eq!(title(artifact, exe, None), "upd.exe ran from Users\\Public", "{}", artifact);
+        }
+        // the file was there: Amcache and ShimCache do not say it ran
+        for (artifact, cmd) in [("registry:amcache:file", None), ("registry:shimcache", Some("Position: 3, Executed: Unknown/NotRecorded")), ("registry:shimcache", Some("Position: 3, Executed: False")), ("registry:syscache", None)] {
+            assert_eq!(title(artifact, exe, cmd), "upd.exe was in Users\\Public", "{}", artifact);
+        }
+        // ...unless the ShimCache of an older Windows says it did
+        assert_eq!(title("registry:shimcache", exe, Some("Position: 3, Executed: True")), "upd.exe ran from Users\\Public");
+        // set to run: a service, an autorun, a task as registered
+        for artifact in ["registry:services", "registry:tasks:registered", "task:xml", "registry:persistence:ifeo"] {
+            assert_eq!(title(artifact, exe, None), "upd.exe is set to run from Users\\Public", "{}", artifact);
+        }
+        // opened: a Recent shortcut, a Jump List entry
+        for artifact in ["lnk", "jumplist:automatic"] {
+            assert_eq!(title(artifact, exe, None), "upd.exe was opened from Users\\Public", "{}", artifact);
+        }
+        // written: the file system
+        assert_eq!(title("ntfs:usn:file_create", exe, None), "upd.exe was written to Users\\Public");
+        // the state of the evidence does not change what the row is
+        assert_eq!(title("registry:amcache:file:vss [2026-09-04T08:12:53Z]", exe, None), "upd.exe was in Users\\Public");
+        // Linux: a request to a web server names a page, not a file of the host
+        let web = vec![Event { commandline: Some("GET /tmp/x.php?cmd=id (Status: 200, Client: 10.0.0.9)".to_string()), ..ev("linux:web:command_injection", "/tmp/x.php") }, ev("linux:audit:execve", "/tmp/x")];
+        let tree = ProcessTree::build(&web);
+        let found = run(&web, &tree);
+        assert!(found.iter().all(|f| f.row == 1), "{:?}", found.iter().map(|f| (&f.artifact, &f.title)).collect::<Vec<_>>());
+        assert!(found.iter().any(|f| f.title == "x ran from /tmp"), "{:?}", found.iter().map(|f| &f.title).collect::<Vec<_>>());
     }
 
     fn hits(events: &[Event]) -> Vec<(&'static str, u8)> {
