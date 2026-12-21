@@ -527,7 +527,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let outputs = [("--output", Some(output)), ("--process-tree-output", procs_csv.as_ref()), ("--hunt-output", hunt_csv.as_ref())];
     for (n, (name, path)) in outputs.iter().enumerate() {
         let Some(path) = path else { continue };
-        if let Some((other, _)) = outputs[..n].iter().find(|(_, p)| p.is_some_and(|p| cli::normalize_path(p) == cli::normalize_path(path))) {
+        if let Some(why) = cli::output_is_evidence(name, path, &directories, &files) {
+            return Err(cli::ArgError(why).into());
+        }
+        if let Some((other, _)) = outputs[..n].iter().find(|(_, p)| p.is_some_and(|p| cli::same_file(p, path))) {
             return Err(cli::refused(cli::E_ARG_PLACE, format!("{} names the same file as {} ('{}'): each output needs a file of its own", name, other, path)).into());
         }
     }

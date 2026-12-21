@@ -22,6 +22,9 @@ pub const E_ARG_VALUE: &str = "E-ARG-06";
 pub const E_ARG_PLACE: &str = "E-ARG-07";
 /// A file to write is already there and `--overwrite` was not given.
 pub const E_ARG_EXISTS: &str = "E-ARG-08";
+/// An output is one of the evidence files read, or a file already inside an evidence
+/// folder: never written, `--overwrite` or not.
+pub const E_ARG_EVIDENCE: &str = "E-ARG-09";
 
 /// An option that cannot be honoured. Its text starts with its code in brackets; the
 /// command ends with exit code 2 before anything is read or written.
@@ -69,8 +72,11 @@ const AFTER_HELP: &str = "Exit codes:
                  --ui-filter that cannot be read
        E-ARG-07  the evidence or the place of an output: no -d and no -f, no -o, a folder or a file that
                  is not there, an output in a folder that is not there, two outputs (-o,
-                 --process-tree-output, --hunt-output) that name one file
-       E-ARG-08  a file to write is already there and --overwrite was not given";
+                 --process-tree-output, --hunt-output) that name one file, however each is
+                 written (a.csv and ./a.csv, a link and what it points at)
+       E-ARG-08  a file to write is already there and --overwrite was not given
+       E-ARG-09  an output is one of the evidence files read (-f), or a file already inside an
+                 evidence folder (-d): never written, with --overwrite or without it";
 
 /// Function to define CLI arguments
 pub fn build_cli() -> Command {
@@ -617,8 +623,104 @@ pub fn validate_input(
     Ok(())
 }
 
-/// Normalize paths (convert to absolute)
+/// Normalize paths (convert to absolute): the same text for every way of writing one place
+/// (`./a.csv` and `a.csv`, `dir/../a.csv`, a link and what it points at). A file not made
+/// yet is its folder made whole, with its name.
 pub fn normalize_path(path: &str) -> String {
-    let abs_path = std::fs::canonicalize(path).unwrap_or_else(|_| env::current_dir().unwrap_or_default().join(path));
-    abs_path.display().to_string()
+    whole_path(Path::new(path)).display().to_string()
+}
+
+fn whole_path(p: &Path) -> std::path::PathBuf {
+    if let Ok(w) = std::fs::canonicalize(p) {
+        return w;
+    }
+    let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    match (std::fs::canonicalize(dir), p.file_name()) {
+        (Ok(d), Some(name)) => d.join(name),
+        _ => env::current_dir().unwrap_or_default().join(p),
+    }
+}
+
+/// Whether two paths name one file: one place written two ways, or two names of one file
+/// (a hard link) when both are there.
+pub fn same_file(a: &str, b: &str) -> bool {
+    if normalize_path(a) == normalize_path(b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+    }
+    false
+}
+
+/// Why an output may not be written whatever `--overwrite` says: it is one of the evidence
+/// files read (`-f`), or a file already inside an evidence folder (`-d`). `None` when it is
+/// neither. A raw volume (`\\.\C:`) is not a file to compare.
+pub fn output_is_evidence(name: &str, output: &str, directories: &Option<Vec<String>>, files: &Option<Vec<String>>) -> Option<String> {
+    if let Some(f) = files.iter().flatten().filter(|f| !crate::ingest::live::is_live_volume(f)).find(|f| same_file(output, f)) {
+        return Some(format!("[{}] {} '{}' is the evidence file '{}': it would be written over. Name another file for the output", E_ARG_EVIDENCE, name, output, f));
+    }
+    if Path::new(output).exists() {
+        let here = whole_path(Path::new(output));
+        if let Some(d) = directories.iter().flatten().find(|d| here.starts_with(whole_path(Path::new(d)))) {
+            return Some(format!("[{}] {} '{}' is a file inside the evidence folder '{}' and may be evidence: it would be written over. Name a file outside it", E_ARG_EVIDENCE, name, output, d));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod output_place_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("caarea_place_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        d
+    }
+
+    fn s(p: &std::path::Path) -> String {
+        p.display().to_string()
+    }
+
+    #[test]
+    fn one_place_written_two_ways_is_one_file_made_or_not() {
+        let d = scratch("ways");
+        let a = d.join("a.csv");
+        for other in [d.join(".").join("a.csv"), d.join("sub").join("..").join("a.csv")] {
+            assert!(same_file(&s(&a), &s(&other)), "not made yet: {}", other.display());
+        }
+        std::fs::write(&a, "x").unwrap();
+        assert!(same_file(&s(&a), &s(&d.join(".").join("a.csv"))), "made");
+        assert!(!same_file(&s(&a), &s(&d.join("b.csv"))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_and_a_hard_link_are_the_file_they_name() {
+        let d = scratch("links");
+        let ev = d.join("MFT");
+        std::fs::write(&ev, "FILE0").unwrap();
+        std::os::unix::fs::symlink(&ev, d.join("soft")).unwrap();
+        std::fs::hard_link(&ev, d.join("hard")).unwrap();
+        let files = Some(vec![s(&ev)]);
+        for out in ["soft", "hard"] {
+            let why = output_is_evidence("--output", &s(&d.join(out)), &None, &files);
+            assert!(why.is_some_and(|w| w.starts_with("[E-ARG-09]")), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_new_file_in_an_evidence_folder_is_no_evidence_one_there_is() {
+        let d = scratch("folder");
+        let dirs = Some(vec![s(&d)]);
+        assert!(output_is_evidence("--output", &s(&d.join("new.csv")), &dirs, &None).is_none());
+        std::fs::write(d.join("sub").join("Amcache.hve"), "regf").unwrap();
+        assert!(output_is_evidence("--output", &s(&d.join("sub").join("Amcache.hve")), &dirs, &None).is_some_and(|w| w.contains("evidence folder")));
+    }
 }

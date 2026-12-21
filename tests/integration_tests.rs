@@ -231,6 +231,11 @@ fn an_option_that_cannot_be_honoured_ends_with_its_number_and_exit_code_2() {
     let missing = d.join("none").join("t.csv");
     let (missing, no_dir) = (missing.to_str().unwrap(), d.join("none"));
     let no_dir = no_dir.to_str().unwrap();
+    let evidence_file = d.join("ev").join("readme.txt");
+    let evidence_file = evidence_file.to_str().unwrap();
+    let dotted_out = d.join(".").join("t.csv").display().to_string();
+    let up_out = d.join("ev").join("..").join("t.csv").display().to_string();
+    let dotted_evidence = d.join("ev").join(".").join("readme.txt").display().to_string();
     let call = |args: &[&str], env: &[(&str, &str)]| {
         let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_caarea"));
         c.args(args).env_remove("RAYON_NUM_THREADS");
@@ -303,6 +308,14 @@ fn an_option_that_cannot_be_honoured_ends_with_its_number_and_exit_code_2() {
         (with(&["--process-tree-output", out]), "E-ARG-07", "--process-tree-output"),
         (with(&["--hunt", "--hunt-output", out]), "E-ARG-07", "--hunt-output"),
         (with(&["--hunt", "--hunt-output", there, "--process-tree-output", there, "--overwrite"]), "E-ARG-07", "--hunt-output"),
+        // one file written two ways is still one file
+        (with(&["--hunt", "--hunt-output", &dotted_out]), "E-ARG-07", "--hunt-output"),
+        (with(&["--process-tree-output", &up_out]), "E-ARG-07", "--process-tree-output"),
+        // the evidence itself, --overwrite or not
+        (own(&["-f", evidence_file, "-o", evidence_file, "--overwrite"]), "E-ARG-09", "evidence file"),
+        (own(&["-f", evidence_file, "-o", &dotted_evidence]), "E-ARG-09", "evidence file"),
+        (own(&["-d", ev, "-o", evidence_file, "--overwrite"]), "E-ARG-09", "evidence folder"),
+        (with(&["--hunt", "--hunt-output", evidence_file, "--overwrite"]), "E-ARG-09", "evidence folder"),
         // a file that is there and no --overwrite
         (own(&["-d", ev, "-o", there]), "E-ARG-08", "--overwrite"),
         (with(&["--process-tree-output", there]), "E-ARG-08", "--overwrite"),
@@ -324,10 +337,11 @@ fn an_option_that_cannot_be_honoured_ends_with_its_number_and_exit_code_2() {
     // none of them wrote, removed or changed anything
     assert!(!d.join("t.csv").exists() && !d.join("t.caarea").exists() && !d.join("none").exists());
     assert_eq!(std::fs::read_to_string(d.join("there.csv")).unwrap(), "kept");
+    assert_eq!(std::fs::read_to_string(d.join("ev").join("readme.txt")).unwrap(), "nothing to read", "the evidence is untouched");
     // --help and --version are no error; each code is in the help, with what it means
     let (exit, help, _) = call(&["--help"], &[]);
     assert_eq!(exit, 0);
-    for code in ["E-ARG-01", "E-ARG-02", "E-ARG-03", "E-ARG-04", "E-ARG-05", "E-ARG-06", "E-ARG-07", "E-ARG-08"] {
+    for code in ["E-ARG-01", "E-ARG-02", "E-ARG-03", "E-ARG-04", "E-ARG-05", "E-ARG-06", "E-ARG-07", "E-ARG-08", "E-ARG-09"] {
         assert!(help.contains(code), "--help does not explain {code}");
     }
     assert!(help.contains("Exit code") || help.contains("exit code"), "--help says the exit codes");
