@@ -33,10 +33,10 @@ A carved row must carry its own time and prove itself with no file system around
 
 | Artifact | Why not |
 | :--- | :--- |
-| Scheduled task XML, shortcuts (`.lnk`), Jump Lists, PSReadLine history, RecentFileCache | the row's time is the file's modification time, which is in the `$MFT` record and not in the content: a carved copy has no time of its own (the freed `$MFT` record itself is carved, and names the file) |
+| Shortcuts (`.lnk`), Jump Lists, PSReadLine history, RecentFileCache | the row's time is the file's modification time, which is in the `$MFT` record and not in the content: a carved copy has no time of its own (the freed `$MFT` record itself is carved, and names the file) |
 | syslog, `secure`, `auth.log`, cron logs | lines carry no year |
 | dpkg, apt, yum logs, cloud-init | local time with no zone in the line |
-| SRUM, Windows Timeline, the WMI repository | databases of pages (ESE, SQLite, the repository's own): a page alone does not say which table or record it belongs to |
+| SRUM, Windows Timeline | databases of pages (ESE, SQLite): a page alone does not say which table or record it belongs to |
 | A Defender behaviour-monitoring block with no `ProcessCreationTime`, or one that lost its first line | the block has no time in front of it: the only time of its own is the creation time of the process it names. In a live log such a block takes the time of the line before it; a carved block has no line before it |
 | Compressed text whose clusters are not one after the other on the disk | LZNT1 has no checksum and a unit does not say where its next cluster is: the chunks are read while they follow each other and each gives its 4096 bytes, and the text ends at the last whole line before the gap |
 | web access log lines with no zone in the time | local time with no zone in the line |

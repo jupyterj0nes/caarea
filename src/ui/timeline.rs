@@ -31,8 +31,6 @@ pub fn lane_of(artifact: &str) -> usize {
         6
     } else if has(":msi:") || has("installed_program") || has(":package:") {
         5
-    } else if a.starts_with("registry:persistence:") {
-        3
     } else if a.starts_with("timeline:") || matches!(a, "evtx:sysmon:6" | "evtx:sysmon:7") {
         2
     } else if a == "evtx:sysmon:11" {
@@ -1139,9 +1137,8 @@ mod tests {
             ("srum:app_resource", "Traces of a run"),
             ("wer", "Traces of a run"),
             ("evtx:7045", "Services, tasks, autoruns"),
-            ("registry:services", "Services, tasks, autoruns"),
-            ("registry:runkeys", "Services, tasks, autoruns"),
-            ("task:xml", "Services, tasks, autoruns"),
+            ("registry:tasks:last_start", "Services, tasks, autoruns"),
+            ("linux:systemd:timer_triggered", "Services, tasks, autoruns"),
             ("linux:journal:cron", "Services, tasks, autoruns"),
             ("evtx:wmi:5861", "Services, tasks, autoruns"),
             ("defender:mplog:bm", "Security products"),
@@ -1150,8 +1147,6 @@ mod tests {
             ("linux:package:dpkg", "Installs"),
             ("registry:installed_program", "Installs"),
             ("ntfs:usn:file_create", "Files on disk"),
-            ("registry:persistence:winlogon_shell", "Services, tasks, autoruns"),
-            ("registry:persistence:ifeo_debugger", "Services, tasks, autoruns"),
             ("timeline:activity", "Traces of a run"),
             ("evtx:sysmon:11", "Files on disk"),
             ("evtx:sysmon:7", "Traces of a run"),

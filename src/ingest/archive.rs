@@ -106,8 +106,7 @@ pub fn is_relevant_artifact(entry_name: &str) -> bool {
         return true;
     }
 
-    // Windows file artifacts: PowerShell history, WER reports, Defender logs, PCA logs,
-    // scheduled task definitions (extension-less files under a Tasks folder)
+    // Windows file artifacts: PowerShell history, WER reports, Defender logs, PCA logs
     if file_name == "consolehost_history.txt"
         || file_name == "report.wer"
         || ((file_name.starts_with("mplog-") || file_name.starts_with("mpdetection-")) && file_name.ends_with(".log"))
@@ -119,11 +118,7 @@ pub fn is_relevant_artifact(entry_name: &str) -> bool {
         || file_name == "activitiescache.db"
         || file_name == "activitiescache.db-wal"
         || file_name == "recentfilecache.bcf"
-        || file_name == "objects.data"
         || (file_name.starts_with("pcageneraldb") && file_name.ends_with(".txt"))
-        || lower.contains("/tasks/")
-        || lower.starts_with("tasks/")
-        || file_name.ends_with(".xml")
     {
         return true;
     }
@@ -185,13 +180,6 @@ pub fn is_relevant_artifact(entry_name: &str) -> bool {
 
     // Linux package management
     if file_name.contains("installtime") {
-        return true;
-    }
-
-    // Linux scheduled jobs & persistence (cron.d, spool/cron, systemd units)
-    if lower.contains("cron.d/") || lower.contains("spool/cron/") || lower.contains("crontabs/") || lower.contains("systemd/system/")
-        || lower.contains("init.d/") || file_name == "crontab" || file_name == "rc.local"
-    {
         return true;
     }
 
@@ -868,7 +856,7 @@ fn unpack_zip(zip_path: &Path, target_dir: &Path, silent: bool, keep: &dyn Fn(&s
             Ok(out_file) => {
                 staged += 1;
                 // the entry's own modification time, not the moment of extraction: the parsers
-                // that fall back on the file time (cron, systemd units) must see the host's
+                // that fall back on the file time (timer stamps, histories) must see the host's
                 let m = entry.last_modified();
                 if let Some(t) = chrono::NaiveDate::from_ymd_opt(m.year() as i32, m.month() as u32, m.day() as u32)
                     .and_then(|d| d.and_hms_opt(m.hour() as u32, m.minute() as u32, m.second() as u32))
@@ -1032,7 +1020,6 @@ mod tests {
         assert!(is_relevant_artifact("[root]/var/log/syslog"));
         assert!(is_relevant_artifact("[root]/var/log/messages-20260101"));
         assert!(is_relevant_artifact("[root]/var/account/pacct"));
-        assert!(is_relevant_artifact("[root]/var/spool/cron/crontabs/root"));
         assert!(is_relevant_artifact("[root]/etc/timezone"));
         assert!(is_relevant_artifact("[root]/etc/localtime"));
         assert!(is_relevant_artifact("live_response/system/timedatectl_status.txt"));
@@ -1048,21 +1035,34 @@ mod tests {
             "[root]/var/log/pacman.log",
             "[root]/var/log/dnf.rpm.log",
             "[root]/var/lib/systemd/timers/stamp-apt-daily.timer",
-            "[root]/home/ana/.config/systemd/user/x.service",
             "[root]/var/log/httpd/ssl_access_log-20260101",
             "[root]/var/log/secure.1",
             "[root]/var/log/cron.2.gz",
             "[root]/var/log/apt/history.log.1.gz",
-            "[root]/var/spool/cron/tabs/root",
             "C/$Extend/$UsnJrnl-$J",
             "C/$MFT.bin",
-            "C/Windows/System32/Tasks/.NET Framework NGEN v4.0.30319",
-            "Tasks/updater.exe",
-            "export/evil-task.xml",
         ] {
             assert!(is_relevant_artifact(kept), "{}", kept);
         }
-        assert!(!is_relevant_artifact("[root]/etc/cron.allow"));
+        // what only says that something is set to run is not taken out of a package: cron
+        // tables, units, task definitions and the WMI repository are faramir's to read
+        for left in [
+            "[root]/etc/cron.allow",
+            "[root]/etc/crontab",
+            "[root]/etc/cron.d/backup",
+            "[root]/var/spool/cron/crontabs/root",
+            "[root]/var/spool/cron/tabs/root",
+            "[root]/etc/systemd/system/x.service",
+            "[root]/etc/systemd/system/x.timer",
+            "[root]/home/alice/.config/systemd/user/x.service",
+            "[root]/etc/rc.local",
+            "C/Windows/System32/Tasks/.NET Framework NGEN v4.0.30319",
+            "Tasks/updater.exe",
+            "export/evil-task.xml",
+            "C/Windows/System32/wbem/Repository/OBJECTS.DATA",
+        ] {
+            assert!(!is_relevant_artifact(left), "{}", left);
+        }
         assert!(!is_relevant_artifact("[root]/opt/app/data.bin.gz"));
         // a disk image inside a package comes out with all its parts
         for kept in ["C/kape/2026-04-06T183000_ws07.vhdx", "img/disk.E01", "img/disk.E02", "vm/srv.vmdk", "vm/srv-flat.vmdk", "x/snap.qcow2", "x/part.dd", "x/split.001", "x/split.002"] {

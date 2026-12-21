@@ -1,6 +1,10 @@
 //! XFS volumes inside disk images: faramir's lab images (`scripts/linux_disk_lab.sh` there), a
 //! GPT partition and an LVM logical volume, both v5 with checksums, each with the hostname
-//! `lab-<tag>`, a crontab, a cron.d job, a user crontab and a systemd unit.
+//! `lab-<tag>`, a crontab, a cron.d job, a user crontab and a systemd unit. Those say what the
+//! host is set to run: faramir reads them, and caarea neither copies them nor makes rows of
+//! them. What it copies of these images is what names the host (`/etc/hostname`,
+//! `/etc/os-release`, `/etc/passwd`); the files themselves are read through the same reader in
+//! `ingest::xfs_image::tests`.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -86,15 +90,14 @@ fn check_as(name: &str, tag: &str, qcow2_name: Option<&str>) {
     let vol = staged_volume(&out.live_dir);
     let host = std::fs::read_to_string(vol.join("etc/hostname")).unwrap().trim().to_string();
     assert_eq!(host, format!("lab-{}", tag));
-    assert!(vol.join("etc/crontab").is_file(), "etc/crontab staged");
-    assert!(vol.join("var/spool/cron/crontabs/bob").is_file(), "user crontab staged");
-    assert!(vol.join("etc/systemd/system/multi-user.target.wants/lab.service").is_file(), "symlinked unit resolved to its target");
-    assert!(!vol.join("etc/cron.d/gone").exists(), "a deleted file does not come back from XFS");
+    assert!(vol.join("etc/passwd").is_file(), "etc/passwd staged");
+    assert!(vol.join("etc/os-release").is_file(), "etc/os-release staged");
+    // what the host is set to run is not copied, and gives no row
+    for left in ["etc/crontab", "etc/cron.d", "var/spool/cron", "etc/systemd", "usr/lib/systemd", "etc/ld.so.preload"] {
+        assert!(!vol.join(left).exists(), "{} is persistence: not staged", left);
+    }
     let events = caarea::parsers::linux::process_linux_target(&vol, true).expect("linux parsers");
-    assert!(!events.is_empty());
-    assert!(events.iter().all(|e| e.computer == host), "every row carries the volume's hostname");
-    assert!(events.iter().any(|e| e.artifact.starts_with("linux:cron") && e.commandline.as_deref().unwrap_or("").contains("/opt/lab/")), "the lab's cron canary is in the timeline");
-    assert!(events.iter().any(|e| e.artifact.starts_with("linux:systemd")), "the lab's unit is in the timeline");
+    assert!(events.is_empty(), "{:?}", events.iter().map(|e| (&e.artifact, &e.processname)).collect::<Vec<_>>());
     let _ = std::fs::remove_dir_all(&d);
 }
 

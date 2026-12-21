@@ -59,8 +59,10 @@ fn names_no_program(e: &Event) -> bool {
 /// - the file system (`ntfs:*`) says a file was written;
 /// - Amcache, Syscache and ShimCache say a file was there (ShimCache says it ran only where
 ///   the Windows that wrote it kept the flag and the flag is set);
-/// - a service, an autorun, a task as it is registered and a compatibility layer say what is
-///   set to run, not that it did;
+/// - a service as it is installed, a task as it is registered or changed, a WMI consumer as
+///   it is bound and a compatibility layer say what is set to run, not that it did (the
+///   events of those; the keys, units and files that only hold the setting are not rows of
+///   this tool: faramir reads them);
 /// - a Recent shortcut, a Jump List, RecentDocs and Office's trusted documents say a file was
 ///   opened;
 /// - everything else this tool takes is evidence of a run.
@@ -71,7 +73,7 @@ fn verb(e: &Event) -> &'static str {
         "was written to"
     } else if is("registry:amcache") || is("registry:syscache") || (is("registry:shimcache") && !e.commandline.as_deref().is_some_and(|c| c.contains("Executed: True"))) {
         "was in"
-    } else if ["registry:services", "registry:runkeys", "registry:persistence", "registry:tasks:registered", "registry:appcompat:layers", "task:xml", "evtx:7045", "evtx:4697", "evtx:4698", "evtx:4699", "evtx:4700", "evtx:4701", "evtx:4702", "evtx:taskscheduler:106", "evtx:taskscheduler:140", "evtx:taskscheduler:141", "evtx:taskscheduler:142", "wmi:event_filter", "linux:cron:scheduled_job", "linux:systemd:service", "linux:systemd:timer"].iter().any(|p| is(p)) {
+    } else if ["registry:appcompat:layers", "evtx:7045", "evtx:4697", "evtx:4698", "evtx:4699", "evtx:4700", "evtx:4701", "evtx:4702", "evtx:taskscheduler:106", "evtx:taskscheduler:140", "evtx:taskscheduler:141", "evtx:taskscheduler:142"].iter().any(|p| is(p)) {
         "is set to run from"
     } else if is("lnk") || is("jumplist") || is("registry:recentdocs") || is("registry:msoffice") || is("linux:gui:recently_used") || is("linux:editor:vim_file_edit") {
         "was opened from"
@@ -433,8 +435,8 @@ mod tests {
         }
         // ...unless the ShimCache of an older Windows says it did
         assert_eq!(title("registry:shimcache", exe, Some("Position: 3, Executed: True")), "upd.exe ran from Users\\Public");
-        // set to run: a service, an autorun, a task as registered
-        for artifact in ["registry:services", "registry:tasks:registered", "task:xml", "registry:persistence:ifeo"] {
+        // set to run: a service as installed, a task as registered
+        for artifact in ["evtx:7045", "evtx:4698", "evtx:taskscheduler:106", "registry:appcompat:layers"] {
             assert_eq!(title(artifact, exe, None), "upd.exe is set to run from Users\\Public", "{}", artifact);
         }
         // opened: a Recent shortcut, a Jump List entry
@@ -558,7 +560,7 @@ mod tests {
             ev("linux:audit:execve", "/usr/bin/sudo"),
             ev("linux:audit:execve", "/usr/sbin/sshd"),
             ev("linux:audit:user_cmd", "systemctl"),
-            ev("linux:systemd:service", "/usr/bin/snap"),
+            ev("linux:journal:process", "/usr/bin/snap"),
             ev("linux:audit:execve", "/tmp/[kworker/0:1]"),
             ev("linux:audit:execve", "kworker/u8:2"),
             ev("linux:process:pacct", "kworker/u8:2"),
@@ -567,7 +569,7 @@ mod tests {
             ev("linux:audit:execve", "/dev/shm/x"),
             ev("linux:audit:execve", "/var/www/html/uploads/shell"),
             ev("linux:audit:execve", "/home/bob/.cache/.x/miner"),
-            ev("linux:cron:scheduled_job", "/var/tmp/deadbeef00"),
+            ev("linux:syslog:cron", "/var/tmp/deadbeef00"),
             ev("linux:audit:execve", "/usr/bin/systemd-journa1d"),
             ev("linux:audit:execve", "/home/bob/build/myapp"),
             ev("linux:journal:process", "/usr/bin/gpasswd"),

@@ -21,9 +21,9 @@ The full list of sources, with event ids and keys, is in [sources.md](sources.md
 | Security 4688 / 4689 | `evtx:4688`, `evtx:4689` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-4688-process-creation/) |
 | Sysmon | `evtx:sysmon:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-sysmon-execution/) |
 | PowerShell logs and console history | `evtx:powershell:*`, `powershell:history` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-powershell-execution-logs/) |
-| Services: 7045, 4697, the Services key | `evtx:7045`, `evtx:4697`, `registry:services` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-services-execution/) |
-| Scheduled tasks: 4698, TaskScheduler log, TaskCache, task XML | `evtx:4698`, `evtx:taskscheduler:*`, `registry:tasks`, `task:xml` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-scheduled-tasks-execution/) |
-| WMI: WMI-Activity, Sysmon 19-21, the repository | `evtx:wmi:*`, `wmi:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-wmi-execution/) |
+| Services: 7045, 4697, 7036 (the `Services` key is persistence: faramir reads it) | `evtx:7045`, `evtx:4697`, `evtx:7036` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-services-execution/) |
+| Scheduled tasks: 4698, TaskScheduler log, the last start in TaskCache (task definitions are persistence: faramir reads them) | `evtx:4698`, `evtx:taskscheduler:*`, `registry:tasks:last_start` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-scheduled-tasks-execution/) |
+| WMI: WMI-Activity, Sysmon 19-21 (the repository is persistence: faramir reads it) | `evtx:wmi:*`, `evtx:sysmon:19` to `21` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-wmi-execution/) |
 | Microsoft Defender: Operational events and MPLog | `evtx:defender:*`, `defender:mplog:*`, `defender:detection` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-defender-execution-traces/) |
 | Other events: AppLocker, BITS, Shell-Core, MSI, crashes, 4648, 5145, log clearing | `evtx:applocker:*`, `evtx:bits:*`, `evtx:shell:*`, `evtx:msi:*`, `evtx:1000`, `evtx:4648`, `evtx:5145`, `evtx:1102` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-other-execution-events/) |
 | `$MFT` and `$UsnJrnl` | `ntfs:mft:*`, `ntfs:usn:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/windows-mft-usnjrnl-executables/) |
@@ -37,5 +37,5 @@ The full list of sources, with event ids and keys, is in [sources.md](sources.md
 | Shell histories | `linux:shell:*`, `linux:repl:*`, `linux:editor:*`, `linux:pager:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-shell-histories/) |
 | systemd journal and text syslog: sudo, su, cron, units, core dumps | `linux:journal:*`, `linux:syslog:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-journald-syslog-execution/) |
 | Process accounting (`pacct`) | `linux:process:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-process-accounting-pacct/) |
-| Crontabs, systemd units and the last time a timer fired | `linux:cron:*`, `linux:systemd:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-cron-systemd-persistence/) |
+| The last time a systemd timer fired, the mail of a cron job (crontabs and units are persistence: faramir reads them) | `linux:systemd:timer_triggered`, `linux:cron:mail` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-cron-systemd-persistence/) |
 | Logins, package logs, web access logs, containers, cloud-init | `linux:utmp:*`, `linux:package:*`, `linux:web:*`, `linux:container:*`, `linux:cloud_init:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-logins-packages-web/) |

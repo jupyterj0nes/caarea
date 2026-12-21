@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Persistence is faramir's: what is only set to run is no longer read
+
+caarea answers what ran. A source that names a command and carries no evidence that it ran is persistence, and [faramir](https://github.com/jupyterj0nes/faramir) reads it, live and deleted. These are no longer read, no longer copied out of an image or a package, and give no row (there is no option that brings them back):
+
+- **Registry**: the `Services` key (`registry:services`), `Run` / `RunOnce` (`registry:runkeys`), the registration of a task in TaskCache (`registry:tasks:registered`), Winlogon / Image File Execution Options / SilentProcessExit / AppInit (`registry:persistence:*`). TaskCache keeps its one execution row, the last start of each task (`registry:tasks:last_start`, dated by that start).
+- **Freed hive cells**: a deleted service, Run key or task (`registry:services:deleted`, `registry:runkeys:deleted`, `registry:tasks:deleted`), and of the two catch-all kinds (`registry:deleted_key:deleted`, `registry:deleted_value:deleted`) every key or value that is a setting holding a command (`ImagePath`, `InstallLocation`, a Run value). Those two kinds stay for what a run leaves: a key or value named after a program, an entry of the Run dialog. BAM, UserAssist, MUICache, the Compatibility Assistant store and Amcache in freed cells are unchanged.
+- **Files**: task definitions under `System32\Tasks` (`task:xml`) and the WMI repository `OBJECTS.DATA` (`wmi:commandline_consumer`, `wmi:script_consumer`, `wmi:event_filter`, `wmi:binding`).
+- **Linux**: crontabs (`linux:cron:scheduled_job`) and systemd units and timers (`linux:systemd:service`, `linux:systemd:timer`). The stamp a timer leaves when it fires stays (`linux:systemd:timer_triggered`).
+
+What stays of each is the evidence that it ran or that somebody set it up at a moment: the event log records (7045, 4697, 7036, 4698 to 4702, TaskScheduler, WMI-Activity, Sysmon 19 to 21, Shell-Core 9707 / 9708), cron and systemd in the journal and syslog, timer stamps. [docs/sources.md](docs/sources.md#what-is-left-to-faramir) has the table. Measured on the repository's two disk images and on public test sets (plaso, Velociraptor, EVTX-ATTACK-SAMPLES), old build against new: 788 rows leave, every one of a kind above, and no other row changes, in content or in order.
+
 ### What a row says is what the evidence says
 
 - The user columns hold users. A service install (7045) has the account that installed it as subject and the account the service runs as as target; the start type is no longer put there, nor the integrity level of a Sysmon 1, nor a literal `SYSTEM` where the record names nobody, nor the address of a web client. A row of a machine hive has no user; a row of a profile hive has the user of the profile.

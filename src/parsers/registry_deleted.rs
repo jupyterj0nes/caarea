@@ -4,7 +4,12 @@
 //! masstin): free `nk` cells with their path rebuilt through the parent chain and the values
 //! their list still points to, plus freed values no deleted key references. This module
 //! turns the ones that record executions into rows with the `deleted` origin: BAM entries,
-//! Run values, services, scheduled tasks, UserAssist, MUICache, Amcache programs and files.
+//! UserAssist, MUICache, the Compatibility Assistant store, Amcache programs and files, and
+//! any other key or value named after a program.
+//!
+//! A deleted key or value that only says what was set to run (a service, a Run value, a
+//! scheduled task, any setting whose data is a command) gives no row: that is persistence,
+//! and faramir recovers it from the same cells.
 
 pub use blockcarve::hive_cells::{DeletedKey, DeletedScan, HiveImage, RawKey, RawValue, REG_BINARY, REG_QWORD};
 
@@ -32,6 +37,15 @@ fn looks_executable(s: &str) -> bool {
     ext.iter().any(|e| d.contains(e)) || d.contains(":\\") || d.starts_with("\\device\\")
 }
 
+/// Is a value one of those a program leaves by running: named after the program itself
+/// (`C:\\Tools\\x.exe.FriendlyAppName`, `\\Device\\HarddiskVolume3\\x.exe`), or an entry of the Run
+/// dialog (`a` = `cmd.exe\\1`)? A setting whose data is a command (`ImagePath`, `Debugger`, a
+/// Run value called `Updater`) says what was set to run, not that it ran.
+fn names_a_program(name: &str, text: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains(":\\") || n.starts_with("\\device\\") || (n.len() == 1 && n.as_bytes()[0].is_ascii_lowercase() && text.trim_end_matches('\0').ends_with("\\1"))
+}
+
 fn plausible_filetime(ft: u64) -> bool {
     (FT_MIN..FT_MAX).contains(&ft)
 }
@@ -53,35 +67,9 @@ fn classify_key(dk: &DeletedKey) -> Option<(&'static str, String, String)> {
     let path = dk.path.strip_prefix("?\\").unwrap_or(&dk.path);
     let name = dk.key.name.clone();
     let text = |n: &str| dk.values.iter().find(|v| v.name.eq_ignore_ascii_case(n)).and_then(|v| v.text()).unwrap_or_default();
-    if contains_ci(path, "\\Services\\") && !contains_ci(path, "\\bam\\") {
-        let image = text("ImagePath");
-        let parent_is_services = path.to_ascii_lowercase().ends_with(&format!("\\services\\{}", name.to_ascii_lowercase()));
-        if parent_is_services {
-            return Some((
-                "registry:services",
-                if image.is_empty() { name.clone() } else { image.clone() },
-                format!("Service key deleted: {} ImagePath={} DisplayName={}", name, image, text("DisplayName")),
-            ));
-        }
-    }
-    if contains_ci(path, "\\CurrentVersion\\Run") {
-        let cmds: Vec<String> = dk.values.iter().filter_map(|v| v.text()).filter(|t| !t.trim().is_empty()).collect();
-        return Some((
-            "registry:runkeys",
-            cmds.first().cloned().unwrap_or_else(|| name.clone()),
-            format!("Run key deleted: {} values: {}", path, cmds.join(" | ")),
-        ));
-    }
-    if contains_ci(path, "TaskCache\\Tree\\") {
-        return Some(("registry:tasks", name.clone(), format!("Scheduled task deleted (TaskCache\\Tree): {} Id={}", path, text("Id"))));
-    }
-    if contains_ci(path, "TaskCache\\Tasks\\") {
-        let task_path = text("Path");
-        return Some((
-            "registry:tasks",
-            if task_path.is_empty() { name.clone() } else { task_path.clone() },
-            format!("Scheduled task deleted (TaskCache\\Tasks): {} Author={} URI={}", task_path, text("Author"), text("URI")),
-        ));
+    // what was set to run and is gone: faramir's, not a row here
+    if (contains_ci(path, "\\Services\\") && !contains_ci(path, "\\bam\\")) || contains_ci(path, "\\CurrentVersion\\Run") || contains_ci(path, "TaskCache\\") {
+        return None;
     }
     if contains_ci(path, "InventoryApplicationFile\\") {
         let p = text("LowerCaseLongPath");
@@ -99,14 +87,17 @@ fn classify_key(dk: &DeletedKey) -> Option<(&'static str, String, String)> {
     if contains_ci(path, "Compatibility Assistant\\Store") {
         return Some(("registry:pca_store", name.clone(), format!("PCA store key deleted: {}", path)));
     }
-    // generic: any deleted key holding something that looks like a command
+    // generic: a deleted key with a value named after a program (the way MUICache, the
+    // compatibility layers and the Run dialog keep what ran). A key whose values are settings
+    // that hold a command is configuration, and gives no row.
     let exec_values: Vec<String> = dk
         .values
         .iter()
         .filter_map(|v| v.text().map(|t| format!("{}={}", v.name, t)))
         .filter(|t| looks_executable(t))
         .collect();
-    if !exec_values.is_empty() {
+    let of_a_program = dk.values.iter().any(|v| v.text().is_some_and(|t| names_a_program(&v.name, &t)));
+    if !exec_values.is_empty() && of_a_program {
         return Some(("registry:deleted_key", exec_values[0].split_once('=').map(|(_, v)| v.to_string()).unwrap_or_default(), format!("Deleted key {}: {}", path, exec_values.join(" | "))));
     }
     None
@@ -163,7 +154,8 @@ pub fn events_for_hive(bytes: &[u8], computer: &str, user: &str, _source: &str) 
     }
 
     // Orphan values: freed vk cells no deleted key points to. BAM executions carry their own
-    // FILETIME; Run-style commands only have the hive's last write as an upper bound.
+    // FILETIME; a value named after a program only has the hive's last write as an upper
+    // bound. A freed setting that holds a command (a Run value, an `ImagePath`) is not a row.
     for v in &scan.orphan_values {
         if let Some(bin) = binary(v) {
             if bin.len() >= 8 && (v.name.contains(":\\") || v.name.to_ascii_lowercase().starts_with("\\device\\")) {
@@ -177,7 +169,7 @@ pub fn events_for_hive(bytes: &[u8], computer: &str, user: &str, _source: &str) 
             continue;
         }
         if let Some(text) = v.text() {
-            if looks_executable(&text) && !text.trim().is_empty() {
+            if looks_executable(&text) && !text.trim().is_empty() && names_a_program(&v.name, &text) {
                 if let Some(ts) = hive_time.clone() {
                     events.push(mk(
                         ts,
@@ -284,31 +276,42 @@ mod tests {
         let vk_bam = put_vk(&mut h, &mut cursor, false, "\\Device\\HarddiskVolume3\\Temp\\evil.exe", &entry, 3);
         let list2 = put_list(&mut h, &mut cursor, &[vk_bam]);
         put_nk(&mut h, &mut cursor, false, "S-1-5-18", us, false, ts, 1, list2);
-        // orphan Run value
+        // orphan Run value: what was set to run, no row
         let cmd: Vec<u8> = "cmd.exe /c evil\0".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         put_vk(&mut h, &mut cursor, false, "Updater", &cmd, 1);
+        // orphan value named after a program, as MUICache keeps them
+        let label: Vec<u8> = "evil.exe\0".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        put_vk(&mut h, &mut cursor, false, "C:\\Temp\\evil.exe.FriendlyAppName", &label, 1);
         h
     }
 
     #[test]
-    fn recovers_service_bam_and_orphan_value() {
+    fn recovers_bam_and_a_value_named_after_a_program_and_leaves_what_was_set_to_run() {
         let hive = synthetic_hive();
         let (events, dkeys, orphans) = events_for_hive(&hive, "H", "SYSTEM", "SYSTEM");
         assert_eq!(dkeys, 2);
-        assert_eq!(orphans, 1);
+        assert_eq!(orphans, 2);
         let arts: Vec<&str> = events.iter().map(|e| e.artifact.as_str()).collect();
-        assert!(arts.contains(&"registry:services:deleted"), "{:?}", arts);
-        assert!(arts.contains(&"registry:bam:deleted"), "{:?}", arts);
-        assert!(arts.contains(&"registry:deleted_value:deleted"), "{:?}", arts);
-        let svc = events.iter().find(|e| e.artifact == "registry:services:deleted").unwrap();
-        assert_eq!(svc.processname, "C:\\Temp\\evil.exe -svc");
-        assert_eq!(svc.timestamp, "2024-03-18T12:52:12.000000Z");
+        assert_eq!(arts.len(), 2, "{:?}", events);
+        // the deleted service key and the freed Run value are persistence: faramir's
+        assert!(events.iter().all(|e| !e.artifact.starts_with("registry:services") && !e.commandline.as_deref().unwrap_or("").contains("EvilSvc") && !e.processname.contains("cmd.exe /c evil")), "{:?}", events);
         let bam = events.iter().find(|e| e.artifact == "registry:bam:deleted").unwrap();
         assert_eq!(bam.subject_username, "NT AUTHORITY\\SYSTEM");
         assert_eq!(bam.timestamp, "2024-03-18T12:52:13.000000Z");
         let orphan = events.iter().find(|e| e.artifact == "registry:deleted_value:deleted").unwrap();
-        assert_eq!(orphan.processname, "cmd.exe /c evil");
+        assert_eq!(orphan.processname, "evil.exe");
+        assert!(orphan.commandline.as_deref().unwrap().contains("C:\\Temp\\evil.exe.FriendlyAppName"), "{:?}", orphan);
         assert_eq!(orphan.timestamp, "2024-03-18T12:52:11.000000Z");
+    }
+
+    #[test]
+    fn a_value_is_of_a_program_by_its_name_or_as_an_entry_of_the_run_dialog() {
+        assert!(names_a_program("C:\\Tools\\x.exe.FriendlyAppName", "x"));
+        assert!(names_a_program("\\Device\\HarddiskVolume3\\x.exe", "x"));
+        assert!(names_a_program("a", "cmd.exe /c whoami\\1"));
+        for (name, text) in [("ImagePath", "C:\\Windows\\x.exe"), ("Updater", "C:\\x.exe"), ("Debugger", "cmd.exe"), ("a", "C:\\x.exe"), ("MRUList", "a")] {
+            assert!(!names_a_program(name, text), "{}", name);
+        }
     }
 
     #[test]

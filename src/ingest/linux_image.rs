@@ -233,9 +233,6 @@ pub(crate) const EXACT_FILES: &[&str] = &[
     "/etc/localtime",
     "/etc/os-release",
     "/etc/passwd",
-    "/etc/crontab",
-    "/etc/anacrontab",
-    "/etc/ld.so.preload",
     "/var/run/utmp",
     "/run/utmp",
     "/var/log/wtmp",
@@ -259,21 +256,8 @@ pub(crate) const WALK_DIRS: &[&str] = &[
     "/var/log",
     "/var/account",
     "/var/log/account",
-    "/etc/cron.d",
-    "/etc/cron.hourly",
-    "/etc/cron.daily",
-    "/etc/cron.weekly",
-    "/etc/cron.monthly",
-    "/var/spool/cron",
-    "/var/spool/at",
-    // units: the administrator's, the packages' (`/lib` is `/usr/lib` on a merged system
-    // and is then skipped as a link), the ones made at run time, and the users'
-    "/etc/systemd/system",
-    "/usr/lib/systemd/system",
-    "/lib/systemd/system",
-    "/run/systemd/system",
-    "/etc/systemd/user",
-    "/usr/lib/systemd/user",
+    // (the cron tables and the systemd units are not copied: they say what is set to run,
+    // which faramir reads; the stamp of a timer says it fired)
     "/var/lib/systemd/timers",
     "/var/mail",
     "/var/spool/mail",
@@ -329,12 +313,6 @@ pub(crate) fn wanted(path: &str, name: &str) -> bool {
     if p.starts_with("/var/account") || p.starts_with("/var/log/account") {
         return n.starts_with("pacct") || n.starts_with("acct");
     }
-    if p.starts_with("/etc/cron") || p.starts_with("/var/spool/cron") || p.starts_with("/var/spool/at") {
-        return true;
-    }
-    if p.starts_with("/etc/systemd/") || p.starts_with("/usr/lib/systemd/") || p.starts_with("/lib/systemd/") || p.starts_with("/run/systemd/") || p.contains("/.config/systemd/user/") {
-        return n.ends_with(".service") || n.ends_with(".timer");
-    }
     if p.starts_with("/var/lib/systemd/timers") {
         return n.starts_with("stamp-");
     }
@@ -388,8 +366,8 @@ pub(crate) fn write_file(dest: &Path, data: &[u8]) -> std::io::Result<()> {
     written
 }
 
-/// Gives a staged file the time it had on the host: what is dated by it (cron tables, units,
-/// timer stamps, the year of a syslog) takes the host's.
+/// Gives a staged file the time it had on the host: what is dated by it (timer stamps,
+/// histories, the year of a syslog) takes the host's.
 pub(crate) fn set_mtime(dest: &Path, seconds: i64, nanos: u32) {
     if let Some(t) = std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(seconds.max(0) as u64, nanos)) {
         let _ = File::options().write(true).open(dest).and_then(|f| f.set_modified(t));
@@ -2021,23 +1999,33 @@ pub(crate) mod tests {
         assert!(wanted("/var/log/journal/abc/system.journal", "system.journal"));
         assert!(wanted("/home/bob/.bash_history", ".bash_history"));
         assert!(wanted("/var/lib/docker/containers/x/config.v2.json", "config.v2.json"));
-        assert!(wanted("/etc/systemd/system/x.timer", "x.timer"));
-        assert!(!wanted("/etc/systemd/system/x.conf", "x.conf"));
+        assert!(wanted("/var/lib/systemd/timers/stamp-x.timer", "stamp-x.timer"));
         assert!(!wanted("/var/log/Xorg.0.log", "Xorg.0.log"));
         assert!(wanted("/tmp/x.sh", "x.sh"));
         assert!(!wanted("/tmp/notes.txt", "notes.txt"));
-        // the places a folder reaches and an image did not
-        assert!(wanted("/usr/lib/systemd/system/sshd.service", "sshd.service"));
-        assert!(wanted("/lib/systemd/system/cron.service", "cron.service"));
-        assert!(wanted("/run/systemd/system/x.service", "x.service"));
-        assert!(wanted("/etc/systemd/user/x.service", "x.service"));
-        assert!(wanted("/usr/lib/systemd/user/x.timer", "x.timer"));
-        assert!(wanted("/home/ana/.config/systemd/user/x.service", "x.service"));
         assert!(wanted("/var/lib/containers/storage/overlay-containers/containers.json", "containers.json"));
         assert!(wanted("/var/lib/postgresql/.psql_history", ".psql_history"));
-        assert!(!wanted("/usr/lib/systemd/system/x.conf", "x.conf"));
-        for dir in ["/usr/lib/systemd/system", "/lib/systemd/system", "/run/systemd/system", "/etc/systemd/user", "/usr/lib/systemd/user", "/var/lib/containers/storage/overlay-containers"] {
+        for dir in ["/var/lib/systemd/timers", "/var/lib/containers/storage/overlay-containers"] {
             assert!(WALK_DIRS.contains(&dir), "{}", dir);
+        }
+        // what a host is set to run is not copied: cron tables, units, `at` jobs
+        for (path, name) in [
+            ("/etc/crontab", "crontab"),
+            ("/etc/cron.d/backup", "backup"),
+            ("/var/spool/cron/crontabs/root", "root"),
+            ("/var/spool/at/a0000a01c2b3d4", "a0000a01c2b3d4"),
+            ("/etc/systemd/system/x.timer", "x.timer"),
+            ("/usr/lib/systemd/system/sshd.service", "sshd.service"),
+            ("/lib/systemd/system/cron.service", "cron.service"),
+            ("/run/systemd/system/x.service", "x.service"),
+            ("/etc/systemd/user/x.service", "x.service"),
+            ("/home/ana/.config/systemd/user/x.service", "x.service"),
+        ] {
+            assert!(!wanted(path, name), "{}", path);
+        }
+        assert!(!EXACT_FILES.contains(&"/etc/crontab"));
+        for dir in ["/etc/cron.d", "/var/spool/cron", "/var/spool/at", "/etc/systemd/system", "/usr/lib/systemd/system", "/etc/systemd/user"] {
+            assert!(!WALK_DIRS.contains(&dir), "{}", dir);
         }
     }
 
@@ -2234,18 +2222,14 @@ pub(crate) mod tests {
                 "etc/hostname",
                 "etc/localtime.symlink",
                 "etc/passwd",
-                "etc/systemd/system/evil.service",
                 "home/ana/.bash_history",
-                "home/ana/.config/systemd/user/u.service",
                 "opt/app/.bash_history",
                 "root/.bash_history",
-                "usr/lib/systemd/system/sshd.service",
                 "var/lib/containers/storage/overlay-containers/containers.json",
                 "var/lib/pgsql/.psql_history",
                 "var/log/audit/audit.log",
                 "var/log/audit/audit.log.1",
                 "var/log/auth.log",
-                "var/spool/cron/root",
                 "var/tmp/drop.sh",
             ]
         );

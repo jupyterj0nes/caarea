@@ -189,4 +189,30 @@ mod tests {
         assert_eq!(resolve_link("/etc/systemd/system", "../../../usr/lib/systemd/system/x.service"), "/usr/lib/systemd/system/x.service");
         assert_eq!(resolve_link("/etc", "/usr/share/zoneinfo/Europe/Madrid"), "/usr/share/zoneinfo/Europe/Madrid");
     }
+
+    /// The reader over the XFS partition of the fixture image: a file, a folder, a link and
+    /// the file behind it, and a deleted file that does not come back. The files read are the
+    /// ones the image holds (a crontab, a unit), whatever the staging copies of an image.
+    #[test]
+    fn a_file_a_folder_and_a_link_are_read_from_the_fixture_partition() {
+        use std::io::Read as _;
+        let gz = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/linux_disk/gpt_xfs.img.gz");
+        let mut img = Vec::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(gz).expect("fixture")).read_to_end(&mut img).unwrap();
+        let mut c = std::io::Cursor::new(img);
+        let at = (0..c.get_ref().len() as u64).step_by(512).find(|o| verify_xfs_superblock(&mut c, *o)).expect("an XFS superblock in the image");
+        let mut vol = XfsVolume::open(&mut c, at).expect("mount");
+        let crontab = String::from_utf8(vol.read_small("/etc/crontab", 1 << 20).expect("/etc/crontab")).unwrap();
+        assert!(crontab.contains("/opt/lab/xfs/"), "{}", crontab);
+        let cron_d: Vec<String> = vol.list("/etc/cron.d").expect("/etc/cron.d").into_iter().map(|(n, _)| n).collect();
+        assert!(cron_d.contains(&"lab".to_string()) && !cron_d.contains(&"gone".to_string()), "{:?}", cron_d);
+        let wants = "/etc/systemd/system/multi-user.target.wants/lab.service";
+        assert!(vol.link_target(wants).is_some_and(|t| t.ends_with("lab.service")), "{:?}", vol.link_target(wants));
+        let unit = String::from_utf8(vol.read_small(wants, 1 << 20).expect("the unit behind the link")).unwrap();
+        assert!(unit.contains("ExecStart=/opt/lab/xfs/service.sh"), "{}", unit);
+        let dest = std::env::temp_dir().join(format!("caarea_xfs_copy_{}", std::process::id()));
+        assert!(matches!(vol.copy("/etc/hostname", &dest, 1 << 20), Copied::Done));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap().trim(), "lab-xfs");
+        let _ = std::fs::remove_file(&dest);
+    }
 }

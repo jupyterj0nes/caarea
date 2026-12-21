@@ -1,12 +1,12 @@
 use chrono::NaiveDateTime;
 use regex::Regex;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use crate::parsers::evtx::Event;
 use crate::parsers::linux::timezone::HostTimezone;
-use crate::utils::iso_utc;
+use crate::utils::{iso_utc, systemtime_to_iso};
 
 /// Parses live_response/process/ps_-axo_pid_user_lstart_args.txt from UAC or live response.
 /// `lstart` is printed in the host's local time, converted with the detected host time zone.
@@ -74,6 +74,69 @@ pub fn parse_ps_lstart_file(file_path: &Path, computer_name: &str, tz: &HostTime
                 parentprocessname: String::new(),
                 meta: None,
             });
+        }
+    }
+
+    events
+}
+
+/// Parses running_processes_full_paths.txt to detect deleted binaries executing in memory
+pub fn parse_running_processes_paths(file_path: &Path, computer_name: &str) -> Vec<Event> {
+    let mut events = Vec::new();
+    let file = match File::open(file_path) {
+        Ok(f) => f,
+        Err(_) => return events,
+    };
+
+    let fallback_timestamp = fs::metadata(file_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(systemtime_to_iso)
+        .unwrap_or_else(|| "1970-01-01T00:00:00.000000Z".to_string());
+
+    let reader = BufReader::new(file);
+
+    for line_res in reader.lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => continue,
+        };
+
+        // Format: lrwxrwxrwx 1 root root 0 Sep 26 00:14 /proc/10615/exe -> /bin/bash (deleted)
+        if line.contains("-> ") {
+            let parts: Vec<&str> = line.split("-> ").collect();
+            if parts.len() >= 2 {
+                let target = parts[1].trim();
+
+                let is_deleted = target.contains("(deleted)");
+                let is_suspicious_path = target.starts_with("/tmp/") || target.starts_with("/dev/shm/") || target.starts_with("/var/tmp/");
+
+                if is_deleted || is_suspicious_path {
+                    let pid_part = parts[0].split("/proc/").nth(1).and_then(|s| s.split('/').next()).unwrap_or("0");
+                    let pid: u32 = pid_part.parse().unwrap_or(0);
+
+                    let artifact_label = if is_deleted {
+                        "linux:process:deleted_binary_in_memory"
+                    } else {
+                        "linux:process:temp_path_execution"
+                    };
+
+                    events.push(Event {
+                        source_file: String::new(),
+                        timestamp: fallback_timestamp.clone(),
+                        computer: computer_name.to_string(),
+                        artifact: artifact_label.to_string(),
+                        event_id: 0,
+                        pid,
+                        subject_username: "root".to_string(),
+                        target_username: "root".to_string(),
+                        processname: target.split_whitespace().next().unwrap_or(target).to_string(),
+                        commandline: Some(format!("Executing Binary Link: {}", target)),
+                        parentprocessname: String::new(),
+                        meta: None,
+                    });
+                }
+            }
         }
     }
 

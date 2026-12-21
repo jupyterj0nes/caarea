@@ -104,7 +104,6 @@ pub fn loose_kind(path: &Path) -> Option<LooseKind> {
         || win::jumplists::is_lnk(&name)
         || win::timeline::is_timeline(&name)
         || win::recentfilecache::is_recentfilecache(&name)
-        || win::wmi::is_objects_data(&name)
     {
         return Some(LooseKind::Windows);
     }
@@ -112,7 +111,7 @@ pub fn loose_kind(path: &Path) -> Option<LooseKind> {
         return Some(LooseKind::Linux);
     }
     // by content: a hive under any name (its transaction logs and backups are not hives to
-    // parse), an event log or a Prefetch file with another extension, a task definition
+    // parse), an event log or a Prefetch file with another extension
     let head = head_of(path, 600);
     let hive_side_file = lower.contains(".log") || lower.ends_with(".sav");
     if crate::utils::is_registry_hive(&head) {
@@ -123,10 +122,6 @@ pub fn loose_kind(path: &Path) -> Option<LooseKind> {
     }
     if win::prefetch::is_prefetch(&head) {
         return Some(LooseKind::Prefetch);
-    }
-    let under_tasks = path.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("tasks"));
-    if (under_tasks || lower.ends_with(".xml")) && win::tasks_xml::is_task_xml(&head) {
-        return Some(LooseKind::Windows);
     }
     None
 }

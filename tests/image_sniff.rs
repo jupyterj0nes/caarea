@@ -170,20 +170,32 @@ fn hives_segments_and_small_files_are_not_sniffed_as_images() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The whole program on a snapshot with no extension: it is read as a disk and its Linux
+/// volume is staged under the host it names. (The fixture holds only what its host is set to
+/// run, a crontab and units, which is faramir's to read: the timeline has no row.)
 #[test]
-fn cli_on_an_extensionless_snapshot_gives_rows() {
+fn cli_on_an_extensionless_snapshot_reads_it_as_a_disk() {
     let d = scratch("cli");
     let img = write(&d, "snap-lab_os_disk-20261116", &fixture_bytes("gpt_xfs.img"));
     let out = d.join("out.csv");
+    let stage = d.join("stage");
     let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea"))
-        .args(["-f", &img.to_string_lossy(), "-o", &out.to_string_lossy()])
+        .args(["-f", &img.to_string_lossy(), "-o", &out.to_string_lossy(), "--stage-dir", &stage.to_string_lossy()])
         .output()
         .expect("run caarea");
     let stdout = String::from_utf8_lossy(&o.stdout).to_string();
     assert!(o.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&o.stderr));
     assert!(!stdout.contains("No parser recognised file"), "{stdout}");
+    let hostnames: Vec<String> = walkdir::WalkDir::new(&stage)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file() && e.path().ends_with("etc/hostname"))
+        .map(|e| std::fs::read_to_string(e.path()).unwrap().trim().to_string())
+        .collect();
+    assert_eq!(hostnames, vec!["lab-xfs".to_string()], "{stdout}");
+    let staged: Vec<String> = walkdir::WalkDir::new(&stage).into_iter().flatten().filter(|e| e.file_type().is_file()).map(|e| e.path().to_string_lossy().replace('\\', "/")).collect();
+    assert!(!staged.iter().any(|p| p.contains("cron") || p.contains("systemd")), "{:?}", staged);
     let csv = std::fs::read_to_string(&out).unwrap();
-    assert!(csv.lines().count() > 1, "rows from the image: {csv}");
-    assert!(csv.contains("lab-xfs"), "rows carry the image's hostname");
+    assert_eq!(csv.lines().count(), 1, "the header and no row: {csv}");
     let _ = std::fs::remove_dir_all(&d);
 }

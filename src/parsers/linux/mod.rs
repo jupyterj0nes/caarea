@@ -6,9 +6,9 @@ pub mod histories;
 pub mod journald;
 pub mod packages;
 pub mod pacct;
-pub mod persistence;
 pub mod proc;
 pub mod syslog;
+pub mod timer_stamp;
 pub mod timezone;
 pub mod utmp;
 pub mod web;
@@ -206,46 +206,6 @@ fn lower_components(path: &Path) -> Vec<String> {
     crate::utils::path_parts(path).iter().map(|c| c.to_lowercase()).collect()
 }
 
-/// True for files that hold crontab *definitions*: /etc/crontab, /etc/cron.d/*,
-/// /var/spool/cron/<user>, /var/spool/cron/crontabs/<user>.
-/// Scripts under cron.daily / cron.hourly / ... are shell scripts, not crontabs.
-pub fn is_cron_definition(path: &Path) -> bool {
-    let comps = lower_components(path);
-    let n = comps.len();
-    if n < 2 {
-        return false;
-    }
-    let filename = &comps[n - 1];
-    let parent = &comps[n - 2];
-
-    if filename.starts_with('.') {
-        return false;
-    }
-    if parent == "cron.d" {
-        return true;
-    }
-    if n >= 3 && comps[n - 3] == "spool" && (parent == "cron" || parent == "crontabs") {
-        return true;
-    }
-    // SUSE keeps the users' tables in /var/spool/cron/tabs
-    if n >= 4 && comps[n - 4] == "spool" && comps[n - 3] == "cron" && parent == "tabs" {
-        return true;
-    }
-    if n >= 4 && comps[n - 4] == "spool" && comps[n - 3] == "cron" && parent == "crontabs" {
-        return true;
-    }
-    filename == "crontab" && parent != "cron.daily" && parent != "cron.hourly" && parent != "cron.weekly" && parent != "cron.monthly"
-}
-
-/// True for systemd unit files under a `systemd/system` (or `systemd/user`) directory.
-fn is_systemd_unit(path: &Path, filename: &str) -> bool {
-    if !filename.ends_with(".service") {
-        return false;
-    }
-    let comps = lower_components(path);
-    comps.windows(2).any(|w| w[0] == "systemd" && (w[1] == "system" || w[1] == "user"))
-}
-
 /// The syslog family by its name: `cron`, `secure`, `auth.log`, `syslog`, `messages`, `kern.log`
 /// and their rotations, dated (`secure-20260101`) or numbered (`secure.1`, `cron.2`).
 fn is_syslog_family(filename: &str) -> bool {
@@ -317,9 +277,7 @@ pub fn is_linux_artifact(path: &Path) -> bool {
         || f.starts_with("yum.log.")
         || (f == "history" && under("zypp"))
         || utmp::is_utmp_file(f)
-        || (f.ends_with(".timer") && (f.starts_with("stamp-") || lower_components(path).windows(2).any(|w| w[0] == "systemd" && (w[1] == "system" || w[1] == "user"))))
-        || is_cron_definition(path)
-        || is_systemd_unit(path, f)
+        || (f.starts_with("stamp-") && f.ends_with(".timer"))
         || f == "running_processes_full_paths.txt"
 }
 
@@ -571,27 +529,15 @@ pub fn process_linux_file_tz(path: &Path, hostname: &str, tz: &HostTimezone) -> 
         return utmp::parse_file(path, hostname);
     }
 
-    // 9c. systemd timers: last trigger stamp files and timer units
+    // 9c. systemd timers: the stamp file of a timer is touched when it fires. The units and
+    //     the cron tables say what is set to run, not that it ran: they are read by faramir.
     if filename.starts_with("stamp-") && filename.ends_with(".timer") {
-        return persistence::parse_timer_stamp(path, hostname);
-    }
-    if filename.ends_with(".timer") && lower_components(path).windows(2).any(|w| w[0] == "systemd" && (w[1] == "system" || w[1] == "user")) {
-        return persistence::parse_timer_unit(path, hostname);
+        return timer_stamp::parse_timer_stamp(path, hostname);
     }
 
-    // 10. Scheduled Cron Jobs (etc/crontab, etc/cron.d/*, var/spool/cron/*)
-    if is_cron_definition(path) {
-        return persistence::parse_cron_table_file(path, hostname);
-    }
-
-    // 11. Systemd Service units
-    if is_systemd_unit(path, filename) {
-        return persistence::parse_systemd_service_file(path, hostname);
-    }
-
-    // 12. In-memory running process links / deleted binaries
+    // 10. In-memory running process links / deleted binaries
     if filename == "running_processes_full_paths.txt" {
-        return persistence::parse_running_processes_paths(path, hostname);
+        return proc::parse_running_processes_paths(path, hostname);
     }
 
     Vec::new()
@@ -718,31 +664,24 @@ pub fn process_linux_listing(
 
 #[cfg(test)]
 mod tests {
-    /// A staged tree whose marker names one file as undated: the unit dated by that file's
+    /// A staged tree whose marker names one file as undated: the timer dated by that file's
     /// own time comes out with no time; the one whose file has a known time keeps it, and so
     /// does an event with a time of its own.
     #[test]
     fn an_event_dated_by_an_unpacked_file_carries_no_time() {
         let root = std::env::temp_dir().join(format!("caarea_undated_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let units = root.join("etc").join("systemd").join("system");
-        fs::create_dir_all(&units).unwrap();
-        let unit = "[Unit]
-Description=x
-[Service]
-ExecStart=/opt/x/run.sh
-[Install]
-WantedBy=multi-user.target
-";
-        fs::write(units.join("undated.service"), unit).unwrap();
-        fs::write(units.join("dated.service"), unit.replace("/opt/x/", "/opt/y/")).unwrap();
+        let stamps = root.join("var").join("lib").join("systemd").join("timers");
+        fs::create_dir_all(&stamps).unwrap();
+        fs::write(stamps.join("stamp-nightly.timer"), "").unwrap();
+        fs::write(stamps.join("stamp-weekly.timer"), "").unwrap();
         let known = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_709_294_400); // 2024-03-01T12:00:00Z
-        fs::OpenOptions::new().write(true).open(units.join("dated.service")).unwrap().set_modified(known).unwrap();
-        fs::write(root.join(UNDATED_MARKER), "etc/systemd/system/undated.service").unwrap();
+        fs::OpenOptions::new().write(true).open(stamps.join("stamp-weekly.timer")).unwrap().set_modified(known).unwrap();
+        fs::write(root.join(UNDATED_MARKER), "var/lib/systemd/timers/stamp-nightly.timer").unwrap();
 
         let events = process_linux_target_with_hint(&root, true, Some("websrv01"), None).unwrap();
-        let of = |needle: &str| events.iter().filter(|e| e.commandline.as_deref().unwrap_or("").contains(needle) || e.processname.contains(needle)).collect::<Vec<_>>();
-        let (undated, dated) = (of("/opt/x/"), of("/opt/y/"));
+        let of = |needle: &str| events.iter().filter(|e| e.processname == needle).collect::<Vec<_>>();
+        let (undated, dated) = (of("nightly"), of("weekly"));
         assert!(!undated.is_empty() && !dated.is_empty(), "{:?}", events.iter().map(|e| (&e.artifact, &e.processname, &e.commandline)).collect::<Vec<_>>());
         assert!(undated.iter().all(|e| e.timestamp.is_empty()), "{:?}", undated.iter().map(|e| &e.timestamp).collect::<Vec<_>>());
         assert!(dated.iter().all(|e| e.timestamp.starts_with("2024-03-01T12:00:00")), "{:?}", dated.iter().map(|e| &e.timestamp).collect::<Vec<_>>());
@@ -891,32 +830,11 @@ WantedBy=multi-user.target
     }
 
     #[test]
-    fn test_cron_definition_detection() {
-        assert!(is_cron_definition(Path::new("/x/[root]/etc/cron.d/sysstat")));
-        assert!(is_cron_definition(Path::new("C:\\triage\\etc\\cron.d\\backup")));
-        assert!(is_cron_definition(Path::new("/x/etc/crontab")));
-        assert!(is_cron_definition(Path::new("/x/var/spool/cron/root")));
-        assert!(is_cron_definition(Path::new("/x/var/spool/cron/crontabs/www-data")));
-        // Scripts, not crontabs:
-        assert!(!is_cron_definition(Path::new("/x/etc/cron.daily/logrotate")));
-        assert!(!is_cron_definition(Path::new("/x/etc/cron.hourly/0anacron")));
-        assert!(!is_cron_definition(Path::new("/x/etc/cron.d/.placeholder")));
-    }
-
-    #[test]
     fn test_uac_hostname_parsing() {
         assert_eq!(hostname_from_uac_name("uac-srv-web01-linux-20261028150000.tar.gz").as_deref(), Some("srv-web01"));
         assert_eq!(hostname_from_uac_name("uac-lvmercand01.sir.example.es-linux-20260926001450").as_deref(), Some("lvmercand01.sir.example.es"));
         assert_eq!(hostname_from_uac_name("uac-host-aix-20260101000000").as_deref(), Some("host"));
         assert_eq!(hostname_from_uac_name("uac_results_box01_full").as_deref(), Some("box01"));
         assert_eq!(hostname_from_uac_name("kape_output.zip"), None);
-    }
-
-    #[test]
-    fn test_systemd_unit_detection() {
-        assert!(is_systemd_unit(Path::new("/x/etc/systemd/system/evil.service"), "evil.service"));
-        assert!(is_systemd_unit(Path::new("/x/usr/lib/systemd/system/sshd.service"), "sshd.service"));
-        assert!(!is_systemd_unit(Path::new("/x/etc/systemd/system/evil.timer"), "evil.timer"));
-        assert!(!is_systemd_unit(Path::new("/x/home/u/evil.service"), "evil.service"));
     }
 }

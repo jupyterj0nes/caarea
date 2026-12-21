@@ -475,14 +475,12 @@ fn is_wer_report_name(n: &str) -> bool {
 /// staged partition, which names.
 type TreeSpec = (&'static [&'static str], &'static str, fn(&str) -> bool);
 
-const VOLUME_TREES: [TreeSpec; 11] = [
+const VOLUME_TREES: [TreeSpec; 9] = [
     (&["Windows", "AppCompat", "Programs"], "AppCompat/Programs", |n| n.eq_ignore_ascii_case("RecentFileCache.bcf")),
-    (&["Windows", "System32", "wbem", "Repository"], "wbem/Repository", |n| n.eq_ignore_ascii_case("OBJECTS.DATA")),
     (&["System Volume Information"], "System Volume Information", |n| {
         let l = n.to_ascii_lowercase();
         l == "syscache.hve" || l.starts_with("syscache.hve.log")
     }),
-    (&["Windows", "System32", "Tasks"], "Tasks", |_n| true),
     (&["ProgramData", "Microsoft", "Windows", "WER", "ReportArchive"], "WER/ReportArchive", is_wer_report_name),
     (&["ProgramData", "Microsoft", "Windows", "WER", "ReportQueue"], "WER/ReportQueue", is_wer_report_name),
     (&["ProgramData", "Microsoft", "Windows Defender", "Support"], "Defender/Support", |n| {
@@ -587,7 +585,7 @@ fn extract_artifacts_from_volume<R: Read + Seek>(volume: &mut R, part_dir: &Path
         dump_files_matching(&ntfs, &pf_dir, volume, &part_dir.join("Prefetch"), "Prefetch", ".pf", false, st);
     }
 
-    // 6. Scheduled task definitions (Windows\System32\Tasks\**), Windows Error Reporting
+    // 6. Windows Error Reporting
     //    (ProgramData\Microsoft\Windows\WER\Report{Archive,Queue}\**\Report.wer), Defender
     //    support logs (MPLog-*.log, MPDetection-*.log), PCA logs (Windows\appcompat\pca) and
     //    the shortcuts of the common Startup folder

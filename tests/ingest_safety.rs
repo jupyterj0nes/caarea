@@ -47,8 +47,8 @@ fn malicious_entry_names_stay_inside_the_staging_directory() {
         &archive,
         &[
             ("../canary.txt", b"OVERWRITTEN"),
-            ("../../etc/cron.d/evil", b"* * * * * root /tmp/x"),
-            ("/etc/cron.d/absolute", b"* * * * * root /tmp/y"),
+            ("../../var/log/secure", b"Sep 20 03:10:01 h CRON[1]: (root) CMD (/tmp/x)"),
+            ("/var/log/secure", b"Sep 20 03:10:02 h CRON[2]: (root) CMD (/tmp/y)"),
             ("C:/Windows/System32/config/SYSTEM", b"regf-not-really"),
             ("C/Users/bob/NTUSER.DAT", b"regf-not-really"),
             ("[root]/var/log/auth.log", b"Sep 20 03:10:01 h CRON[1]: (root) CMD (ls)"),
@@ -60,11 +60,11 @@ fn malicious_entry_names_stay_inside_the_staging_directory() {
 
     // The canary outside the staging dir is untouched
     assert_eq!(fs::read(&canary).unwrap(), b"original");
-    assert!(!work.join("etc").exists());
+    assert!(!work.join("var").exists());
 
     // Everything extracted lives under the staging directory, with sanitised names
     let files = list_files(&staging);
-    assert!(files.iter().any(|f| f.ends_with("etc/cron.d/absolute")), "{:?}", files);
+    assert!(files.iter().any(|f| f.ends_with("var/log/secure")), "{:?}", files);
     assert!(files.iter().any(|f| f.ends_with("C_/Windows/System32/config/SYSTEM")), "{:?}", files);
     assert!(files.iter().any(|f| f.ends_with("C/Users/bob/NTUSER.DAT")), "{:?}", files);
     assert!(files.iter().any(|f| f.ends_with("[root]/var/log/auth.log")), "{:?}", files);

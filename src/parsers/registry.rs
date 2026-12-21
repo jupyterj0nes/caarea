@@ -1,7 +1,7 @@
 use chrono::Local;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
-use sootmark_registry::{amcache, bam, mru, persistence, programs, shimcache, system, tasks, userassist, Data, Hive};
+use sootmark_registry::{amcache, bam, mru, programs, shimcache, system, tasks, userassist, Data, Hive};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
@@ -358,64 +358,9 @@ pub fn parse_registry_file_with_defaults(
             }
         }
 
-        // ==========================================
-        // 3. Services Execution / Persistence
-        // ==========================================
-        let services_path = format!(r"{}\Services", current_cs);
-        if let Ok(Some(services_key)) = hive.open(&services_path) {
-            if let Ok(subkeys) = services_key.subkeys() {
-                for svc_key in subkeys {
-                    let svc_name = svc_key.name.clone();
-                    let mut image_path = None;
-                    let mut service_dll = None;
-                    let mut display_name = None;
-
-                    if let Ok(Some(val)) = svc_key.value("ImagePath") {
-                        if let Data::String(s) = val.data() {
-                            image_path = Some(s);
-                        }
-                    }
-                    if let Ok(Some(val)) = svc_key.value("DisplayName") {
-                        if let Data::String(s) = val.data() {
-                            display_name = Some(s);
-                        }
-                    }
-                    if let Ok(Some(params)) = svc_key.subkey("Parameters") {
-                        if let Ok(Some(val)) = params.value("ServiceDll") {
-                            if let Data::String(s) = val.data() {
-                                service_dll = Some(s);
-                            }
-                        }
-                    }
-
-                    if image_path.is_some() || service_dll.is_some() {
-                        if let Some(timestamp) = filetime_to_iso(svc_key.last_written) {
-                            let proc_name = image_path.unwrap_or_else(|| service_dll.clone().unwrap_or_default());
-                            let details = format!(
-                                "Service: {}, Display: {}, Dll: {}",
-                                svc_name,
-                                display_name.as_deref().unwrap_or("N/A"),
-                                service_dll.as_deref().unwrap_or("N/A")
-                            );
-                            events.push(Event {
-                                source_file: String::new(),
-                                timestamp,
-                                computer: computer_name.clone(),
-                                artifact: "registry:services".to_string(),
-                                event_id: 0,
-                                pid: 0,
-                                subject_username: String::new(),
-                                target_username: String::new(),
-                                processname: proc_name,
-                                commandline: Some(details),
-                                parentprocessname: "services.exe".to_string(),
-                                meta: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        // (The Services key, the Run keys, the registration of a task, Winlogon, IFEO and
+        // AppInit say what the machine is set to run, not that it ran: they give no row
+        // here. That is persistence, and faramir reads it.)
     }
 
     // ==========================================
@@ -493,51 +438,6 @@ pub fn parse_registry_file_with_defaults(
                 parentprocessname: "explorer.exe".to_string(),
                 meta: None,
             });
-        }
-    }
-
-    // ==========================================
-    // 6. Run & RunOnce Keys (SOFTWARE / NTUSER.DAT)
-    // ==========================================
-    let run_paths = [
-        r"Software\Microsoft\Windows\CurrentVersion\Run",
-        r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
-        r"Microsoft\Windows\CurrentVersion\Run",
-        r"Microsoft\Windows\CurrentVersion\RunOnce",
-        r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run",
-        r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
-        r"Wow6432Node\Microsoft\Windows\CurrentVersion\Run",
-        r"Wow6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
-    ];
-
-    for path in run_paths {
-        if let Ok(Some(key)) = hive.open(path) {
-            if let Some(timestamp) = filetime_to_iso(key.last_written) {
-                if let Ok(values) = key.values() {
-                    for val in values.into_iter().flatten() {
-                        let mut cmd_str = String::new();
-                        if let Data::String(s) = val.data() {
-                            cmd_str = s;
-                        }
-                        if !cmd_str.is_empty() {
-                            events.push(Event {
-                                source_file: String::new(),
-                                timestamp: timestamp.clone(),
-                                computer: computer_name.clone(),
-                                artifact: "registry:runkeys".to_string(),
-                                event_id: 0,
-                                pid: 0,
-                                subject_username: user_name.clone(),
-                                target_username: user_name.clone(),
-                                processname: val.name.clone(),
-                                commandline: Some(format!("Key: {}\\{}, Cmd: {}", path, val.name, cmd_str)),
-                                parentprocessname: "explorer.exe".to_string(),
-                                meta: None,
-                            });
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -734,7 +634,8 @@ pub fn parse_registry_file_with_defaults(
     }
 
     // ==========================================
-    // 7. Scheduled Tasks (TaskCache in SOFTWARE)
+    // 7. Scheduled Tasks (TaskCache in SOFTWARE): the last start the scheduler wrote down for
+    //    each task. A task that never started gives no row: its registration is persistence.
     // ==========================================
     let tasks_found = tasks::tasks(&hive);
     for task in tasks_found.entries {
@@ -762,7 +663,7 @@ pub fn parse_registry_file_with_defaults(
         let author = task.author.as_deref().and_then(account_of_author).unwrap_or_default();
         if let Some(dyn_info) = task.dynamic {
             if let Some(ts) = filetime_to_iso(dyn_info.last_start) {
-                let proc = if !action_prog.is_empty() { action_prog.clone() } else { task.path.clone() };
+                let proc = if !action_prog.is_empty() { action_prog } else { task.path.clone() };
                 events.push(Event {
                     source_file: String::new(),
                     timestamp: ts,
@@ -770,54 +671,11 @@ pub fn parse_registry_file_with_defaults(
                     artifact: "registry:tasks:last_start".to_string(),
                     event_id: 0,
                     pid: 0,
-                    subject_username: author.clone(),
-                    target_username: String::new(),
-                    processname: proc,
-                    commandline: Some(format!("Task: {}, Actions: {}", task.path, action_cmd)),
-                    parentprocessname: "taskeng.exe".to_string(),
-                    meta: None,
-                });
-            }
-
-            if let Some(ts_reg) = filetime_to_iso(dyn_info.registered) {
-                let proc = if !action_prog.is_empty() { action_prog } else { task.path.clone() };
-                events.push(Event {
-                    source_file: String::new(),
-                    timestamp: ts_reg,
-                    computer: computer_name.clone(),
-                    artifact: "registry:tasks:registered".to_string(),
-                    event_id: 0,
-                    pid: 0,
                     subject_username: author,
                     target_username: String::new(),
                     processname: proc,
                     commandline: Some(format!("Task: {}, Actions: {}", task.path, action_cmd)),
-                    parentprocessname: "schtasks.exe".to_string(),
-                    meta: None,
-                });
-            }
-        }
-    }
-
-    // ==========================================
-    // 8. Persistence (Winlogon, IFEO, SilentProcessExit, AppInit)
-    // ==========================================
-    let pers_found = persistence::entries(&hive);
-    for entry in pers_found.entries {
-        if entry.deviates {
-            if let Some(timestamp) = filetime_to_iso(entry.key_last_written) {
-                events.push(Event {
-                    source_file: String::new(),
-                    timestamp,
-                    computer: computer_name.clone(),
-                    artifact: format!("registry:persistence:{}", entry.mechanism.name()),
-                    event_id: 0,
-                    pid: 0,
-                    subject_username: String::new(),
-                    target_username: String::new(),
-                    processname: entry.value.clone(),
-                    commandline: Some(format!("Key: {}, Data: {}", entry.key, entry.data)),
-                    parentprocessname: String::new(),
+                    parentprocessname: "taskeng.exe".to_string(),
                     meta: None,
                 });
             }
@@ -1395,23 +1253,22 @@ mod tests {
     /// parser made up, and a filter on the user column took them for accounts.
     #[test]
     fn rows_of_a_machine_hive_have_no_user_and_rows_of_a_profile_have_its_user() {
-        let services = K::under(r"ControlSet001\Services", T1, key("upd", T1).sz("ImagePath", r"C:\Windows\upd.exe").sz("DisplayName", "Updater"));
-        let select = key("Select", T1).dword("Current", 1);
-        let (dir, system) = written_as("users", "config/SYSTEM", vec![services, select]);
-        let events = parse_registry_file(&system, true).unwrap();
-        let svc = events.iter().find(|e| e.artifact == "registry:services").expect("the service row");
-        assert_eq!((svc.processname.as_str(), svc.timestamp.as_str()), (r"C:\Windows\upd.exe", "2026-03-01T10:00:00.000000Z"));
+        // a program that used the network left a Tracing key in SOFTWARE: the machine's
+        let tracing = K::under(r"Microsoft\Tracing", T1, key("upd_RASAPI32", T1));
+        let (dir, software) = written_as("users", "config/SOFTWARE", vec![tracing]);
+        let events = parse_registry_file(&software, true).unwrap();
+        let row = events.iter().find(|e| e.artifact == "registry:tracing").expect("the tracing row");
+        assert_eq!((row.processname.as_str(), row.timestamp.as_str()), ("upd.exe", "2026-03-01T10:00:00.000000Z"));
         for e in &events {
             assert_eq!((e.subject_username.as_str(), e.target_username.as_str()), ("", ""), "{:?}", e);
         }
-        // the Run key of SOFTWARE is the machine's, of NTUSER.DAT in a profile the user's, and
-        // a user hive that names nobody gives no user (it used to be "User")
-        let run = || K::under(r"Software\Microsoft\Windows\CurrentVersion", T1, key("Run", T1).sz("upd", r"C:\Users\Public\upd.exe"));
-        let machine = K::under(r"Microsoft\Windows\CurrentVersion", T1, key("Run", T1).sz("upd", r"C:\Users\Public\upd.exe"));
-        for (name, subs, user) in [("config/SOFTWARE", vec![machine], ""), ("Users/alice/NTUSER.DAT", vec![run()], "alice"), ("loose/NTUSER.DAT.copy", vec![run()], "")] {
-            let (_, path) = written_as("users", name, subs);
+        // the licence of a Sysinternals tool is accepted by the user of the profile, and a
+        // user hive that names nobody gives no user (it used to be "User")
+        let eula = || K::under(r"Software\Sysinternals", T1, key("PsExec", T1).dword("EulaAccepted", 1));
+        for (name, user) in [("Users/alice/NTUSER.DAT", "alice"), ("loose/NTUSER.DAT.copy", "")] {
+            let (_, path) = written_as("users", name, vec![eula()]);
             let events = parse_registry_file(&path, true).unwrap();
-            let row = events.iter().find(|e| e.artifact == "registry:runkeys").unwrap_or_else(|| panic!("{}: {:?}", name, events));
+            let row = events.iter().find(|e| e.artifact == "registry:sysinternals").unwrap_or_else(|| panic!("{}: {:?}", name, events));
             assert_eq!(row.subject_username, user, "{}", name);
             assert!(events.iter().all(|e| !matches!(e.subject_username.as_str(), "SYSTEM" | "User" | "N/A") && e.target_username != "N/A"), "{}: {:?}", name, events);
         }
@@ -1422,6 +1279,28 @@ mod tests {
         for not_an_account in ["Microsoft Corporation", r"$(@%SystemRoot%\system32\dfrgui.exe,-600)", "", "Microsoft", r"C:\Windows\x.exe"] {
             assert_eq!(account_of_author(not_an_account), None, "{}", not_an_account);
         }
+    }
+
+    /// What a hive says the machine is set to run is not a row: a service, a Run value, a
+    /// debugger under Image File Execution Options. That is persistence, read by faramir.
+    #[test]
+    fn what_is_only_set_to_run_gives_no_row() {
+        let services = K::under(r"ControlSet001\Services", T1, key("upd", T1).sz("ImagePath", r"C:\Windows\upd.exe").sz("DisplayName", "Updater"));
+        let select = key("Select", T1).dword("Current", 1);
+        let (dir, system) = written_as("set_to_run", "config/SYSTEM", vec![services, select]);
+        let events = parse_registry_file(&system, true).unwrap();
+        assert!(events.is_empty(), "{:?}", events);
+        let current = K::under(r"Microsoft\Windows", T1, key("CurrentVersion", T1).sub(key("Run", T1).sz("upd", r"C:\Users\Public\upd.exe")).sub(key("RunOnce", T1).sz("once", r"C:\Users\Public\once.exe")));
+        let ifeo = K::under(r"Microsoft\Windows NT\CurrentVersion\Image File Execution Options", T1, key("sethc.exe", T1).sz("Debugger", r"C:\Windows\System32\cmd.exe"));
+        let winlogon = K::under(r"Microsoft\Windows NT\CurrentVersion", T2, key("Winlogon", T2).sz("Shell", r"explorer.exe, C:\Users\Public\upd.exe"));
+        let (_, software) = written_as("set_to_run", "config/SOFTWARE", vec![current, ifeo, winlogon]);
+        let events = parse_registry_file(&software, true).unwrap();
+        assert!(events.is_empty(), "{:?}", events);
+        let run = K::under(r"Software\Microsoft\Windows\CurrentVersion", T1, key("Run", T1).sz("upd", r"C:\Users\Public\upd.exe"));
+        let (_, user) = written_as("set_to_run", "Users/alice/NTUSER.DAT", vec![run]);
+        let events = parse_registry_file(&user, true).unwrap();
+        assert!(events.is_empty(), "{:?}", events);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The time of an Amcache row is when the entry was written, never a date of the file,

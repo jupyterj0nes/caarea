@@ -1,6 +1,7 @@
 //! Windows file-based execution artifacts that are neither event logs nor registry hives:
-//! Prefetch, PowerShell console history, scheduled task XML, Windows Error Reporting,
-//! Defender support logs, Program Compatibility Assistant logs.
+//! Prefetch, PowerShell console history, Windows Error Reporting, Defender support logs,
+//! Program Compatibility Assistant logs. What only says that something is set to run (the
+//! task definitions of `System32\Tasks`, the WMI repository) is persistence: faramir reads it.
 
 pub mod clr_usage;
 pub mod jumplists;
@@ -10,12 +11,10 @@ pub mod prefetch;
 pub mod psreadline;
 pub mod recentfilecache;
 pub mod srum;
-pub mod tasks_xml;
 pub mod timeline;
 pub mod transcript;
 pub mod text;
 pub mod wer;
-pub mod wmi;
 pub mod xpress;
 
 use rayon::prelude::*;
@@ -74,7 +73,6 @@ fn head(path: &Path, n: usize) -> Vec<u8> {
 enum Kind {
     Prefetch,
     History,
-    TaskXml,
     Wer,
     MpLog,
     Pca,
@@ -83,7 +81,6 @@ enum Kind {
     Lnk,
     Timeline,
     RecentFileCache,
-    Wmi,
     Transcript,
     ClrUsage,
 }
@@ -93,7 +90,6 @@ impl Kind {
         match self {
             Kind::Prefetch => "Prefetch",
             Kind::History => "PowerShell history",
-            Kind::TaskXml => "Task XML",
             Kind::Wer => "WER reports",
             Kind::MpLog => "Defender logs",
             Kind::Pca => "PCA logs",
@@ -102,7 +98,6 @@ impl Kind {
             Kind::Lnk => "shortcuts",
             Kind::Timeline => "Timeline",
             Kind::RecentFileCache => "RecentFileCache",
-            Kind::Wmi => "WMI repository",
             Kind::Transcript => "PowerShell transcripts",
             Kind::ClrUsage => ".NET usage logs",
         }
@@ -142,9 +137,6 @@ fn classify_name(name: &str) -> Option<Kind> {
     if recentfilecache::is_recentfilecache(name) {
         return Some(Kind::RecentFileCache);
     }
-    if wmi::is_objects_data(name) {
-        return Some(Kind::Wmi);
-    }
     if transcript::is_transcript(name) {
         return Some(Kind::Transcript);
     }
@@ -156,28 +148,15 @@ pub fn is_named_artifact(name: &str) -> bool {
     classify_name(name).is_some()
 }
 
-/// Classifies a file by name, and by content for the extension-less task definitions.
+/// Classifies a file by name, and by the folder it lies in for the usage logs of .NET.
 fn classify(path: &Path) -> Option<Kind> {
     let name = path.file_name()?.to_string_lossy().to_string();
-    let lower = name.to_ascii_lowercase();
     if let Some(kind) = classify_name(&name) {
         return Some(kind);
     }
     // a usage log of .NET is known by the folder it lies in
     if clr_usage::is_usage_log(path) {
         return Some(Kind::ClrUsage);
-    }
-    // Task definitions have no extension; only look at files under a "Tasks" folder (or
-    // any file called *.xml) to keep the content sniff cheap.
-    let under_tasks = path
-        .components()
-        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("tasks"));
-    // (a task's file is named after the task: `.NET Framework NGEN v4.0.30319`, `updater.exe`)
-    if under_tasks || lower.ends_with(".xml") {
-        let h = head(path, 600);
-        if tasks_xml::is_task_xml(&h) {
-            return Some(Kind::TaskXml);
-        }
     }
     None
 }
@@ -192,7 +171,6 @@ fn parse_kind(kind: Kind, path: &Path, computer: &str, silent: bool) -> Vec<Even
             }
         },
         Kind::History => psreadline::parse_file(path, computer),
-        Kind::TaskXml => tasks_xml::parse_file(path, computer),
         Kind::Wer => wer::parse_file(path, computer),
         Kind::MpLog => mplog::parse_file(path, computer),
         Kind::Pca => pca::parse_file(path, computer),
@@ -218,7 +196,6 @@ fn parse_kind(kind: Kind, path: &Path, computer: &str, silent: bool) -> Vec<Even
             }
         },
         Kind::RecentFileCache => recentfilecache::parse_file(path, computer),
-        Kind::Wmi => wmi::parse_file(path, computer),
         Kind::Transcript => transcript::parse_file(path, computer),
         Kind::ClrUsage => clr_usage::parse_file(path, computer),
     }
