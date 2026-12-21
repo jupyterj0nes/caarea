@@ -55,7 +55,7 @@ cargo build --release          # binary in target/release/caarea[.exe]
 
 Add `--hunt` to any of them. Add `-m evtx`, `-m registry`, `-m windows` or `-m linux` to run one parser family only, `--overwrite` to replace an existing CSV. Every flag: [command reference](docs/cli.md).
 
-What caarea remembers of a timeline (the process table, the findings, the case of the window) is in one file next to it, `WS01.caarea`, or in the `case.agentc00pr` of an agentc00pr case. `caarea --state WS01.csv` says where and what; `caarea --state WS01.csv --state-adopt old/WS01.procs.csv old/WS01.caarea` takes in the files an older caarea left in another folder or under another name, without changing them (`--state-json` for a program). [What is kept of a timeline](docs/cli.md#what-is-kept-of-a-timeline-one-file).
+What caarea remembers of a timeline (the process table, the findings, the case of the window) is in one file next to it, `WS01.caarea`, or in the `case.agentc00pr` of an agentc00pr case. `caarea --state WS01.csv` says where and what. Those are the only places read and written: a file of an earlier build is not taken in. [What is kept of a timeline](docs/cli.md#what-is-kept-of-a-timeline-one-file).
 
 ## What comes out
 
@@ -84,7 +84,7 @@ Event ids, keys and the notes on each source: [What it reads →](docs/sources.m
 
 ## Process hunting
 
-`--hunt` runs the rules over the finished timeline and fills the tail of each row it judges: `hunt` is `significant` or `candidate` (or `habitual` when a clean reference host executes the same thing), `hunt_score` is how rare the row is on masstin's scale, 0 to 100, and `hunt_why` names every rule that fired, strongest first, then the lineage. The fourteen event columns do not change a byte. The detailed findings, with the catalogue score and the ATT&CK technique of every hit, go to a second CSV next to the timeline, and the console closes with the rows that deserve reading first: state, score, when and what ran, who created it, every rule that fired and, in words, why that matters. Rows that say the same thing (the same process, the same rules) are one entry with a count.
+`--hunt` runs the rules over the finished timeline and fills the tail of each row it judges: `hunt` is `significant` or `candidate` (or `habitual` when a clean reference host executes the same thing), `hunt_score` is how rare the row is on masstin's scale, 0 to 100, and `hunt_why` names every rule that fired, strongest first, then the lineage. The fourteen event columns do not change a byte. The detailed findings, with the catalogue score and the ATT&CK technique of every hit, are kept with the timeline (part `hunt` of the one file next to it; `--hunt-output` also writes them as a CSV), and the console closes with the rows that deserve reading first: state, score, when and what ran, who created it, every rule that fired and, in words, why that matters. Rows that say the same thing (the same process, the same rules) are one entry with a count.
 
 <div align="center">
   <img src="resources/hunt-rows.svg" alt="Three judged rows from the DeepBlueCLI set: a PsExec dropper at the root of C:\Windows with a random name, an installer run from an archive's temp folder, msiexec launched by Chrome; each with its hunt state, its score and the rules in words" width="100%"/>

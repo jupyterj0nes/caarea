@@ -268,20 +268,6 @@ impl ProcessTree {
 /// Header of the process table kept with the timeline for the window (`state`, key `procs`).
 pub const PROCESS_TABLE_HEADER: &str = "row,parent_row,parent_state,ppid,exit,session";
 
-/// Where an older caarea wrote the process table by itself: `host.csv` had `host.procs.csv`.
-/// It is kept in the one file of the timeline now, and written as a CSV only where
-/// `--process-tree-output` says.
-pub fn default_process_table_path(output: &str) -> String {
-    let p = std::path::Path::new(output);
-    match (p.file_stem(), p.extension()) {
-        (Some(stem), Some(ext)) => p
-            .with_file_name(format!("{}.procs.{}", stem.to_string_lossy(), ext.to_string_lossy()))
-            .to_string_lossy()
-            .into_owned(),
-        _ => format!("{}.procs.csv", output),
-    }
-}
-
 /// One line of the process table per process start of `events` (the timeline as it is
 /// written, in its order): `row` is the row's place in the timeline counted from 0,
 /// `parent_row` the row of the process that created it (empty when the logs do not hold

@@ -189,22 +189,29 @@ fn options_that_cannot_be_honoured_are_refused_by_name() {
         let (ok, said) = run(extra);
         assert!(!ok && said.contains(named), "{:?}: {}", extra, said);
     }
-    // a process table an older caarea left next to the timeline is not taken away without
-    // --overwrite, and neither is a file named for the table or for the findings
+    // a file named for the table or for the findings is not written over without --overwrite
     std::fs::write(d.join("t.procs.csv"), "kept").unwrap();
     std::fs::write(d.join("named.csv"), "kept").unwrap();
-    for extra in [&["--process-tree"][..], &["--process-tree-output", d.join("named.csv").to_str().unwrap()][..], &["--hunt", "--hunt-output", d.join("named.csv").to_str().unwrap()][..]] {
-        let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea"))
+    let with = |extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_caarea"))
             .args(["-d", d.join("ev").to_str().unwrap(), "-o", d.join("t.csv").to_str().unwrap(), "--silent"])
             .args(extra)
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    for extra in [&["--process-tree-output", d.join("named.csv").to_str().unwrap()][..], &["--hunt", "--hunt-output", d.join("named.csv").to_str().unwrap()][..]] {
+        let o = with(extra);
         assert!(!o.status.success(), "{:?}", extra);
         assert!(String::from_utf8_lossy(&o.stderr).contains("--overwrite"), "{:?}: {}", extra, String::from_utf8_lossy(&o.stderr));
-        assert_eq!(std::fs::read_to_string(d.join("t.procs.csv")).unwrap(), "kept");
         assert_eq!(std::fs::read_to_string(d.join("named.csv")).unwrap(), "kept");
         assert!(!d.join("t.csv").exists(), "the run stopped before it wrote anything");
     }
+    // a file that only has the name an earlier build gave its table is no file of this run:
+    // the run does not stop for it, does not read it and does not remove it
+    let o = with(&["--process-tree"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(d.join("t.csv").is_file() && d.join("t.caarea").is_file());
+    assert_eq!(std::fs::read_to_string(d.join("t.procs.csv")).unwrap(), "kept");
     let _ = std::fs::remove_dir_all(&d);
 }
 

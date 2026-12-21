@@ -410,31 +410,10 @@ pub fn export_findings(findings: &[Finding], path: &str) -> std::io::Result<()> 
     w.flush()
 }
 
-/// Where an older caarea wrote the findings by itself: `host.csv` had `host.hunt.csv`. They
-/// are kept in the one file of the timeline now (`state`), and written as a CSV only where
-/// `--hunt-output` says.
-pub fn default_findings_path(output: &str) -> String {
-    let p = std::path::Path::new(output);
-    match (p.file_stem(), p.extension()) {
-        (Some(stem), Some(ext)) => p
-            .with_file_name(format!("{}.hunt.{}", stem.to_string_lossy(), ext.to_string_lossy()))
-            .to_string_lossy()
-            .into_owned(),
-        _ => format!("{}.hunt.csv", output),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::parsers::evtx::ProcMeta;
-
-    #[test]
-    fn test_default_findings_path() {
-        assert_eq!(default_findings_path("host.csv"), "host.hunt.csv");
-        assert!(default_findings_path(r"C:\case\out.csv").ends_with(r"\out.hunt.csv"));
-        assert_eq!(default_findings_path("timeline"), "timeline.hunt.csv");
-    }
 
     #[test]
     fn test_levels_states_and_tail_csv() {

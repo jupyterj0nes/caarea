@@ -1,4 +1,3 @@
-pub mod adopt;
 pub mod carve;
 pub mod casefile;
 mod cli;
@@ -374,29 +373,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             println!("{} writings made, {} waits that ended busy", times, busy);
             return Ok(());
         }
-        if let Some(files) = matches.get_many::<String>("state_adopt") {
-            // files an older caarea left, taken into what is kept for this timeline
-            use std::io::Write;
-            let files: Vec<String> = files.cloned().collect();
-            let as_json = matches.get_flag("state_json");
-            let report = adopt::adopt(Path::new(csv), &files)?;
-            if as_json {
-                // the standard output holds the object and nothing else
-                for line in report.lines() {
-                    eprintln!("{}", line);
-                }
-                println!("{}", serde_json::to_string_pretty(&report.json())?);
-            } else {
-                for line in report.lines() {
-                    println!("{}", line);
-                }
-            }
-            if report.error.is_some() {
-                let _ = std::io::stdout().flush();
-                std::process::exit(adopt::EXIT_NOT_WRITTEN);
-            }
-            return Ok(());
-        }
         return state_command(Path::new(csv), matches.get_one::<String>("state_part").map(|s| s.as_str()), matches.get_one::<String>("state_output").map(|s| s.as_str()), matches.get_flag("overwrite"));
     }
     if matches.get_many::<String>("ui_timeline").is_some() && !matches.get_flag("ui") {
@@ -537,16 +513,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if let Some(path) = named.as_deref().filter(|p| Path::new(p).exists() && !overwrite) {
             return Err(format!("❌ Error: {} file '{}' already exists. Use '--overwrite' to replace it.", what, path).into());
         }
-    }
-    // A table an older caarea wrote next to the timeline is taken away by this run (its
-    // content is of the timeline that is about to be written again): not without --overwrite.
-    let old_tables: Vec<(&str, std::path::PathBuf)> = [("procs", process_tree, state::old_procs_path(Path::new(output)), &procs_csv), ("hunt", hunt, state::old_hunt_path(Path::new(output)), &hunt_csv)]
-        .into_iter()
-        .filter(|(_, written, old, named)| *written && old.exists() && named.as_deref().map(Path::new) != Some(old.as_path()))
-        .map(|(key, _, old, _)| (key, old))
-        .collect();
-    if let Some((_, old)) = old_tables.first().filter(|_| !overwrite) {
-        return Err(format!("❌ Error: '{}' was written by an older caarea next to the timeline. This run keeps that table inside {} and removes the file. Use '--overwrite' to let it, or move the file away.", old.display(), state::home_of(Path::new(output)).display()).into());
     }
     // said on every run: the switch is of the process, and the window runs several
     ingest::follow_links_outside(matches.get_flag("follow_links"));
@@ -804,13 +770,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
         })
         .map_err(|e| format!("the timeline is written ({}), and what goes with it could not be kept: {}", output, e))?;
-        // the files of before, now inside the one file
-        for (key, old) in &old_tables {
-            match std::fs::remove_file(old) {
-                Ok(()) => log_message(silent, &format!("🧹 {} was written by an older caarea: its table is now the `{}` part of {}, and the file is removed", old.display(), key, kept_in)),
-                Err(e) => log_message(silent, &format!("⚠️ [{}] {} could not be removed ({}): it is of a run before and nothing reads it", state::E_ADOPT, old.display(), e)),
-            }
-        }
     } else if let Err(e) = state::forget(timeline_path, &["procs", "hunt"]) {
         log_message(silent, &format!("⚠️ {}", e));
     }

@@ -584,7 +584,7 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        if let Some(c) = paths.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(case::EXTENSION) || (e.eq_ignore_ascii_case(crate::state::AGENT_EXT) && p.file_name().is_some_and(|n| !n.eq_ignore_ascii_case(crate::state::CASE_FILE))))) {
+        if let Some(c) = paths.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(case::EXTENSION))) {
             self.open_case(&c.clone());
             return;
         }
@@ -865,7 +865,7 @@ impl App {
         }
         let Some(Loaded { mut t, mut errors, carried }) = l.got.take() else { return };
         let rows = t.rows.len();
-        // what the reading says that is no error: a process table not used, a file of before taken in
+        // what the reading says that is no error: a process table not used
         let mut notes = std::mem::take(&mut t.notes);
         notes.extend(self.unread_said.take());
         let mut said = false;
@@ -960,7 +960,7 @@ impl App {
         if !errors.is_empty() {
             self.say(errors.join("; "), true);
         } else if !notes.is_empty() {
-            // a warning carries its code; a file of before put in its place is only said
+            // a warning carries its code
             let bad = notes.iter().any(|n| n.starts_with('['));
             self.say(notes.join("; "), bad);
         } else if rows == 0 && self.case.is_some() && !l.add {
@@ -3138,7 +3138,7 @@ pub fn renderer_asked(option: Option<&str>, env: Option<&str>) -> String {
 /// again drawn by the CPU; this process waits for it and ends with its exit code.
 pub fn run(start: StartOptions) -> Result<(), String> {
     let shot = start.shot.is_some();
-    // a picture only looks: nothing kept is written, no file of before is taken in or removed
+    // a picture only looks: nothing kept is written
     if shot {
         crate::state::only_look();
     }
@@ -3669,6 +3669,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Keeps `table` (header and lines) as the process table of a timeline, where a run
+    /// with --process-tree keeps it.
+    fn keep_procs(timeline: &Path, table: &str) {
+        let print = crate::state::Print::of_file(timeline).unwrap();
+        let mut lines = table.lines();
+        let header = lines.next().unwrap().to_string();
+        let lines: Vec<String> = lines.map(|l| l.to_string()).collect();
+        crate::state::set(timeline, "procs", crate::state::table_record(&print, timeline, &header, &lines).unwrap()).unwrap();
+    }
+
     #[test]
     fn the_sessions_of_a_host_are_walked_from_the_account_to_what_it_ran() {
         let d = dir("sessions");
@@ -3676,7 +3686,7 @@ mod tests {
         let body = format!("{}\n{}{}{}{}{}", HEADER, row(0, "cmd.exe", "LAB\\bob"), row(1, "whoami.exe", "LAB\\bob"), row(2, "svc.exe", "SYSTEM"), row(3, "net.exe", "LAB\\bob"), row(4, "late.exe", "LAB\\bob"));
         let file = d.join("t.csv");
         std::fs::write(&file, body).unwrap();
-        std::fs::write(d.join("t.procs.csv"), "row,parent_row,parent_state,ppid,exit,session\n0,,unknown,0,,0x1a\n1,0,found,100,,0x1a\n2,,unknown,0,,0x3e7\n3,0,found,100,,0x1a\n4,,unknown,0,,0x2b\n").unwrap();
+        keep_procs(&file, "row,parent_row,parent_state,ppid,exit,session\n0,,unknown,0,,0x1a\n1,0,found,100,,0x1a\n2,,unknown,0,,0x3e7\n3,0,found,100,,0x1a\n4,,unknown,0,,0x2b\n");
         let mut w = Win::open(StartOptions { timelines: vec![file], view: Some("processes".to_string()), ..Default::default() });
         w.settle();
         w.frame();
@@ -3789,7 +3799,7 @@ mod tests {
         let body = format!("{}\n{}{}{}{}", HEADER, row(0, "a.exe", "C:\\ps.exe", 10), row(1, "kid.exe", "C:\\Windows\\a.exe", 11), row(2, "b.exe", "C:\\ps.exe", 12), row(3, "c.exe", "C:\\ps.exe", 13));
         let file = d.join("t.csv");
         std::fs::write(&file, body).unwrap();
-        std::fs::write(d.join("t.procs.csv"), "row,parent_row,parent_state,ppid,exit\n0,,unknown,99,\n1,0,found,10,\n2,,unknown,99,\n3,,unknown,99,\n").unwrap();
+        keep_procs(&file, "row,parent_row,parent_state,ppid,exit\n0,,unknown,99,\n1,0,found,10,\n2,,unknown,99,\n3,,unknown,99,\n");
         let mut w = Win::open(StartOptions { timelines: vec![file], view: Some("processes".to_string()), ..Default::default() });
         w.settle();
         for _ in 0..30 {
@@ -3824,7 +3834,7 @@ mod tests {
         }
         let file = d.join("t.csv");
         std::fs::write(&file, body).unwrap();
-        std::fs::write(d.join("t.procs.csv"), table).unwrap();
+        keep_procs(&file, &table);
         let mut w = Win::open(StartOptions { timelines: vec![file], view: Some("processes".to_string()), ..Default::default() });
         w.settle();
         for _ in 0..30 {
@@ -4378,10 +4388,10 @@ mod tests {
         // the timeline of a case: the same session leaves the CSV and the one file
         let d2 = dir("session_case");
         let csv = timeline(&d2, "acme.csv", 30, "\n");
-        std::fs::write(d2.join("acme.procs.csv"), format!("row,parent_row,parent_state,ppid,exit,session\n{}", (0..30).map(|i| format!("{},,unknown,0,,0x1a\n", i)).collect::<String>())).unwrap();
         let mut case = Case::new(&d2.join("acme.caarea"));
         case.evidence.push(case::Evidence::new("/ev/a.E01", false));
         case.save().unwrap();
+        keep_procs(&csv, &format!("row,parent_row,parent_state,ppid,exit,session\n{}", (0..30).map(|i| format!("{},,unknown,0,,0x1a\n", i)).collect::<String>()));
         let mut w = Win::open(StartOptions { timelines: vec![csv.clone()], ..Default::default() });
         w.settle();
         assert!(w.app.case.is_some(), "the timeline of a case opens the case");
@@ -4397,7 +4407,7 @@ mod tests {
             w.frame();
         }
         drop(w);
-        assert_eq!(names(&d2), ["acme.caarea", "acme.csv"], "the process table of before went into the one file");
+        assert_eq!(names(&d2), ["acme.caarea", "acme.csv"], "the CSV and the one file");
         let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d2.join("acme.caarea")).unwrap()).unwrap();
         assert_eq!(kept["window"]["view"], "processes");
         assert_eq!(kept["window"]["filters"], serde_json::json!(["contains=process:whoami"]));
@@ -4405,15 +4415,17 @@ mod tests {
         assert_eq!(kept["evidence"][0]["path"], "/ev/a.E01");
 
         // inside a case of agentc00pr: next to the timeline exactly the CSV, and caarea's
-        // part in the one file of the case (a case and a process table of before are taken in)
+        // part in the one file of the case, the process table in its cache
         let d3 = dir("session_agent");
         std::fs::write(d3.join("case.json"), r#"{"name": "acme"}"#).unwrap();
         std::fs::write(d3.join("case.agentc00pr"), r#"{"agentc00pr_file": 2, "timelines": {"processed/WS01/masstin/logons.csv": {"masstin": {"views": [1]}}}}"#).unwrap();
         let host = d3.join("processed").join("WS01").join("caarea");
         std::fs::create_dir_all(&host).unwrap();
         let csv = timeline(&host, "acme.csv", 30, "\n");
-        std::fs::write(host.join("acme.procs.csv"), format!("row,parent_row,parent_state,ppid,exit,session\n{}", (0..30).map(|i| format!("{},,unknown,0,,0x1a\n", i)).collect::<String>())).unwrap();
-        std::fs::write(host.join("acme.caarea"), r#"{"caarea_case": 1, "name": "acme", "timeline": "acme.csv", "evidence": [{"path": "/ev/a.E01", "is_dir": false, "status": "read"}]}"#).unwrap();
+        let mut case = Case::new(&host.join("acme.caarea"));
+        case.evidence.push(case::Evidence::new("/ev/a.E01", false));
+        case.save().unwrap();
+        keep_procs(&csv, &format!("row,parent_row,parent_state,ppid,exit,session\n{}", (0..30).map(|i| format!("{},,unknown,0,,0x1a\n", i)).collect::<String>()));
         let mut w = Win::open(StartOptions { timelines: vec![csv.clone()], ..Default::default() });
         w.settle();
         assert_eq!(w.app.t.rows.len(), 30);
@@ -4460,14 +4472,16 @@ mod tests {
     #[test]
     fn a_process_table_of_another_run_is_said_in_the_window_with_its_code() {
         let d = dir("stale_said");
+        // the table kept is of a run that wrote two rows; the timeline has twelve now
+        let csv = timeline(&d, "t.csv", 2, "\n");
+        keep_procs(&csv, "row,parent_row,parent_state,ppid,exit\n0,,unknown,0,\n1,0,found,100,\n");
         let csv = timeline(&d, "t.csv", 12, "\n");
-        std::fs::write(d.join("t.procs.csv"), "row,parent_row,parent_state,ppid,exit\n0,,unknown,0,\n1,0,found,100,\n").unwrap();
-        let mut w = Win::open(StartOptions { timelines: vec![csv], view: Some("processes".into()), ..Default::default() });
+        let mut w = Win::open(StartOptions { timelines: vec![csv.clone()], view: Some("processes".into()), ..Default::default() });
         w.settle();
         let (said, _, bad) = w.app.message.clone().unwrap();
         assert!(said.starts_with("[W-STATE-06]") && bad, "{said}");
         assert!(w.app.t.hosts.iter().all(|h| h.guessed), "the tree is guessed from names");
-        assert!(d.join("t.procs.csv").is_file(), "the file of the other run is left where it is");
+        assert!(crate::state::get(&csv, "procs").is_some(), "the table of the other run is left where it is");
         let _ = std::fs::remove_dir_all(&d);
     }
     /// A synthetic timeline of `n` rows as a run writes one: eight hosts, a third of the

@@ -22,8 +22,6 @@ caarea [OPTIONS] --output <PATH>
       --process-tree          Keep which row started which in the same file (part `procs`)
       --process-tree-output <PATH>  Also write that table as a CSV at this path
       --state <CSV>           Say what is kept of a timeline and where (--state-part, --state-output)
-      --state-adopt <FILE>... With --state: take files an older caarea left, from any folder, into
-                              what is kept for that timeline (--state-json for a program)
       --stage-dir <PATH>      Keep the artifacts extracted from images, live volumes and archives here
       --follow-links          Follow the links and junctions that lead out of a folder given with -d
       --overwrite             Replace the output file if it exists
@@ -88,14 +86,16 @@ None of this changes the output: files are listed and sorted first, parsed in th
 
 ## What comes back
 
-The CSV is written at the end of the run, in one piece; an existing file is not touched unless `--overwrite` is given. The same holds for the findings and for the process table. An option that cannot do what it says stops the run with its name: a `--start-time`, `--end-time` or `--toi-window` that cannot be read, `--toi` given with `--start-time` or `--end-time`, `--hunt-output` without `--hunt`. `--hunt-from` and `--hunt-to` give the hunt a span of its own: it reports only what happened between them (from when the attacker could have been in), while every row stays in the timeline and what ran before still builds the process tree. `--hunt` writes a second CSV next to it (`<output>.hunt.csv` unless `--hunt-output` names it). The console prints what was found per source and, with `--hunt`, how many rows were judged, which rules fired and the rows that deserve reading first with the reason in words; `-s` keeps only errors. Nothing is ever written into the evidence: archives and images are unpacked to a per-run temporary folder that is removed afterwards, or kept where `--stage-dir` says.
+The CSV is written at the end of the run, in one piece; an existing file is not touched unless `--overwrite` is given. The same holds for the findings and for the process table. An option that cannot do what it says stops the run with its name: a `--start-time`, `--end-time` or `--toi-window` that cannot be read, `--toi` given with `--start-time` or `--end-time`, `--hunt-output` without `--hunt`. `--hunt-from` and `--hunt-to` give the hunt a span of its own: it reports only what happened between them (from when the attacker could have been in), while every row stays in the timeline and what ran before still builds the process tree. `--hunt` writes its verdict into the tail of each row it judges and keeps the detailed findings with the timeline (part `hunt` of the one file, below); `--hunt-output` also writes them as a CSV. The console prints what was found per source and, with `--hunt`, how many rows were judged, which rules fired and the rows that deserve reading first with the reason in words; `-s` keeps only errors. Nothing is ever written into the evidence: archives and images are unpacked to a per-run temporary folder that is removed afterwards, or kept where `--stage-dir` says.
 
 ## What is kept of a timeline: one file
 
 Everything caarea remembers of a timeline `DIR/WS01.csv` is in one file, never in several. Where that file is depends on whether the timeline is inside a case of agentc00pr:
 
 - Inside a case: one file for the whole case, `<case folder>/case.agentc00pr`, and nothing next to the timeline (the two tables, which a run can work out again, are in the cache folder of the case: below). A timeline is inside a case when a folder above it holds a `case.json`; the nearest one is the case. `AGENTC00PR_CASE` plays no part in this. The file is `{"agentc00pr_file": 2, "timelines": {"processed/WS01/caarea/WS01.csv": {"caarea": {...}}}}`: the key of a timeline is its path from the case folder with forward slashes, and caarea writes only its own object there. Other top-level keys, other timelines and the objects of other tools stay as found. Every writing adds one to the top-level `"rev"` of the file, so a program that read it under an older number knows it has changed. caarea never writes `case.json`.
-- Outside a case: `DIR/WS01.caarea` next to the timeline. A timeline named `WS01.caarea.csv` uses `WS01.caarea` too (the name is never doubled); when `WS01.csv` and `WS01.caarea.csv` are both in the folder, the file says which one it is of under `"timeline"`, the plain name keeps `WS01.caarea` and the other one uses `WS01.caarea.caarea`.
+- Outside a case: `DIR/WS01.caarea` next to the timeline. A timeline named `WS01.caarea.csv` uses `WS01.caarea` too (the name is never doubled). The file says which timeline it is of under `"timeline"`; when `WS01.csv` and `WS01.caarea.csv` are both in the folder, the first one that keeps something has `WS01.caarea` and the other is refused with `E-STATE-07` until one of the two is renamed.
+
+These are the only places caarea reads and writes. A file an earlier build left elsewhere or under another name (`WS01.procs.csv`, `WS01.hunt.csv`, a `WS01.agentc00pr` for one timeline, `WS01.caarea.caarea`, a `WS01.caarea` next to a timeline that is inside a case) is a file like any other: it is not read, not moved and not removed, and nothing is said of it.
 
 Under its own keys caarea keeps the case (`evidence`, `settings`, `last_run`), how the window was left (`window`), the process table of `--process-tree` (`procs`) and the findings of `--hunt` (`hunt`).
 
@@ -126,7 +126,7 @@ $ caarea --state WS01.csv
 Kept in: WS01.caarea (the timeline is in no agentc00pr case: no folder above it holds a case.json; caarea's own file, next to the timeline)
   procs          1453 process(es) of --process-tree (8196 bytes packed), of the timeline as it is now
   timeline       the timeline it is of: WS01.csv
-$ caarea --state WS01.csv --state-part procs --state-output WS01.procs.csv
+$ caarea --state WS01.csv --state-part procs --state-output processes.csv
 ```
 
 | Option | |
@@ -138,120 +138,6 @@ $ caarea --state WS01.csv --state-part procs --state-output WS01.procs.csv
 | `--state <CSV>` | Say which file holds what is kept of this timeline and what is in it. No evidence is read. |
 | `--state-part <NAME>` | With `--state`: print that part (`procs` and `hunt` as CSV, the rest as JSON). |
 | `--state-output <FILE>` | With `--state-part`: write the part to this file (not replaced without `--overwrite`). |
-| `--state-adopt <FILE>...` | With `--state`: take these files of an older caarea, from any folder and under any name, into what is kept for the timeline. The files are only read. See "Taking in files from another folder". |
-| `--state-json` | With `--state-adopt`: the result as one JSON object on the standard output, and nothing else there. |
-
-Files of older versions are taken in once: inside a case, a `<stem>.caarea` (or its doubled name) and caarea's key of a per-timeline `<stem>.agentc00pr` next to the timeline go into `case.agentc00pr` (their tables into the cache of the case); outside a case that key goes into `<stem>.caarea`. Everywhere, a `<stem>.procs.csv` that has a line for exactly every row that starts a process, a `<stem>.hunt.csv` whose findings are all rows of the timeline. Each is copied in, read back, and only then removed. One that does not fit the timeline is left where it is and said (`W-STATE-06`).
-
-### Taking in files from another folder: `--state-adopt`
-
-The paragraph above is about files that lie next to the timeline under its own name. A timeline that was copied somewhere else (into a case of agentc00pr, for instance, as `processed/WS01/caarea/WS01.caarea.csv`) left its files behind, under the old name. `--state-adopt` takes them in from wherever they are:
-
-```console
-$ caarea --state cases/one/processed/WS01/caarea/WS01.caarea.csv \
-         --state-adopt results/WS01.procs.csv results/WS01.hunt.csv results/WS01.caarea
-Timeline: /cases/one/processed/WS01/caarea/WS01.caarea.csv
-Kept in: /cases/one/case.agentc00pr under timelines["processed/WS01/caarea/WS01.caarea.csv"].caarea
-Tables: /cases/one/cache/caarea/processed/WS01/caarea/WS01.caarea.csv.json
-results/WS01.procs.csv: taken: read into /cases/one/cache/caarea/processed/WS01/caarea/WS01.caarea.csv.json as `procs`. The file is as it was
-results/WS01.hunt.csv: taken: read into /cases/one/cache/caarea/processed/WS01/caarea/WS01.caarea.csv.json as `hunt`. The file is as it was
-results/WS01.caarea: kept_existing: not taken: /cases/one/cache/caarea/processed/WS01/caarea/WS01.caarea.csv.json already holds `procs`, `hunt` for this timeline (the same as the file's), and what is kept is never written over. The file is as it was [W-STATE-12]
-2 of 3 file(s) taken; the files given are as they were
-```
-
-It is a copy. The files given are only read: never changed, moved or removed. What goes where is the same as for any other writing: outside a case everything into `BASE.caarea`; inside a case the remembered keys into `case.agentc00pr` and the two tables into the cache of the case, with nothing next to the timeline.
-
-Each file is told by its content, and by the end of its name where the content does not say (an empty or missing file):
-
-| Kind | Told by | What is taken |
-| :--- | :--- | :--- |
-| `procs_table` | A CSV whose header is `row,parent_row,parent_state,ppid,exit` (with or without `session`); `*.procs.csv` | The table, under `procs`, when it fits this timeline: one line for exactly each row that starts a process, every creator row it names starts a process, and that creator row has the PID the line gives as `ppid`. |
-| `hunt_table` | A CSV with the header of the findings; `*.hunt.csv` | The findings, under `hunt`, when each one has the time of a row of this timeline. |
-| `state` | A JSON object with keys of caarea's (`caarea_case`, `procs`, `window`, ...); `*.caarea` | Each key except `timeline`, which names the other timeline. `procs` and `hunt` only when their mark is the one of this timeline's content. Keys caarea does not know go along. |
-| `agentc00pr_state` | A JSON object with `agentc00pr_file` and a `caarea` object; `*.agentc00pr` | The keys of the `caarea` object, by the same rule. The objects of other tools are not looked at. |
-| `cache` | A JSON object with `cache_format` and `"tool": "caarea"` | Its `procs` and `hunt`, by the same rule. |
-| `other` | Anything else: a file of another tool (`WS01.masstin`), a timeline CSV, the `case.agentc00pr` of a whole case, a per-timeline file with no `caarea` object | Nothing. |
-
-The timeline is read once, whole, to check the tables against it (two million rows: about a second), and a table taken is kept with the mark of the content it was checked against. A table is never taken on its name alone.
-
-Each file ends in exactly one outcome:
-
-| Outcome | Code | Meaning |
-| :--- | :--- | :--- |
-| `taken` | | At least one key of the file was written, and read back to check. |
-| `kept_existing` | `W-STATE-12` | The timeline already keeps every key the file could give. A key that is kept is never written over, whether the two are the same or not (the detail says which). The one exception: a table kept that is of another content of the timeline (`W-STATE-06`) or does not unpack (`W-STATE-08`) is used by nothing, and a table given that fits takes its place. |
-| `empty` | `W-STATE-13` | No bytes, or a readable file with no key to take. |
-| `unreadable` | `E-STATE-03` | Not there, not JSON, not what its name says, or a line that is not a line of the table. `W-STATE-08` for a table that does not unpack. The other files are still taken. |
-| `stale` | `W-STATE-06` | A real table, of another content of the timeline. The detail says what does not fit (`it has 12 line(s), and this timeline has 14 row(s) that start a process`). |
-| `not_mine` | `W-STATE-14` | Not a file caarea keeps things in. |
-| `not_written` | `E-STATE-01`, `-02`, `-04`, `-07` | The file had something to give and what is kept could not be written. |
-
-When two of the files give the same key, the one given first wins and the other says `kept_existing` for it. Each writing is one writing under the lock of its file, with the decisions taken while the lock is held: other programs writing the same file at the same moment lose nothing, and of several `--state-adopt` at once each key is taken by one alone (checked by a test: four of them with two other writers of 200 writings each). When nothing is taken nothing is written: a second run leaves `case.agentc00pr`, the cache and `BASE.caarea` byte for byte as they were, with the same `"rev"`.
-
-Exit code: `0` when every file was taken or left for one of the reasons above (a file that is missing, stale or of another tool is not a failure of the command); `3` when what is kept could not be written (`"error"` says why); `1` when the timeline of `--state` is not there or is not a timeline of caarea (`E-STATE-15`); `2` for a mistake in the options.
-
-`--state-json` prints one object on the standard output and nothing else there; the lines above go to the standard error. The names are those of masstin's `-a state --adopt --json`, with `caarea_adopt` in the place of `masstin_adopt`:
-
-```json
-{
-  "caarea_adopt": 1,
-  "timeline": "/cases/one/processed/WS01/caarea/WS01.caarea.csv",
-  "kept_in": "/cases/one/case.agentc00pr",
-  "slot": "processed/WS01/caarea/WS01.caarea.csv",
-  "tables_in": "/cases/one/cache/caarea/processed/WS01/caarea/WS01.caarea.csv.json",
-  "changed": true,
-  "rev": 1,
-  "error": null,
-  "files": [
-    {
-      "path": "results/WS01.procs.csv",
-      "kind": "procs_table",
-      "outcome": "taken",
-      "code": null,
-      "key": "procs",
-      "keys_taken": ["procs"],
-      "keys_kept": [],
-      "keys_stale": [],
-      "unread": [],
-      "detail": "read into /cases/one/cache/caarea/processed/WS01/caarea/WS01.caarea.csv.json as `procs`. The file is as it was"
-    },
-    {
-      "path": "results/WS01.masstin",
-      "kind": "other",
-      "outcome": "not_mine",
-      "code": "W-STATE-14",
-      "key": null,
-      "keys_taken": [],
-      "keys_kept": [],
-      "keys_stale": [],
-      "unread": [],
-      "detail": "not taken: by its name and its content it is not a file caarea keeps things in. ..."
-    }
-  ]
-}
-```
-
-| Field | |
-| :--- | :--- |
-| `caarea_adopt` | The format of this object: `1`. |
-| `timeline` | The CSV of `--state`, with its path resolved. |
-| `kept_in` | The file what is kept is in: `BASE.caarea`, or the `case.agentc00pr` of the case. |
-| `slot` | Inside a case, the key of the timeline in that file; `null` outside. |
-| `tables_in` | Inside a case, the file of the cache the tables are in; `null` outside (they are in `kept_in`). |
-| `changed` | Whether anything was written. |
-| `rev` | The count of writings of `kept_in` after the command: the `"rev"` of `case.agentc00pr`, `0` for caarea's own file (it counts none), `null` when the file does not exist (inside a case, when only tables were taken, `case.agentc00pr` is not made). |
-| `error` | `null`, or why what is kept could not be written, with its code in front. The exit code is then `3`. |
-| `files[]` | One object a file, in the order given. |
-| `files[].path` | The file, as it was given. |
-| `files[].kind` | `procs_table`, `hunt_table`, `state`, `agentc00pr_state`, `cache` or `other`. |
-| `files[].outcome` | `taken`, `kept_existing`, `empty`, `unreadable`, `stale`, `not_mine` or `not_written`. |
-| `files[].code` | The code of why it was not taken; `null` when it was. |
-| `files[].key` | `procs` or `hunt` for a file that is one table; `null` for a file of several keys. |
-| `files[].keys_taken` | The keys written from this file. |
-| `files[].keys_kept` | The keys of this file the timeline already kept, and still keeps as they were. |
-| `files[].keys_stale` | The tables of this file left out: of another content, or not unpacked. |
-| `files[].unread` | The parts of this file this caarea does not read (`settings.threads`). They are taken as found (`W-STATE-11`). |
-| `files[].detail` | A sentence for a person. |
 
 ### A table that is not kept cannot be made from the CSV: `W-STATE-16`
 
@@ -260,14 +146,13 @@ When the window, `--state` or `--state-part` needs the process table or the find
 - **The process table.** Which row started which is resolved from the creator PID of each start (Security 4688 `ProcessId`, Sysmon `ParentProcessId`, auditd `ppid`), from the Sysmon process GUID pair where there is one, and from the exits. The `session` column is the logon ID or the auditd `ses`. None of these is a column of the timeline: the CSV has the PID of the process and the name of its parent, not the parent's PID, no GUID and no logon session. Ten `svchost.exe` with one parent name cannot be told apart from it.
 - **The findings.** The hunt runs over that same resolved tree and over rows the timeline may not hold (rows outside `--toi` or `--start-time` still count as parents and as history), and its result depends on `--hunt-from` and `--hunt-to`.
 
-A table made from names alone would be kept under `procs` with the mark of the timeline, and every later reader would take a guess for the resolved tree. So the window draws the tree guessed from names, says so in its Processes view under `W-STATE-16`, and the message gives the two commands that do give the table. They read the evidence again into another file and take the table from it, so the timeline, with its verdicts and notes, is not written again:
+A table made from names alone would be kept under `procs` with the mark of the timeline, and every later reader would take a guess for the resolved tree. So the window draws the tree guessed from names, says so in its Processes view under `W-STATE-16`, and the message gives the command that makes the table: caarea run again on the evidence, writing this timeline, with `--process-tree` and `--hunt`:
 
 ```console
-$ caarea -d /evidence/WS01 -o again/WS01.csv --process-tree --hunt
-$ caarea --state WS01.csv --state-adopt again/WS01.caarea
+$ caarea -d /evidence/WS01 -o WS01.csv --overwrite --process-tree --hunt
 ```
 
-The first command must be given the options the timeline was written with (`-m`, `--toi`, `--start-time`, `--carve`, ...): the table is taken only when it fits the rows of this timeline, and `stale` says so when it does not. When the timeline has a case made in the window, the message names its evidence in the command. A run from the window (`Fire`) does the same in one step and keeps the verdicts.
+Inside a case of agentc00pr the same command writes the timeline into the case and the table into the cache of the case. Give it the options the timeline was written with (`-m`, `--toi`, `--start-time`, `--carve`, ...). When the timeline has a case made in the window, the message names its evidence in the command. A run from the command line writes the timeline anew, so the verdicts and notes typed into it are not in the new one: a run from the window (`Fire`) makes the table and keeps them. A table of another run is not taken from another file: there is no option for that.
 
 ### Read part by part: `W-STATE-11`
 
@@ -275,7 +160,7 @@ What is kept is read one part at a time. A part this caarea does not read, a val
 
 - that part alone is left aside and its default is used (a view not known opens as the timeline; `modules` not known is never handed to a run);
 - `--state` lists every other part as usual and then names each part not read, once, with what it holds and what was expected: ``[W-STATE-11] `settings.threads` holds "many", which this caarea does not read (a number of threads is expected, 0 for every core)``; the window says the first on its status line with the count of the others, and all of them on the standard error;
-- every writing, by the window, by a run, by `--state-adopt`, puts the part back exactly as it was found. A change made in this caarea to that very part is not kept: the value found wins until the file is corrected or opened with the caarea that wrote it.
+- every writing, by the window or by a run, puts the part back exactly as it was found. A change made in this caarea to that very part is not kept: the value found wins until the file is corrected or opened with the caarea that wrote it.
 
 The parts checked: `name`, `created`, `timeline` (text); `caarea_case` (a number); `settings.carve`, `.hunt`, `.low_priority`, `.follow_links` (true or false), `.start`, `.end`, `.tz`, `.hunt_from`, `.hunt_to` (text), `.threads` (a number), `.modules` (one of `all`, `evtx`, `registry`, `windows`, `linux`); `evidence` (a list) and, in each piece that has a `path`, `is_dir` and `status`; `window.view` (`timeline`, `processes`, `hunt`), `window.host`, each of `window.filters`; `agentc00pr.case`; `procs` and `hunt` (objects). Keys caarea does not know are not checked: they are kept as they are, as before.
 
@@ -283,7 +168,7 @@ Two things are still decided for the whole object and not by part, on purpose: a
 
 ### A picture writes nothing
 
-A window opened for a picture (`--ui-shot`, with any `--ui-renderer`) looks and does not write: no state file is made or changed, a file of an older version next to the timeline is read where it is and stays there, the case is not saved, and how the window was left is not kept. The picture of a timeline can be taken from a read-only folder, and taking it twice leaves the same files. A run the picture starts (`--ui-fire`) is another process and writes its timeline and its tables as any run does.
+A window opened for a picture (`--ui-shot`, with any `--ui-renderer`) looks and does not write: no state file is made or changed, the case is not saved, and how the window was left is not kept. The picture of a timeline can be taken from a read-only folder, and taking it twice leaves the same files. A run the picture starts (`--ui-fire`) is another process and writes its timeline and its tables as any run does.
 
 ## Codes
 
@@ -293,20 +178,15 @@ Every failure of the above, and of the drawing of the window, carries a code at 
 | :--- | :--- | :--- |
 | `E-STATE-01` | The state file is not JSON, or not an object. It is left as it is and nothing is written. | Repair or remove the file named. |
 | `E-STATE-02` | The state file could not be written (read-only folder, disk full). The timeline CSV is written; what goes with it is not kept. | Free space or give write access, and run again. |
-| `E-STATE-03` | A file of an older version could not be taken in (copied, read back, removed). It is left where it is. | Check access to the folder. |
 | `E-STATE-04` | Another program held the lock on the state file for 5 seconds. Nothing was written; in the window what was to be written is kept and goes with the next writing. | Run again, or go on working, when the other program is done. |
 | `E-STATE-05` | `--state-part` names a part the file does not hold. | `--state CSV` lists the parts. |
 | `W-STATE-06` | A process table or findings were computed from another content of the timeline (the CSV was written again since). They are not used. | Run `--process-tree` / `--hunt` again. |
-| `E-STATE-07` | `<stem>.caarea` says it is of another timeline of the same name. It is not touched. | Open the timeline it names, or move one of the two. |
+| `E-STATE-07` | `<stem>.caarea` says it is of another timeline (`WS01.csv` and `WS01.caarea.csv` in one folder both ask for `WS01.caarea`). It is not touched and nothing is written for this timeline. | Open the timeline it names, or rename or move one of the two. |
 | `W-STATE-08` | A table in the file cannot be unpacked (cut short, edited by hand). It is not used. | Run again to write it anew. |
 | `E-STATE-09` | The file was written by a later caarea, in a format this one does not read. | Use that version. |
 | `W-STATE-10` | The folder gives no file locks (a network share). The file is written and read back to check it, but two programs saving in the same instant could lose a change. Said once a folder. | Keep the case on a local disk, or do not save from two programs at once. |
 | `W-STATE-11` | A part of what is kept holds a value this caarea does not read (another type, a word a later caarea added). That part alone is left aside, the rest is read, and every writing puts it back as found. | Open the timeline with the caarea that wrote it, or correct the value in the file. |
-| `W-STATE-12` | `--state-adopt`: the timeline already keeps every key the file could give. What is kept is never written over. | Nothing. To have the file's value, remove the key from what is kept first. |
-| `W-STATE-13` | `--state-adopt`: the file is empty, or holds no key to take. | Nothing. |
-| `W-STATE-14` | `--state-adopt`: the file is not one caarea keeps things in (another tool's, a timeline, a whole `case.agentc00pr`). It is left as it is. | Give it to the tool it is of. |
-| `E-STATE-15` | `--state-adopt`: the timeline of `--state` is not there, or its header is not the one of a caarea timeline. Nothing is looked at. | Give the path of the timeline CSV. |
-| `W-STATE-16` | A process table or the findings are needed and none is kept that fits the timeline. They cannot be worked out from the CSV (no creator PID, no process GUID, no logon session in its columns): the window guesses the tree from names. | Run the two commands the message gives: the evidence again into another file with `--process-tree` / `--hunt`, then `--state CSV --state-adopt again/NAME.caarea`. Or `Fire` in the window. |
+| `W-STATE-16` | A process table or the findings are needed and none is kept that fits the timeline. They cannot be worked out from the CSV (no creator PID, no process GUID, no logon session in its columns): the window guesses the tree from names. | Run the command the message gives: caarea again on the evidence, writing this timeline, with `--process-tree` / `--hunt` (the verdicts and notes typed into the timeline are not in the new one). Or `Fire` in the window, which keeps them. |
 | `W-DRAW-01` | OpenGL could not open the window. The same command was started again drawn by the CPU (`CAAREA_UI_RENDERER=software`), and this one ends with its exit code. | Nothing; `--ui-renderer software` asks for it from the start. |
 | `E-DRAW-02` | The window could not be opened or ended with an error: OpenGL asked for by name and failed, the CPU window failed, a renderer name that is none, `--ui-shot-size` that is no size. | Leave `--ui-renderer` out, or use `software` or `picture`. |
 | `W-DRAW-03` | 24 frames in a row came more than 80 ms apart while things moved. Motion was turned off; said once. | The `Motion` box turns it on again; `--ui-motion` keeps it on. |
