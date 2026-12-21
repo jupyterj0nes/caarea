@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### What a row says is what the evidence says
+
+- The user columns hold users. A service install (7045) has the account that installed it as subject and the account the service runs as as target; the start type is no longer put there, nor the integrity level of a Sysmon 1, nor a literal `SYSTEM` where the record names nobody, nor the address of a web client. A row of a machine hive has no user; a row of a profile hive has the user of the profile.
+- An Amcache row is dated by the last write of its key, and its text says so (`Amcache entry written at this time (key last write)`): that is when the entry was written, not when the program ran.
+- A shortcut (`.lnk`) is an opening only in a `Recent` folder. One on the desktop, in the Start Menu or in Startup says where a program is, not that it was opened, and gives no row; the image lists no longer stage those folders.
+- USN journal: the parent of a record is the folder only when the sequence number of the reference is the one the MFT record has now; a record number given to another folder since no longer lends its path. A copy of `$J` of any size is read in pieces to its end (one over 2 GB was not).
+- Hunt: the title of a finding says "ran" only of a row that is a run; of a file seen, a service installed or a task registered it says that.
+- Bash history: a command of several lines after a time stamp is one row, as bash reads it; `#1` or any `#` and digits that is no time between 1990 and 2100 is a line of the command, not a row of 1970.
+- Two full host names with one first label (`ws01.corp.example`, `ws01.lab.example`) are two machines: nothing of that label is folded, the bare short name included.
+- `GEN-DUPLICATE-CORE` counts processes, not rows: the start Security (4688) and Sysmon (1) both write is one process (the PID within one boot), and a row with no PID counts as none.
+- Carving: a journald file is taken as far as its objects go, not as long as its header says. A header that claims megabytes no longer hides the structures inside that span, and a header with no object after it carves nothing.
+
+### An option that cannot be honoured stops the run
+
+- Every option that used to be ignored in silence now ends before anything is read, with a numbered error (`E-ARG-01` to `E-ARG-08`) and exit code 2: `--toi-window` without `--toi`, a start after the end (`--start-time`/`--end-time`, `--hunt-from`/`--hunt-to`), `--threads 0`, a `RAYON_NUM_THREADS` that is no number, two outputs that name one file, options of a run given with `--state`, `--ui` or `--to-agentc00pr` and the reverse, a `--ui-event` or a line of `--ui-events-file` that names no row, a `--ui-shot-size`/`--ui-shot-scale`/`--ui-shot-after` that cannot be read, a timeline given to `--to-agentc00pr` that is not there. `--help` and docs/cli.md ("Exit codes and options refused") list the exit codes and the codes.
+- `--stage-limit SIZE` (64G unless given): the most bytes one file may take on the staging disk when it is unpacked from an archive or copied out of a disk image. A few kilobytes of archive, or the run list of a sparse file, can claim any length; a file over the limit is not staged, is named with `E-STAGE-01`, and the run goes on. `--sparse-limit SIZE` (4T unless given): the longest hole read at the start of a sparse stream (`$UsnJrnl:$J`) looking for its data, `E-STAGE-02` past it.
+
 ### One layout for what is kept, files of earlier builds no longer taken in, a state read part by part
 
 - **Files of earlier builds are no longer taken in.** caarea reads and writes exactly one layout: `BASE.caarea` next to a timeline outside a case, `case.agentc00pr` (and `cache/caarea/` for the two tables) inside a case of agentc00pr. Any other file is not looked at: a `NAME.procs.csv` or `NAME.hunt.csv` next to the timeline, a per-timeline `NAME.agentc00pr`, the doubled name `NAME.caarea.caarea`, a `NAME.caarea` next to a timeline that is inside a case. Such a file is not read, not moved, not removed and not spoken of, by a run, by `--state` or by the window. The code that moved them into place on the next writing is gone, and so are the options `--state-adopt` and `--state-json`, the codes `E-STATE-03`, `W-STATE-12`, `W-STATE-13`, `W-STATE-14` and `E-STATE-15`, and exit code 3. To have the table of a timeline written by an earlier build, run caarea again on the evidence.
