@@ -96,6 +96,9 @@ fn program(artifact: &str, processname: &str) -> Option<String> {
 pub fn identity(artifact: &str, processname: &str, commandline: &str) -> String {
     let windows = !artifact.starts_with("linux:");
     let process = if windows { names::expand_windows_path(processname) } else { processname.to_string() };
+    // an Amcache row says what it is (`SHA1: ..., Class: ...`) and then, after ` | `, what its
+    // time means and the dates of the file: only the first part is identity
+    let commandline = if artifact.trim_start().to_ascii_lowercase().starts_with("registry:amcache") { commandline.split(" | ").next().unwrap_or(commandline) } else { commandline };
     format!("{}|{}|{}", artifact.trim().to_ascii_lowercase(), mask(&process.to_lowercase(), windows), mask(&commandline.to_lowercase(), windows))
 }
 

@@ -69,6 +69,71 @@ pub fn is_system_hive_name(path: &Path) -> bool {
     name == "SYSTEM" || name.ends_with("_SYSTEM") || name.ends_with("-SYSTEM")
 }
 
+/// The account in a task's `Author`, when it is one: `DOMAIN\user`, or a SID. Anything else
+/// (a company name, a resource reference, a bare word) is not known to be a user.
+fn account_of_author(author: &str) -> Option<String> {
+    let a = author.trim();
+    if a.starts_with("S-1-") && a[4..].bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        return Some(resolve_sid(a));
+    }
+    let (domain, user) = a.split_once('\\')?;
+    let plain = |t: &str| !t.is_empty() && !t.contains(['\\', '/', '%', '$', '(', ')', ',', '@', ':']);
+    (plain(domain) && plain(user)).then(|| a.to_string())
+}
+
+/// The row of one Amcache entry.
+///
+/// Its time is the last write of the entry's key: the one time Amcache itself stamps, when
+/// the inventory wrote the entry down. That is when Windows took note of the file (because it
+/// ran, or because the compatibility inventory walked the disk): the file was on the machine
+/// then, which is not proof that it ran, and the command line says so. The dates Amcache
+/// copied from the file (the link date of its PE header, its modification and creation times,
+/// a program's install date) say nothing of the entry: they are written in the text, never
+/// used as the time of the row.
+///
+/// The command line starts with `SHA1: ..., Class: ...` and what the row means comes after
+/// ` | `; the clean reference compares the part before it (`hunt::clean::identity`).
+fn amcache_event(entry: &amcache::Entry, computer: &str) -> Option<Event> {
+    let timestamp = filetime_to_iso(entry.last_written)?;
+    let path = entry.get("LowerCaseLongPath").or_else(|| entry.get("FullPath")).or_else(|| entry.get("FilePaths")).unwrap_or(&entry.key);
+    let sha1 = entry.get("SHA1").or_else(|| entry.get("FileId")).map(crate::parsers::syscache::file_id_sha1);
+    let what = match entry.class {
+        amcache::Class::File => "the file was on the machine and was inventoried, which is not proof that it ran",
+        amcache::Class::Program => "the program was installed and was inventoried, which is not proof that it ran",
+        amcache::Class::Shortcut => "the shortcut was in the Start menu and was inventoried, which is not proof that its target ran",
+        amcache::Class::DriverBinary => "the driver was on the machine and was inventoried, which is not proof that it was loaded",
+        amcache::Class::DriverPackage => "the driver package was on the machine and was inventoried",
+        amcache::Class::DevicePnp | amcache::Class::DeviceContainer => "the device was known to the machine and was inventoried",
+    };
+    let mut said = format!("SHA1: {}, Class: {} | Amcache entry written at this time (key last write): {}", sha1.as_deref().unwrap_or("N/A"), entry.class.name(), what);
+    // the dates of the file itself, as Amcache copied them
+    let dates = [
+        ("link date", entry.link_date().or_else(|| entry.unix_time("DriverTimeStamp"))),
+        ("file modified", entry.filetime("FileModified")),
+        ("file created", entry.filetime("FileCreated")),
+        ("installed", entry.install_date()),
+    ];
+    for (name, time) in dates {
+        if let Some(iso) = time.and_then(filetime_to_iso) {
+            said.push_str(&format!("; {} {}", name, iso));
+        }
+    }
+    Some(Event {
+        source_file: String::new(),
+        timestamp,
+        computer: computer.to_string(),
+        artifact: format!("registry:amcache:{}", entry.class.name()),
+        event_id: 0,
+        pid: 0,
+        subject_username: String::new(),
+        target_username: String::new(),
+        processname: path.to_string(),
+        commandline: Some(said),
+        parentprocessname: String::new(),
+        meta: None,
+    })
+}
+
 /// One value of Office's `TrustRecords`: the FILETIME at which the document was trusted
 /// (its first eight bytes) and what the user allowed. The last four bytes are `FF FF FF 7F`
 /// when "Enable Content" was pressed, which is what lets macros run; anything else is a
@@ -279,8 +344,8 @@ pub fn parse_registry_file_with_defaults(
                                     artifact: "registry:shimcache".to_string(),
                                     event_id: 0,
                                     pid: 0,
-                                    subject_username: "SYSTEM".to_string(),
-                                    target_username: "N/A".to_string(),
+                                    subject_username: String::new(),
+                                    target_username: String::new(),
                                     processname: entry.path.clone(),
                                     commandline: Some(format!("Position: {}, {}", entry.position, exec_str)),
                                     parentprocessname: String::new(),
@@ -339,8 +404,8 @@ pub fn parse_registry_file_with_defaults(
                                 artifact: "registry:services".to_string(),
                                 event_id: 0,
                                 pid: 0,
-                                subject_username: "SYSTEM".to_string(),
-                                target_username: "N/A".to_string(),
+                                subject_username: String::new(),
+                                target_username: String::new(),
                                 processname: proc_name,
                                 commandline: Some(details),
                                 parentprocessname: "services.exe".to_string(),
@@ -356,16 +421,10 @@ pub fn parse_registry_file_with_defaults(
     // ==========================================
     // 4. UserAssist (NTUSER.DAT)
     // ==========================================
-    let is_user_hive = file_path
-        .file_name()
-        .map(|n| {
-            let l = n.to_string_lossy().to_lowercase();
-            l.contains("ntuser") || l.contains("usrclass")
-        })
-        .unwrap_or(false);
-    let user_name = user_from_filename
-        .clone()
-        .unwrap_or_else(|| if is_user_hive { "User".to_string() } else { "SYSTEM".to_string() });
+    // The user of a row is the profile the hive was found in. A hive that names no profile
+    // (SOFTWARE, SYSTEM, a user hive taken out of its folder under a bare name) gives rows
+    // without a user: nothing in the hive says who.
+    let user_name = user_from_filename.clone().unwrap_or_default();
     if let Ok(Some(ua_key)) = hive.open(r"Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist") {
         if let Ok(guid_keys) = ua_key.subkeys() {
             for guid_key in guid_keys {
@@ -697,6 +756,10 @@ pub fn parse_registry_file_with_defaults(
             action_cmd = every.join(" ; ");
         }
 
+        // `Author` is free text: an account for a task somebody registered, a company name or
+        // a resource reference (`$(@%SystemRoot%\system32\x.dll,-600)`) for the ones Windows
+        // and installers ship. Only an account goes to the user column.
+        let author = task.author.as_deref().and_then(account_of_author).unwrap_or_default();
         if let Some(dyn_info) = task.dynamic {
             if let Some(ts) = filetime_to_iso(dyn_info.last_start) {
                 let proc = if !action_prog.is_empty() { action_prog.clone() } else { task.path.clone() };
@@ -707,8 +770,8 @@ pub fn parse_registry_file_with_defaults(
                     artifact: "registry:tasks:last_start".to_string(),
                     event_id: 0,
                     pid: 0,
-                    subject_username: task.author.clone().unwrap_or_else(|| "SYSTEM".to_string()),
-                    target_username: "N/A".to_string(),
+                    subject_username: author.clone(),
+                    target_username: String::new(),
                     processname: proc,
                     commandline: Some(format!("Task: {}, Actions: {}", task.path, action_cmd)),
                     parentprocessname: "taskeng.exe".to_string(),
@@ -725,8 +788,8 @@ pub fn parse_registry_file_with_defaults(
                     artifact: "registry:tasks:registered".to_string(),
                     event_id: 0,
                     pid: 0,
-                    subject_username: task.author.unwrap_or_else(|| "SYSTEM".to_string()),
-                    target_username: "N/A".to_string(),
+                    subject_username: author,
+                    target_username: String::new(),
                     processname: proc,
                     commandline: Some(format!("Task: {}, Actions: {}", task.path, action_cmd)),
                     parentprocessname: "schtasks.exe".to_string(),
@@ -750,8 +813,8 @@ pub fn parse_registry_file_with_defaults(
                     artifact: format!("registry:persistence:{}", entry.mechanism.name()),
                     event_id: 0,
                     pid: 0,
-                    subject_username: "SYSTEM".to_string(),
-                    target_username: "N/A".to_string(),
+                    subject_username: String::new(),
+                    target_username: String::new(),
                     processname: entry.value.clone(),
                     commandline: Some(format!("Key: {}, Data: {}", entry.key, entry.data)),
                     parentprocessname: String::new(),
@@ -790,8 +853,8 @@ pub fn parse_registry_file_with_defaults(
                 artifact: "registry:installed_program".to_string(),
                 event_id: 0,
                 pid: 0,
-                subject_username: if prog.user { user_name.clone() } else { "SYSTEM".to_string() },
-                target_username: "N/A".to_string(),
+                subject_username: if prog.user { user_name.clone() } else { String::new() },
+                target_username: String::new(),
                 processname: proc_name,
                 commandline: Some(details),
                 parentprocessname: "installer".to_string(),
@@ -804,39 +867,7 @@ pub fn parse_registry_file_with_defaults(
     // 10. Amcache.hve (Applications, Executables & SHA-1)
     // ==========================================
     if let Ok(Some(amcache_data)) = amcache::read(&hive) {
-        for entry in amcache_data.entries {
-            let ft = entry
-                .filetime("FileModified")
-                .or_else(|| entry.filetime("FileCreated"))
-                .or_else(|| entry.filetime("LinkDate"))
-                .unwrap_or(entry.last_written);
-
-            if let Some(timestamp) = filetime_to_iso(ft) {
-                let path_str = entry
-                    .get("LowerCaseLongPath")
-                    .or_else(|| entry.get("FullPath"))
-                    .or_else(|| entry.get("FilePaths"))
-                    .unwrap_or(&entry.key);
-
-                let sha1_owned = entry.get("SHA1").or_else(|| entry.get("FileId")).map(crate::parsers::syscache::file_id_sha1);
-                let sha1_str = sha1_owned.as_deref().unwrap_or("N/A");
-
-                events.push(Event {
-                    source_file: String::new(),
-                    timestamp,
-                    computer: computer_name.clone(),
-                    artifact: format!("registry:amcache:{}", entry.class.name()),
-                    event_id: 0,
-                    pid: 0,
-                    subject_username: "SYSTEM".to_string(),
-                    target_username: "N/A".to_string(),
-                    processname: path_str.to_string(),
-                    commandline: Some(format!("SHA1: {}, Class: {}", sha1_str, entry.class.name())),
-                    parentprocessname: String::new(),
-                    meta: None,
-                });
-            }
-        }
+        events.extend(amcache_data.entries.iter().filter_map(|entry| amcache_event(entry, &computer_name)));
     }
 
     // ==========================================
@@ -1209,9 +1240,226 @@ fn print_registry_statistics(file_path: &Path, events: &[Event], silent: bool) {
     ));
 }
 
+/// A hive made for a test: keys with a last-write time, values and subkeys, written as
+/// Windows lays them out (`regf` base block, one `hbin`, `nk` / `vk` / `li` cells).
+#[cfg(test)]
+pub(crate) mod testhive {
+    pub struct K {
+        pub name: String,
+        pub written: u64,
+        pub values: Vec<(String, u32, Vec<u8>)>,
+        pub subs: Vec<K>,
+    }
+
+    pub fn key(name: &str, written: u64) -> K {
+        K { name: name.to_string(), written, values: Vec::new(), subs: Vec::new() }
+    }
+
+    impl K {
+        pub fn sub(mut self, k: K) -> K {
+            self.subs.push(k);
+            self
+        }
+        /// A `REG_SZ` value.
+        pub fn sz(mut self, name: &str, text: &str) -> K {
+            let data: Vec<u8> = text.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect();
+            self.values.push((name.to_string(), 1, data));
+            self
+        }
+        /// A `REG_DWORD` value.
+        pub fn dword(mut self, name: &str, n: u32) -> K {
+            self.values.push((name.to_string(), 4, n.to_le_bytes().to_vec()));
+            self
+        }
+        /// A `REG_QWORD` value.
+        pub fn qword(mut self, name: &str, n: u64) -> K {
+            self.values.push((name.to_string(), 11, n.to_le_bytes().to_vec()));
+            self
+        }
+        /// The path `a\b\c` as nested keys, the last one being `leaf`.
+        pub fn under(path: &str, written: u64, leaf: K) -> K {
+            path.rsplit('\\').fold(leaf, |inner, name| key(name, written).sub(inner))
+        }
+    }
+
+    fn cell(bins: &mut Vec<u8>, body: &[u8]) -> u32 {
+        let at = bins.len();
+        let size = (4 + body.len()).div_ceil(8) * 8;
+        bins.extend_from_slice(&(-(size as i32)).to_le_bytes());
+        bins.extend_from_slice(body);
+        bins.resize(at + size, 0);
+        at as u32
+    }
+
+    fn put(bins: &mut Vec<u8>, k: &K, parent: u32, root: bool) -> u32 {
+        // the key's own cell first, so its offset is known to its children; filled in after
+        let mut nk = vec![0u8; 0x4c + k.name.len()];
+        nk[..2].copy_from_slice(b"nk");
+        nk[2..4].copy_from_slice(&(0x20u16 | if root { 0x04 } else { 0 }).to_le_bytes());
+        nk[4..12].copy_from_slice(&k.written.to_le_bytes());
+        nk[0x10..0x14].copy_from_slice(&parent.to_le_bytes());
+        nk[0x14..0x18].copy_from_slice(&(k.subs.len() as u32).to_le_bytes());
+        nk[0x1c..0x20].copy_from_slice(&u32::MAX.to_le_bytes());
+        nk[0x24..0x28].copy_from_slice(&(k.values.len() as u32).to_le_bytes());
+        nk[0x28..0x2c].copy_from_slice(&u32::MAX.to_le_bytes());
+        nk[0x2c..0x30].copy_from_slice(&u32::MAX.to_le_bytes());
+        nk[0x30..0x34].copy_from_slice(&u32::MAX.to_le_bytes());
+        nk[0x48..0x4a].copy_from_slice(&(k.name.len() as u16).to_le_bytes());
+        nk[0x4c..].copy_from_slice(k.name.as_bytes());
+        let me = cell(bins, &nk);
+        if !k.values.is_empty() {
+            let mut list = Vec::new();
+            for (name, kind, data) in &k.values {
+                let mut vk = vec![0u8; 0x14 + name.len()];
+                vk[..2].copy_from_slice(b"vk");
+                vk[2..4].copy_from_slice(&(name.len() as u16).to_le_bytes());
+                if data.len() <= 4 {
+                    // four bytes or fewer are kept in the offset field itself
+                    vk[4..8].copy_from_slice(&(data.len() as u32 | 0x8000_0000).to_le_bytes());
+                    vk[8..8 + data.len()].copy_from_slice(data);
+                } else {
+                    let at = cell(bins, data);
+                    vk[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                    vk[8..12].copy_from_slice(&at.to_le_bytes());
+                }
+                vk[12..16].copy_from_slice(&kind.to_le_bytes());
+                vk[16..18].copy_from_slice(&1u16.to_le_bytes());
+                vk[0x14..].copy_from_slice(name.as_bytes());
+                list.extend_from_slice(&cell(bins, &vk).to_le_bytes());
+            }
+            let at = cell(bins, &list);
+            bins[me as usize + 4 + 0x28..me as usize + 4 + 0x2c].copy_from_slice(&at.to_le_bytes());
+        }
+        if !k.subs.is_empty() {
+            let mut list = b"li".to_vec();
+            list.extend_from_slice(&(k.subs.len() as u16).to_le_bytes());
+            for sub in &k.subs {
+                list.extend_from_slice(&put(bins, sub, me, false).to_le_bytes());
+            }
+            let at = cell(bins, &list);
+            bins[me as usize + 4 + 0x1c..me as usize + 4 + 0x20].copy_from_slice(&at.to_le_bytes());
+        }
+        me
+    }
+
+    /// The bytes of a hive whose root holds `subs`.
+    pub fn hive(subs: Vec<K>) -> Vec<u8> {
+        let root = K { name: "ROOT".to_string(), written: 132_000_000_000_000_000, values: Vec::new(), subs };
+        let mut bins = vec![0u8; 0x20];
+        bins[..4].copy_from_slice(b"hbin");
+        let at = put(&mut bins, &root, u32::MAX, true);
+        let size = bins.len().div_ceil(4096) * 4096;
+        // what is left of the bin is one free cell
+        let free = (size - bins.len()) as i32;
+        if free >= 8 {
+            bins.extend_from_slice(&free.to_le_bytes());
+        }
+        bins.resize(size, 0);
+        bins[8..12].copy_from_slice(&(size as u32).to_le_bytes());
+        let mut h = vec![0u8; 4096];
+        h[..4].copy_from_slice(b"regf");
+        h[4..8].copy_from_slice(&1u32.to_le_bytes());
+        h[8..12].copy_from_slice(&1u32.to_le_bytes());
+        h[12..20].copy_from_slice(&root.written.to_le_bytes());
+        h[20..24].copy_from_slice(&1u32.to_le_bytes());
+        h[24..28].copy_from_slice(&5u32.to_le_bytes());
+        h[36..40].copy_from_slice(&at.to_le_bytes());
+        h[40..44].copy_from_slice(&(size as u32).to_le_bytes());
+        let sum = (0..127).fold(0u32, |x, i| x ^ u32::from_le_bytes(h[4 * i..4 * i + 4].try_into().unwrap()));
+        h[508..512].copy_from_slice(&sum.to_le_bytes());
+        h.extend_from_slice(&bins);
+        h
+    }
+
+    /// The hive written under `name` in a folder of its own; the folder is the caller's to remove.
+    pub fn written_as(test: &str, name: &str, subs: Vec<K>) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("caarea_hive_{}_{}", test, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, hive(subs)).unwrap();
+        (dir, path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::testhive::{key, written_as, K};
+
+    /// 2026-03-01T10:00:00Z and one hour later, as FILETIMEs.
+    const T1: u64 = 134_168_328_000_000_000;
+    const T2: u64 = T1 + 36_000_000_000;
+
+    /// A row of a hive that names no user has no user: `SYSTEM` and `N/A` were words the
+    /// parser made up, and a filter on the user column took them for accounts.
+    #[test]
+    fn rows_of_a_machine_hive_have_no_user_and_rows_of_a_profile_have_its_user() {
+        let services = K::under(r"ControlSet001\Services", T1, key("upd", T1).sz("ImagePath", r"C:\Windows\upd.exe").sz("DisplayName", "Updater"));
+        let select = key("Select", T1).dword("Current", 1);
+        let (dir, system) = written_as("users", "config/SYSTEM", vec![services, select]);
+        let events = parse_registry_file(&system, true).unwrap();
+        let svc = events.iter().find(|e| e.artifact == "registry:services").expect("the service row");
+        assert_eq!((svc.processname.as_str(), svc.timestamp.as_str()), (r"C:\Windows\upd.exe", "2026-03-01T10:00:00.000000Z"));
+        for e in &events {
+            assert_eq!((e.subject_username.as_str(), e.target_username.as_str()), ("", ""), "{:?}", e);
+        }
+        // the Run key of SOFTWARE is the machine's, of NTUSER.DAT in a profile the user's, and
+        // a user hive that names nobody gives no user (it used to be "User")
+        let run = || K::under(r"Software\Microsoft\Windows\CurrentVersion", T1, key("Run", T1).sz("upd", r"C:\Users\Public\upd.exe"));
+        let machine = K::under(r"Microsoft\Windows\CurrentVersion", T1, key("Run", T1).sz("upd", r"C:\Users\Public\upd.exe"));
+        for (name, subs, user) in [("config/SOFTWARE", vec![machine], ""), ("Users/alice/NTUSER.DAT", vec![run()], "alice"), ("loose/NTUSER.DAT.copy", vec![run()], "")] {
+            let (_, path) = written_as("users", name, subs);
+            let events = parse_registry_file(&path, true).unwrap();
+            let row = events.iter().find(|e| e.artifact == "registry:runkeys").unwrap_or_else(|| panic!("{}: {:?}", name, events));
+            assert_eq!(row.subject_username, user, "{}", name);
+            assert!(events.iter().all(|e| !matches!(e.subject_username.as_str(), "SYSTEM" | "User" | "N/A") && e.target_username != "N/A"), "{}: {:?}", name, events);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // the author of a task is a user only when it is an account
+        assert_eq!(account_of_author(r"CORP\alice").as_deref(), Some(r"CORP\alice"));
+        assert_eq!(account_of_author("S-1-5-18").as_deref(), Some(r"NT AUTHORITY\SYSTEM"));
+        for not_an_account in ["Microsoft Corporation", r"$(@%SystemRoot%\system32\dfrgui.exe,-600)", "", "Microsoft", r"C:\Windows\x.exe"] {
+            assert_eq!(account_of_author(not_an_account), None, "{}", not_an_account);
+        }
+    }
+
+    /// The time of an Amcache row is when the entry was written, never a date of the file,
+    /// and the row says what that time means.
+    #[test]
+    fn an_amcache_row_is_dated_by_its_key_and_says_what_that_means() {
+        // the layout of Windows 10: named values, the link date as text
+        let file = key("evil.exe|1a2b3c", T2)
+            .sz("LowerCaseLongPath", r"c:\users\public\evil.exe")
+            .sz("FileId", "0000da39a3ee5e6b4b0d3255bfef95601890afd80709")
+            .sz("LinkDate", "07/16/2016 22:55:48");
+        // the layout of Windows 8: numbered values, the link date in seconds since 1970, the
+        // file's own modification and creation times as FILETIMEs
+        let old = key("10000abcd", T2)
+            .sz("15", r"C:\Windows\Temp\old.exe")
+            .sz("101", "0000da39a3ee5e6b4b0d3255bfef95601890afd80709")
+            .dword("f", 1_468_709_748)
+            .qword("11", T1 - 864_000_000_000 * 400)
+            .qword("12", T1 - 864_000_000_000 * 300);
+        let root = key("Root", T1).sub(key("InventoryApplicationFile", T1).sub(file)).sub(key("File", T1).sub(key("vol-1", T1).sub(old)));
+        let (dir, path) = written_as("amcache", "Amcache.hve", vec![root]);
+        let events = parse_registry_file(&path, true).unwrap();
+        let rows: Vec<&Event> = events.iter().filter(|e| e.artifact == "registry:amcache:file").collect();
+        assert_eq!(rows.len(), 2, "{:?}", events);
+        for row in &rows {
+            // the key's last write, whatever dates of the file the entry holds
+            assert_eq!(row.timestamp, "2026-03-01T11:00:00.000000Z", "{:?}", row);
+            let said = row.commandline.as_deref().unwrap();
+            assert!(said.starts_with("SHA1: da39a3ee5e6b4b0d3255bfef95601890afd80709, Class: file | Amcache entry written at this time (key last write)"), "{}", said);
+            assert!(said.contains("not proof that it ran") && said.contains("; link date 2016-07-16T22:55:48.000000Z"), "{}", said);
+            assert_eq!((row.subject_username.as_str(), row.target_username.as_str()), ("", ""));
+        }
+        let old = rows.iter().find(|r| r.processname.ends_with("old.exe")).unwrap().commandline.clone().unwrap();
+        assert!(old.contains("; file modified 2025-01-25T10:00:00.000000Z; file created 2025-05-05T10:00:00.000000Z"), "{}", old);
+        // what comes after ` | ` is not part of what the clean reference compares
+        assert_eq!(crate::hunt::clean::identity("registry:amcache:file", "c:\\x.exe", &old), crate::hunt::clean::identity("registry:amcache:file", "c:\\x.exe", "SHA1: da39a3ee5e6b4b0d3255bfef95601890afd80709, Class: file"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_user_of_a_staged_hive_is_the_whole_name_before_the_hive_s() {
