@@ -475,7 +475,7 @@ fn is_wer_report_name(n: &str) -> bool {
 /// staged partition, which names.
 type TreeSpec = (&'static [&'static str], &'static str, fn(&str) -> bool);
 
-const VOLUME_TREES: [TreeSpec; 12] = [
+const VOLUME_TREES: [TreeSpec; 11] = [
     (&["Windows", "AppCompat", "Programs"], "AppCompat/Programs", |n| n.eq_ignore_ascii_case("RecentFileCache.bcf")),
     (&["Windows", "System32", "wbem", "Repository"], "wbem/Repository", |n| n.eq_ignore_ascii_case("OBJECTS.DATA")),
     (&["System Volume Information"], "System Volume Information", |n| {
@@ -491,8 +491,6 @@ const VOLUME_TREES: [TreeSpec; 12] = [
     }),
     (&["Windows", "appcompat", "pca"], "appcompat/pca", |n| n.to_ascii_lowercase().ends_with(".txt")),
     (&["Windows", "System32", "sru"], "sru", |n| n.eq_ignore_ascii_case("SRUDB.dat")),
-    // shortcuts every user starts at logon
-    (&["ProgramData", "Microsoft", "Windows", "Start Menu", "Programs", "StartUp"], "ProgramData/StartUp", is_lnk_name),
     // the .NET usage logs of what ran as SYSTEM
     (&["Windows", "System32", "config", "systemprofile", "AppData", "Local", "Microsoft", "CLR_v4.0", "UsageLogs"], "systemprofile/AppData/Local/Microsoft/CLR_v4.0/UsageLogs", is_log_name),
     (&["Windows", "SysWOW64", "config", "systemprofile", "AppData", "Local", "Microsoft", "CLR_v4.0_32", "UsageLogs"], "systemprofile/AppData/Local/Microsoft/CLR_v4.0_32/UsageLogs", is_log_name),
@@ -510,7 +508,7 @@ fn is_transcript_name(n: &str) -> bool {
 /// under `Users/<user>/` of the staged partition, which names, how deep.
 type UserSpec = (&'static [&'static str], &'static str, fn(&str) -> bool, usize);
 
-const USER_TREES: [UserSpec; 13] = [
+const USER_TREES: [UserSpec; 10] = [
     // PowerShell console history
     (&["AppData", "Roaming", "Microsoft", "Windows", "PowerShell", "PSReadLine"], "PSReadLine", |n| n.to_ascii_lowercase().ends_with("_history.txt"), 2),
     // Recent items: shortcuts and Jump Lists
@@ -536,12 +534,10 @@ const USER_TREES: [UserSpec; 13] = [
     // the user's own crash reports, beside the machine's under ProgramData
     (&["AppData", "Local", "Microsoft", "Windows", "WER", "ReportArchive"], "WER/ReportArchive", is_wer_report_name, 2),
     (&["AppData", "Local", "Microsoft", "Windows", "WER", "ReportQueue"], "WER/ReportQueue", is_wer_report_name, 2),
-    // shortcuts outside Recent: what starts at logon, the desktop, what Office opened
-    (&["AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs", "Startup"], "Startup", is_lnk_name, 2),
-    (&["Desktop"], "Desktop", is_lnk_name, 1),
+    // the shortcuts Office writes for the documents it opened. Shortcuts of the desktop, the
+    // Start menu and `Startup` are not taken: they show a shortcut was made, not that its
+    // target ran, and what starts at logon is persistence
     (&["AppData", "Roaming", "Microsoft", "Office", "Recent"], "Office/Recent", is_lnk_name, 1),
-    // a desktop moved to OneDrive is still a desktop
-    (&["OneDrive", "Desktop"], "OneDrive/Desktop", is_lnk_name, 1),
     // the .NET usage logs: one file per program that loaded the runtime under this user
     (&["AppData", "Local", "Microsoft", "CLR_v4.0", "UsageLogs"], "AppData/Local/Microsoft/CLR_v4.0/UsageLogs", is_log_name, 1),
     (&["AppData", "Local", "Microsoft", "CLR_v4.0_32", "UsageLogs"], "AppData/Local/Microsoft/CLR_v4.0_32/UsageLogs", is_log_name, 1),
@@ -1430,11 +1426,12 @@ mod tests {
         let has = |sub: &[&str], name: &str| USER_TREES.iter().any(|(p, _, pred, _)| *p == sub && pred(name));
         assert!(has(&["AppData", "Local", "Microsoft", "Windows", "WER", "ReportArchive"], "Report.wer"));
         assert!(has(&["AppData", "Local", "Microsoft", "Windows", "WER", "ReportQueue"], "Report.wer"));
-        assert!(has(&["AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs", "Startup"], "evil.lnk"));
-        assert!(has(&["Desktop"], "Tool.LNK"));
+        assert!(has(&["AppData", "Roaming", "Microsoft", "Windows", "Recent"], "report.docx.lnk"));
         assert!(has(&["AppData", "Roaming", "Microsoft", "Office", "Recent"], "report.docx.lnk"));
-        assert!(!has(&["Desktop"], "notes.txt"));
-        assert!(VOLUME_TREES.iter().any(|(p, _, pred)| p.ends_with(&["Programs", "StartUp"]) && pred("x.lnk")));
+        // a shortcut outside Recent is not an opening of its target: none is copied, as none
+        // gives a row (`jumplists::is_recent_lnk`)
+        assert!(!USER_TREES.iter().any(|(p, _, pred, _)| pred("x.lnk") && p.last() != Some(&"Recent")));
+        assert!(!VOLUME_TREES.iter().any(|(p, _, _)| p.contains(&"Start Menu")));
         // every name kept is one the parsers read
         assert!(crate::parsers::windows::wer::is_report("Report.wer") && crate::parsers::windows::jumplists::is_lnk("x.lnk"));
     }

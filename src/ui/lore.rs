@@ -92,7 +92,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("srum", "SRUM: how much each program used, hour by hour and per account (network bytes, processor time), kept for about a month."),
     ("pca", "The Program Compatibility Assistant of Windows 11: programs started from the desktop, each with its time."),
     ("recentfilecache", "RecentFileCache: programs run recently, on Windows 7 (before Amcache)."),
-    ("lnk", "A shortcut: a file or program opened from Explorer. It keeps the path of what was opened and its times."),
+    ("lnk", "A shortcut of a Recent folder: Windows or Office wrote it when the user opened the file or program. It keeps the path of what was opened; the time is the last opening. Shortcuts anywhere else are not taken: they show a shortcut was made, not that its target ran."),
     ("jumplist", "A jump list: what an account opened with each program, the most recent first."),
     ("timeline", "The Windows activity history: what an account had open and in use, with how long."),
     ("ntfs:usn", "The change journal of the volume: a file was created, renamed or deleted. It says the file was there and when."),

@@ -269,6 +269,12 @@ pub fn process_windows_listing(listing: &crate::parsers::scope::Listing, silent:
         });
         events.extend(per_file.into_iter().flatten());
         summary.push(format!("{} {} file(s) -> {} rows", paths.len(), kind.label(), events.len() - before));
+        if *kind == Kind::Lnk {
+            let left_out = paths.iter().filter(|p| !jumplists::is_recent_lnk(p)).count();
+            if left_out > 0 {
+                summary.push(format!("{} of them left out, {}", left_out, jumplists::NOT_RECENT));
+            }
+        }
     }
     let by_logs = if hosts.named_by_logs().is_empty() { "" } else { ", named by the event logs" };
     log_message(silent, &format!("🗂️ Windows artifacts [host: {}{}]: {}", hosts.summary(), by_logs, summary.join("; ")));
@@ -293,6 +299,9 @@ pub fn is_windows_file(path: &Path, header: &[u8]) -> bool {
 pub fn process_windows_file(path: &Path, header: &[u8], silent: bool) -> Option<Vec<Event>> {
     let kind = kind_of_file(path, header)?;
     let computer = path.parent().map(|p| detect_hostname(p, None)).unwrap_or_else(|| "Unknown".to_string());
+    if kind == Kind::Lnk && !jumplists::is_recent_lnk(path) {
+        log_message(silent, &format!("  ⚠️ {}: no row, the shortcut is {}", path.display(), jumplists::NOT_RECENT));
+    }
     let mut events = parse_kind(kind, path, &computer, silent);
     crate::utils::stamp_source_file(&mut events, &crate::utils::source_file_name(path, path));
     Some(events)

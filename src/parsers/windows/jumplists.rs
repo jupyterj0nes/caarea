@@ -1,8 +1,16 @@
 //! Jump Lists and shortcuts (`Recent\AutomaticDestinations\*.automaticDestinations-ms`,
 //! `Recent\CustomDestinations\*.customDestinations-ms`, `Recent\*.lnk`): which application
 //! opened which file or ran which command, and when. Automatic destinations carry a
-//! last-access time and an access count per target; a shortcut's own modification time is
-//! when it was last used.
+//! last-access time and an access count per target.
+//!
+//! What a shortcut proves depends on where it lies. Windows writes one into a profile's
+//! `Recent` folder (and Office into `Office\Recent`) each time the user opens the target, so
+//! that shortcut is evidence of an opening and its last write is when the target was last
+//! opened that way. A shortcut anywhere else (the desktop, the Start menu, `Startup`, a
+//! folder of downloads) only shows that somebody or some installer made a shortcut: its
+//! target need never have run, and its file time is when the shortcut was written. Those
+//! give no row. A shortcut that starts something at logon is persistence, which is not
+//! this tool's to report.
 
 use std::path::Path;
 
@@ -54,6 +62,15 @@ pub fn is_jumplist(name: &str) -> bool {
 pub fn is_lnk(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".lnk")
 }
+
+/// Is this shortcut one Windows or Office wrote because the user opened its target: a file
+/// directly in a folder called `Recent`?
+pub fn is_recent_lnk(path: &Path) -> bool {
+    path.parent().and_then(|p| p.file_name()).is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Recent"))
+}
+
+/// Why a shortcut outside `Recent` gives no row, for the log.
+pub const NOT_RECENT: &str = "outside a Recent folder: a shortcut on the desktop, in the Start menu or anywhere else shows that the shortcut was made, not that its target was opened";
 
 /// Target and command line of a shell link, best effort.
 fn describe(link: &ShellLink) -> (String, String) {
@@ -115,7 +132,7 @@ pub fn parse_jumplist(path: &Path, computer: &str) -> Vec<Event> {
                     if d.pinned { " pinned" } else { "" }
                 ),
             ),
-            _ => (if mtime.is_empty() { None } else { Some(mtime.clone()) }, " (list file time)".to_string()),
+            _ => (if mtime.is_empty() { None } else { Some(mtime.clone()) }, " (list file time: the entry has no time of its own)".to_string()),
         };
         let Some(ts) = ts else { continue };
         let kind = match list.kind {
@@ -136,7 +153,12 @@ pub fn parse_jumplist(path: &Path, computer: &str) -> Vec<Event> {
             subject_username: user.clone(),
             target_username: String::new(),
             processname: target.clone(),
-            commandline: Some(format!("Opened by app {}:{}{}", app, extra, details)),
+            // an automatic list is kept by Windows for what the application opened; a custom
+            // list is whatever the application chose to show (its tasks, what it pinned)
+            commandline: Some(match list.kind {
+                JumpListKind::Custom => format!("Listed by app {} in its custom jump list, which is not by itself an opening:{}{}", app, extra, details),
+                _ => format!("Opened by app {}:{}{}", app, extra, details),
+            }),
             parentprocessname: app.to_string(),
             meta: None,
         });
@@ -144,7 +166,12 @@ pub fn parse_jumplist(path: &Path, computer: &str) -> Vec<Event> {
     events
 }
 
+/// The row of a shortcut of a `Recent` folder: its target was opened, last at the time the
+/// shortcut was written. Nothing for a shortcut anywhere else ([`is_recent_lnk`]).
 pub fn parse_lnk(path: &Path, computer: &str) -> Vec<Event> {
+    if !is_recent_lnk(path) {
+        return Vec::new();
+    }
     let Ok(data) = std::fs::read(path) else { return Vec::new() };
     let Some(link) = parse_shell_link(&data) else { return Vec::new() };
     let mtime = file_mtime_iso(path);
@@ -165,7 +192,7 @@ pub fn parse_lnk(path: &Path, computer: &str) -> Vec<Event> {
         subject_username: user_from_path(path),
         target_username: String::new(),
         processname: target,
-        commandline: Some(format!("Shortcut used (file time):{}", details)),
+        commandline: Some(format!("Opened by the user (Recent shortcut; the time is the shortcut's last write, when the target was last opened):{}", details)),
         parentprocessname: String::new(),
         meta: None,
     }]
@@ -174,6 +201,60 @@ pub fn parse_lnk(path: &Path, computer: &str) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shortcut to `target` as Windows writes it: the 76-byte header, then the relative
+    /// path as its only string.
+    fn shell_link(target: &str) -> Vec<u8> {
+        let mut l = vec![0u8; 76];
+        l[..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        l[4..20].copy_from_slice(&[0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        l[20..24].copy_from_slice(&(0x08u32 | 0x80).to_le_bytes()); // HasRelativePath, IsUnicode
+        l[60..64].copy_from_slice(&1u32.to_le_bytes());
+        l.extend_from_slice(&(target.encode_utf16().count() as u16).to_le_bytes());
+        l.extend(target.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        l.extend_from_slice(&0u32.to_le_bytes());
+        l
+    }
+
+    /// Only a shortcut of a `Recent` folder is an opening; the same shortcut on the desktop,
+    /// in `Startup` or in a folder of its own is a shortcut somebody made.
+    #[test]
+    fn a_shortcut_is_an_opening_only_in_a_recent_folder() {
+        let root = std::env::temp_dir().join(format!("caarea_lnk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let profile = root.join("C").join("Users").join("alice");
+        let places = [
+            ("AppData/Roaming/Microsoft/Windows/Recent", true),
+            ("AppData/Roaming/Microsoft/Office/Recent", true),
+            ("Desktop", false),
+            ("AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup", false),
+            ("Downloads/Recent files", false),
+        ];
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_772_359_200); // 2026-03-01T10:00:00Z
+        for (place, _) in places {
+            let dir = profile.join(place);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("report.docx.lnk");
+            std::fs::write(&path, shell_link(r".\..\Documents\report.docx")).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+        }
+        for (place, opening) in places {
+            let path = profile.join(place).join("report.docx.lnk");
+            assert_eq!(is_recent_lnk(&path), opening, "{}", place);
+            let rows = parse_lnk(&path, "WS01");
+            assert_eq!(rows.len(), usize::from(opening), "{}: {:?}", place, rows);
+            if let Some(row) = rows.first() {
+                assert_eq!((row.artifact.as_str(), row.timestamp.as_str(), row.subject_username.as_str()), ("lnk", "2026-03-01T10:00:00.000000Z", "alice"));
+                assert!(row.processname.ends_with("report.docx"), "{}", row.processname);
+                assert!(row.commandline.as_deref().unwrap().starts_with("Opened by the user (Recent shortcut; the time is the shortcut's last write"), "{:?}", row.commandline);
+            }
+        }
+        // through the folder: two rows, and the three other shortcuts counted as left out
+        let rows = crate::parsers::windows::process_windows_target(&root, true, None);
+        assert_eq!(rows.iter().filter(|e| e.artifact == "lnk").count(), 2, "{:?}", rows);
+        assert!(rows.iter().all(|e| e.source_file.contains("Recent/report.docx.lnk")), "{:?}", rows);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn names() {
