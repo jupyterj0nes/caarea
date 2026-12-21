@@ -151,7 +151,7 @@ pub fn process_ntfs_listing(listing: &crate::parsers::scope::Listing, silent: bo
     let hosts = listing.windows_hosts();
     let mut events = Vec::new();
     // the folders each $MFT names, placed where the $MFT sits (an $MFT that gave none is left out)
-    let mut dirs_found: Vec<(PathBuf, HashMap<u64, String>)> = Vec::new();
+    let mut dirs_found: Vec<(PathBuf, usn::Dirs)> = Vec::new();
     for path in &mfts {
         match mft::parse_mft_file(path, hosts.of(path)) {
             Ok(res) => {
@@ -177,7 +177,7 @@ pub fn process_ntfs_listing(listing: &crate::parsers::scope::Listing, silent: bo
         }
     }
     let dirs_of = crate::parsers::scope::Nearest::new(target, dirs_found);
-    let no_dirs: HashMap<u64, String> = HashMap::new();
+    let no_dirs = usn::Dirs::new();
     for path in &usns {
         match usn::parse_usn_file(path, hosts.of(path), dirs_of.of(path).unwrap_or(&no_dirs)) {
             Ok(res) => {

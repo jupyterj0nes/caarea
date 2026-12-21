@@ -289,8 +289,9 @@ fn quote_content(bytes: &[u8]) -> String {
 
 pub struct MftResult {
     pub events: Vec<Event>,
-    /// Directory record number -> volume-relative path, for the USN journal.
-    pub dirs: HashMap<u64, String>,
+    /// Directory record number -> volume-relative path and the sequence number of the
+    /// record, for the USN journal.
+    pub dirs: super::usn::Dirs,
     pub records: u64,
     pub deleted_rows: usize,
 }
@@ -472,7 +473,7 @@ pub fn parse_mft_file(path: &Path, computer: &str) -> Result<MftResult, String> 
         }
     }
 
-    let dirs = resolver.cache.into_iter().map(|(k, v)| (k, v.path)).collect();
+    let dirs = resolver.cache.into_iter().map(|(k, v)| (k, super::usn::Dir { path: v.path, sequence: v.seq, allocated: v.allocated })).collect();
     Ok(MftResult { events, dirs, records: count, deleted_rows })
 }
 
