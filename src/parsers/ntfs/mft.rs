@@ -17,7 +17,6 @@ use mft::MftParser;
 use super::{extension, is_evidence_file, is_system_path, EXEC_EXTENSIONS, SCRIPT_EXTENSIONS};
 use crate::parsers::evtx::Event;
 use crate::provenance::{Origin, Provenance};
-use crate::utils::iso_utc;
 
 pub const ROOT_RECORD: u64 = 5;
 const MAX_PATH_DEPTH: usize = 512;
