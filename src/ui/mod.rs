@@ -397,6 +397,11 @@ pub struct App {
     closed: bool,
     start: StartOptions,
     window_saved_at: f64,
+    /// The timeline opened alone, with no case of the window, whose window state was read:
+    /// it is read once, when that timeline is first opened, and kept in its own place.
+    window_of: Option<PathBuf>,
+    /// What was last written of how the window is left for that timeline.
+    window_left: Option<serde_json::Value>,
     /// The parts of the case this caarea does not read (`W-STATE-11`), to be said once the
     /// timeline is in.
     unread_said: Option<String>,
@@ -501,6 +506,8 @@ impl App {
             closed: false,
             start: start.clone(),
             window_saved_at: 0.0,
+            window_of: None,
+            window_left: None,
             unread_said: None,
             message: None,
             shot: start.shot.clone(),
@@ -900,6 +907,23 @@ impl App {
                     self.say(format!("{} of your marks are back on their rows; {} are on rows the timeline no longer has", c.kept, c.lost), true);
                     said = true;
                 }
+            }
+            // a timeline opened alone (with no case of the window: from agentc00pr, or given
+            // with --ui-timeline) opens as it was left, the first time it is opened
+            if let Some(timeline) = self.alone_timeline().filter(|t| self.window_of.as_ref() != Some(t)) {
+                if let Some(w) = crate::state::get(&timeline, "window").filter(|_| self.start.named.is_empty()) {
+                    if self.start.view.is_none() {
+                        self.view = View::of(w.get("view").and_then(|v| v.as_str()));
+                    }
+                    if self.start.filters.is_empty() {
+                        self.clauses = w.get("filters").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|f| f.as_str()).filter_map(|f| Clause::parse(f).ok()).collect();
+                    }
+                    if self.start.host.is_none() {
+                        self.start.host = w.get("host").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    }
+                }
+                self.window_of = Some(timeline);
+                self.window_left = None;
             }
             let keep_host = self.start.host.take();
             self.host = keep_host.as_deref().and_then(|name| self.t.hosts.iter().position(|h| h.name.eq_ignore_ascii_case(name)));
@@ -1591,7 +1615,42 @@ impl App {
                 c.other.insert("window".to_string(), now);
                 let _ = c.save_soon();
             }
+            return;
         }
+        // a timeline opened alone inside a case of agentc00pr keeps it with the rest of what
+        // caarea keeps of it, in the file of the case. Outside a case nothing is made next to
+        // a timeline the window only opened. Written away from the window, and only once that
+        // timeline's own state was read and the window changed
+        let Some(timeline) = self.alone_timeline().filter(|t| self.window_of.as_ref() == Some(t) && crate::state::case_home(t).is_some()) else { return };
+        let view = self.view.word().to_string();
+        let now = case::window_kept(None, &view, host.as_deref(), &filters);
+        // the first look is how it opened: nothing is written until the analyst changes it, so
+        // opening a timeline makes no file next to it
+        let first = self.window_left.is_none();
+        if self.window_left.as_ref() == Some(&now) {
+            return;
+        }
+        self.window_left = Some(now);
+        if first {
+            return;
+        }
+        // (written by the one thread that keeps that file; the window's closing writes what waits)
+        let Some(home) = crate::state::case_home(&timeline) else { return };
+        let name = timeline.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        crate::state::later(&home, move |m| {
+            let kept = case::window_kept(m.get("window"), &view, host.as_deref(), &filters);
+            m.insert("window".to_string(), kept);
+            // (caarea's object of a timeline names it, as every writing of it does)
+            m.entry("timeline".to_string()).or_insert_with(|| serde_json::Value::from(name.clone()));
+        });
+    }
+
+    /// The one timeline open when it is open with no case of the window.
+    fn alone_timeline(&self) -> Option<PathBuf> {
+        if self.case.is_some() || self.case_to_be.is_some() || self.t.files.len() != 1 {
+            return None;
+        }
+        Some(self.t.files[0].path.clone())
     }
 
     // ---------------------------------------------------------------- agentc00pr
@@ -4456,14 +4515,40 @@ mod tests {
         assert_eq!(kept["timelines"]["processed/WS01/masstin/logons.csv"], serde_json::json!({"masstin": {"views": [1]}}));
         // a timeline alone inside a case (no case of caarea's): the CSV, and nothing made for it
         let bare = timeline(&host, "bare.csv", 12, "\n");
-        let mut w = Win::open(StartOptions { timelines: vec![bare], ..Default::default() });
+        let mut w = Win::open(StartOptions { timelines: vec![bare.clone()], ..Default::default() });
+        w.settle();
+        w.step = 0.5;
+        for _ in 0..12 {
+            w.frame();
+        }
+        let before = std::fs::read_to_string(d3.join("case.agentc00pr")).unwrap();
+        w.app.do_action(Action::Clause(Clause::new(Some("process"), "whoami", false)), None);
         w.settle();
         w.key(egui::Key::Num2);
         for _ in 0..12 {
             w.frame();
         }
         drop(w);
-        assert_eq!(names(&host), ["acme.csv", "bare.csv"]);
+        assert_eq!(names(&host), ["acme.csv", "bare.csv"], "next to it: the CSV alone");
+        // how the window was left is kept with the rest of what caarea keeps of it, in the
+        // file of the case, and the rest of the file stays as it was
+        let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d3.join("case.agentc00pr")).unwrap()).unwrap();
+        let theirs = &kept["timelines"]["processed/WS01/caarea/bare.csv"]["caarea"]["window"];
+        assert_eq!(theirs["view"], "processes", "{kept}");
+        assert_eq!(theirs["filters"], serde_json::json!(["contains=process:whoami"]));
+        assert_eq!(kept["timelines"]["processed/WS01/masstin/logons.csv"], serde_json::json!({"masstin": {"views": [1]}}));
+        assert!(!before.contains("bare.csv"), "opening it and looking wrote nothing: {before}");
+        // and it opens as it was left
+        let mut w = Win::open(StartOptions { timelines: vec![bare.clone()], ..Default::default() });
+        w.settle();
+        assert_eq!(w.app.view, View::Processes);
+        assert_eq!(w.app.clauses.iter().map(|c| c.spec()).collect::<Vec<_>>(), ["contains=process:whoami"]);
+        drop(w);
+        // what is asked on the command line wins over what was kept
+        let mut w = Win::open(StartOptions { timelines: vec![bare], view: Some("hunt".into()), ..Default::default() });
+        w.settle();
+        assert_eq!(w.app.view, View::Hunt);
+        drop(w);
         for d in [d, d2, d3] {
             let _ = std::fs::remove_dir_all(&d);
         }
