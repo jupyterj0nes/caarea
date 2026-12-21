@@ -46,6 +46,63 @@ fn json(path: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
+/// `WS01.csv` and `WS01.caarea.csv` in one folder each keep their own file: `WS01.csv` has
+/// `WS01.caarea`, the other the doubled name, whichever of the two was written first.
+#[test]
+fn two_timelines_that_would_share_a_name_keep_a_file_each() {
+    for dotted_first in [false, true] {
+        let d = folder(if dotted_first { "shared_dotted_first" } else { "shared_plain_first" });
+        evidence(&d, 1_790_000_000);
+        let ev = d.join("ev");
+        let (plain, dotted) = (d.join("WS01.csv"), d.join("WS01.caarea.csv"));
+        let run = |out: &Path, hunt: bool| {
+            let mut args = vec!["-d", ev.to_str().unwrap(), "-o", out.to_str().unwrap(), "--process-tree", "-m", "linux", "--silent"];
+            if hunt {
+                args.push("--hunt");
+            }
+            let (ok, said, err) = caarea(&args);
+            assert!(ok, "{said}\n{err}");
+        };
+        // the dotted timeline also keeps the findings, so the two files are told apart
+        if dotted_first {
+            run(&dotted, true);
+            assert_eq!(names(&d), ["WS01.caarea", "WS01.caarea.csv"], "alone, it has the name");
+            assert_eq!(json(&d.join("WS01.caarea"))["timeline"], "WS01.caarea.csv");
+            let before = json(&d.join("WS01.caarea"));
+            // a reading on behalf of WS01.csv moves nothing
+            std::fs::copy(&dotted, &plain).unwrap();
+            let (ok, said, _) = caarea(&["--state", plain.to_str().unwrap()]);
+            assert!(!ok && said.contains("E-STATE-07"), "{said}");
+            assert_eq!(names(&d), ["WS01.caarea", "WS01.caarea.csv", "WS01.csv"]);
+            run_overwrite(&ev, &plain);
+            assert_eq!(json(&d.join("WS01.caarea.caarea")), before, "the object moved whole");
+        } else {
+            run(&plain, false);
+            run(&dotted, true);
+        }
+        assert_eq!(names(&d), ["WS01.caarea", "WS01.caarea.caarea", "WS01.caarea.csv", "WS01.csv"]);
+        let (own, doubled) = (json(&d.join("WS01.caarea")), json(&d.join("WS01.caarea.caarea")));
+        assert_eq!((own["timeline"].clone(), doubled["timeline"].clone()), (serde_json::json!("WS01.csv"), serde_json::json!("WS01.caarea.csv")));
+        assert!(own.get("procs").is_some() && own.get("hunt").is_none(), "{own}");
+        assert!(doubled.get("procs").is_some() && doubled.get("hunt").is_some(), "{doubled}");
+        // --state says which file each is in, and the parts come out of the right one
+        let (ok, said, _) = caarea(&["--state", plain.to_str().unwrap()]);
+        assert!(ok && said.contains("Kept in:") && !said.contains("WS01.caarea.caarea") && !said.contains("E-STATE-07"), "{said}");
+        let (ok, said, _) = caarea(&["--state", dotted.to_str().unwrap()]);
+        assert!(ok && said.contains("WS01.caarea.caarea") && said.contains("doubled name"), "{said}");
+        let (ok, _, _) = caarea(&["--state", plain.to_str().unwrap(), "--state-part", "hunt"]);
+        assert!(!ok, "WS01.csv keeps no findings: the ones of the other timeline are not its own");
+        let (ok, findings, _) = caarea(&["--state", dotted.to_str().unwrap(), "--state-part", "hunt"]);
+        assert!(ok && !findings.is_empty(), "{findings}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+fn run_overwrite(ev: &Path, out: &Path) {
+    let (ok, said, err) = caarea(&["-d", ev.to_str().unwrap(), "-o", out.to_str().unwrap(), "--process-tree", "-m", "linux", "--silent", "--overwrite"]);
+    assert!(ok, "{said}\n{err}");
+}
+
 #[test]
 fn a_run_leaves_the_timeline_and_one_file_and_the_parts_come_out_on_request() {
     let d = folder("run");

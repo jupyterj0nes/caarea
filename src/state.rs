@@ -35,12 +35,14 @@
 //! of the CSV are not touched by any of it.
 //!
 //! Two timelines of one folder can ask for the same name: `WS01.csv` and `WS01.caarea.csv`
-//! both give `WS01.caarea`. The object says which timeline it is of: the first to keep
-//! something has the name, and the other is told so (`E-STATE-07`) and keeps nothing until
-//! one of the two is renamed.
+//! both give `WS01.caarea`. The object says which timeline it is of, and `WS01.csv` has the
+//! name: `WS01.caarea.csv` then keeps its part in `WS01.caarea.caarea`, for as long as
+//! `WS01.caarea` is the file of `WS01.csv` (see [`home_of`] and [`home_to_write`]). Inside
+//! a case there is no name to share: each timeline has its own key.
 //!
 //! These are the only places read and written. A file an earlier build left anywhere else
-//! or under any other name is not looked at.
+//! or under any other name is not looked at, the doubled name included while `WS01.caarea`
+//! is free or is the file of `WS01.caarea.csv` itself.
 
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Read, Write};
@@ -167,6 +169,14 @@ fn base_of(name: &str) -> &str {
 pub fn own_path(timeline: &Path) -> PathBuf {
     let name = name_of(timeline);
     timeline.with_file_name(format!("{}.{}", base_of(&name), EXT))
+}
+
+/// The name with the extension twice: `WS01.caarea.csv` -> `WS01.caarea.caarea`. The one
+/// such a timeline keeps while `WS01.caarea` is the file of `WS01.csv`, and at no other
+/// time. None for a timeline whose name gives no such one.
+pub fn doubled_path(timeline: &Path) -> Option<PathBuf> {
+    let name = name_of(timeline);
+    (base_of(&name).len() != name.len()).then(|| timeline.with_file_name(format!("{}.{}", name, EXT)))
 }
 
 fn parse(text: &str) -> Option<Map<String, Value>> {
@@ -452,24 +462,65 @@ fn cache_tables(timeline: &Path, before: &Map<String, Value>, after: &Map<String
     })
 }
 
-/// Where what caarea keeps of a timeline goes, without reading or writing anything: the
-/// file of its case when it is inside one, caarea's own next to it otherwise (whether either
-/// exists yet or not).
+/// Where what caarea keeps of a timeline goes, without writing anything: the file of its
+/// case when it is inside one, caarea's own next to it otherwise (whether either exists yet
+/// or not). `WS01.caarea.csv` has the doubled name, `WS01.caarea.caarea`, while
+/// `WS01.caarea` is the file of another timeline, and only then.
 pub fn home_of(timeline: &Path) -> Home {
-    case_home(timeline).unwrap_or_else(|| Home::own(&own_path(timeline)))
+    if let Some(home) = case_home(timeline) {
+        return home;
+    }
+    let own = own_path(timeline);
+    match doubled_path(timeline) {
+        // the right name is the file of another timeline: this one keeps the doubled name
+        Some(doubled) if read_object(&own).ok().flatten().is_some_and(|m| !is_of(&m, timeline)) => Home::own(&doubled),
+        _ => Home::own(&own),
+    }
 }
 
-/// [`home_of`], checked for a writing: outside a case, `E-STATE-07` when the file under
-/// that name is the one of another timeline (`WS01.csv` and `WS01.caarea.csv` both ask for
-/// `WS01.caarea`). Nothing is written over it.
-pub fn home_to_write(timeline: &Path) -> std::io::Result<Home> {
-    let home = home_of(timeline);
-    if !home.in_case() {
-        if let Some(m) = read_object(&home.file)?.filter(|m| !is_of(m, timeline)) {
-            return Err(coded(E_OTHER, format!("{} is the file of another timeline ({}): what caarea keeps of {} is not written there. Rename one of the two timelines", home.file.display(), timeline_named(&m).unwrap_or_default(), timeline.display())));
-        }
+/// Moves the object of the timeline `X.caarea.csv` out of `X.caarea`, the name `X.csv`
+/// has, into its doubled name: written there, read back, and only when it reads the same
+/// removed from where it was. A failure leaves both as they were.
+fn give_way(from: &Path, to: &Path) -> std::io::Result<()> {
+    let Some(theirs) = read_object(from)? else { return Ok(()) };
+    let to = Home::own(to);
+    update_at(&to, &|m| *m = theirs.clone())?;
+    if read_at(&to)?.as_ref() != Some(&theirs) {
+        return Err(coded(E_WRITE, format!("{} was copied into {} and did not read back the same: both are left as they are", from.display(), to)));
     }
-    Ok(home)
+    std::fs::remove_file(from).map_err(|e| coded(E_WRITE, format!("{} is now in {} and could not be removed: {}", from.display(), to, e)))
+}
+
+/// Where caarea's part of this timeline is written (see [`home_of`]), with the one thing a
+/// writing does that a reading does not: `X.caarea` holds the part of `X.caarea.csv` and
+/// this timeline is `X.csv`, which has the name. That part moves to `X.caarea.caarea`
+/// (written, read back, then removed from where it was) and `X.caarea` is this timeline's.
+///
+/// `E-STATE-07` when the name is taken by a timeline that has no other name to go to (or
+/// whose doubled name is already a file); `E-STATE-01` when the file under the name does
+/// not read. Nothing else is looked at.
+pub fn home_to_write(timeline: &Path) -> std::io::Result<Home> {
+    if let Some(home) = case_home(timeline) {
+        return Ok(home);
+    }
+    let own = own_path(timeline);
+    match (doubled_path(timeline), read_object(&own)?) {
+        // the right name is the file of another timeline: this one keeps the doubled name
+        (Some(d), Some(m)) if !is_of(&m, timeline) => Ok(Home::own(&d)),
+        (None, Some(m)) if !is_of(&m, timeline) => {
+            // the timeline that has another name to go to (`X.caarea.csv`) goes to it
+            let theirs = timeline.with_file_name(format!("{}.{}.csv", name_of(timeline), EXT));
+            let room = doubled_path(&theirs).filter(|p| !p.exists());
+            match room {
+                Some(to) if timeline_named(&m).as_deref() == Some(file_name_lower(&theirs).as_str()) => {
+                    give_way(&own, &to)?;
+                    Ok(Home::own(&own))
+                }
+                _ => Err(coded(E_OTHER, format!("{} is the file of another timeline ({}): what caarea keeps of {} is not written there. Rename one of the two timelines", own.display(), timeline_named(&m).unwrap_or_default(), timeline.display()))),
+            }
+        }
+        _ => Ok(Home::own(&own)),
+    }
 }
 
 /// The whole of what caarea keeps of a timeline, when it reads. Nothing is written. An
@@ -994,6 +1045,7 @@ pub fn describe(timeline: &Path) -> Vec<String> {
     // which of the two places, and why
     match (case_of(timeline), &home.slot) {
         (Some((dir, _)), Some(slot)) => out.push(format!("Kept in: {} under timelines[\"{}\"].{} (the timeline is inside the agentc00pr case {}: that folder holds a {}; one file for the whole case, nothing next to the timeline)", home.file.display(), slot, TOOL, dir.display(), CASE_MARK)),
+        _ if doubled_path(timeline).is_some_and(|d| d == home.file) => out.push(format!("Kept in: {} (the timeline is in no agentc00pr case: no folder above it holds a {}; caarea's own file, next to the timeline, under the doubled name because {} is the file of another timeline of this folder, and for as long as it is)", home.file.display(), CASE_MARK, own_path(timeline).display())),
         _ => out.push(format!("Kept in: {} (the timeline is in no agentc00pr case: no folder above it holds a {}; caarea's own file, next to the timeline)", home.file.display(), CASE_MARK)),
     }
     if let Some(cache) = cache_path(timeline) {
@@ -1009,7 +1061,7 @@ pub fn describe(timeline: &Path) -> Vec<String> {
     };
     match object {
         None => match read_at(&home) {
-            Ok(Some(m)) if !is_of(&m, timeline) => out.push(format!("[{}] that file is the one of another timeline ({}): nothing of {} is kept in it", E_OTHER, timeline_named(&m).unwrap_or_default(), timeline.display())),
+            Ok(Some(m)) if !is_of(&m, timeline) => out.push(format!("[{}] that file is the one of another timeline ({}): nothing of {} is kept in it. A writing moves it to its doubled name when that timeline is {}.{}.csv and that name is free; otherwise rename one of the two timelines", E_OTHER, timeline_named(&m).unwrap_or_default(), timeline.display(), name_of(timeline), EXT)),
             Err(e) => out.push(e.to_string()),
             _ => out.push("Nothing is kept yet: it is written when there is something to keep (a run with --process-tree or --hunt, a case made in the window)".to_string()),
         },
@@ -1138,10 +1190,15 @@ mod tests {
     fn the_names_of_the_two_files() {
         let own = |t: &str| own_path(Path::new(t)).file_name().unwrap().to_string_lossy().to_string();
         assert_eq!(own("/c/WS01.csv"), "WS01.caarea");
-        assert_eq!(own("/c/WS01.caarea.csv"), "WS01.caarea", "never WS01.caarea.caarea");
+        assert_eq!(own("/c/WS01.caarea.csv"), "WS01.caarea", "the doubled name only while WS01.csv has this one");
         assert_eq!(own("/c/WS01.CAAREA.csv"), "WS01.caarea");
         assert_eq!(own("/c/.caarea.csv"), ".caarea.caarea", "a name that is only the extension keeps it");
         assert_eq!(own("/c/web.2026.csv"), "web.2026.caarea");
+        let doubled = |t: &str| doubled_path(Path::new(t)).map(|p| p.file_name().unwrap().to_string_lossy().to_string());
+        assert_eq!(doubled("/c/WS01.csv"), None);
+        assert_eq!(doubled("/c/WS01.caarea.csv").as_deref(), Some("WS01.caarea.caarea"));
+        assert_eq!(doubled("/c/WS01.CAAREA.csv").as_deref(), Some("WS01.CAAREA.caarea"));
+        assert_eq!(doubled("/c/web.2026.csv"), None);
     }
 
     #[test]
@@ -1376,33 +1433,86 @@ mod tests {
         }
     }
 
-    /// `WS01.csv` and `WS01.caarea.csv` both ask for `WS01.caarea`: the first to keep
-    /// something has it, the other is told and writes nowhere.
+    /// `WS01.csv` and `WS01.caarea.csv` both ask for `WS01.caarea`: `WS01.csv` has it, and
+    /// `WS01.caarea.csv` keeps `WS01.caarea.caarea` for as long as that is so.
     #[test]
-    fn two_timelines_that_ask_for_one_name_do_not_share_the_file() {
-        for first_is_plain in [true, false] {
-            let d = folder(if first_is_plain { "shared_a" } else { "shared_b" });
-            let (plain, suffixed) = (d.join("WS01.csv"), d.join("WS01.caarea.csv"));
-            let (first, second) = if first_is_plain { (&plain, &suffixed) } else { (&suffixed, &plain) };
-            assert_eq!(set(first, "window", json!({"view": "timeline"})).unwrap().file, d.join("WS01.caarea"));
-            let before = std::fs::read(d.join("WS01.caarea")).unwrap();
-            assert_eq!(get(second, "window"), None, "the file of one is not read as the other's");
-            let e = set(second, "window", json!({"view": "hunt"})).unwrap_err().to_string();
-            assert!(e.contains(E_OTHER) && e.contains("Rename one of the two timelines"), "{e}");
-            assert!(describe(second).iter().any(|l| l.contains(E_OTHER)), "{:?}", describe(second));
-            assert_eq!(names(&d), ["WS01.caarea"], "no second file under another name");
-            assert_eq!(std::fs::read(d.join("WS01.caarea")).unwrap(), before, "not written over");
-            assert_eq!(get(first, "window"), Some(json!({"view": "timeline"})));
+    fn two_timelines_that_would_share_a_name_keep_a_file_each() {
+        // WS01.csv first: it has the name, and WS01.caarea.csv keeps the doubled one
+        let dir = folder("shared_a");
+        let (plain, dotted) = (dir.join("WS01.csv"), dir.join("WS01.caarea.csv"));
+        assert_eq!(set(&plain, "window", json!({"view": "timeline"})).unwrap().file, dir.join("WS01.caarea"));
+        assert_eq!(home_of(&dotted), Home::own(&dir.join("WS01.caarea.caarea")));
+        assert!(read_all(&dotted).unwrap().is_none(), "the file of the other timeline is not read as this one's");
+        assert!(describe(&dotted).iter().any(|l| l.contains("WS01.caarea.caarea") && l.contains("doubled name")), "{:?}", describe(&dotted));
+        assert_eq!(set(&dotted, "window", json!({"view": "hunt"})).unwrap().file, dir.join("WS01.caarea.caarea"));
+        assert_eq!(names(&dir), ["WS01.caarea", "WS01.caarea.caarea"]);
+        assert_eq!((get(&plain, "window").unwrap()["view"].clone(), get(&dotted, "window").unwrap()["view"].clone()), (json!("timeline"), json!("hunt")));
+        assert_eq!((on_disk(&dir.join("WS01.caarea"))["timeline"].clone(), on_disk(&dir.join("WS01.caarea.caarea"))["timeline"].clone()), (json!("WS01.csv"), json!("WS01.caarea.csv")));
+        // written again, each stays in its own
+        set(&plain, "evidence", json!([1])).unwrap();
+        set(&dotted, "evidence", json!([2])).unwrap();
+        assert_eq!((get(&plain, "evidence").unwrap(), get(&dotted, "evidence").unwrap()), (json!([1]), json!([2])));
+        assert_eq!(names(&dir).len(), 2);
+        // and a key taken out of one leaves the other's
+        forget(&dotted, &["evidence"]).unwrap();
+        assert_eq!((get(&plain, "evidence"), get(&dotted, "evidence")), (Some(json!([1])), None));
+
+        // WS01.caarea.csv first: it took the name; when WS01.csv comes, it moves to the doubled one
+        let dir2 = folder("shared_b");
+        let (plain, dotted) = (dir2.join("WS01.csv"), dir2.join("WS01.caarea.csv"));
+        assert_eq!(set(&dotted, "window", json!({"view": "hunt"})).unwrap().file, dir2.join("WS01.caarea"));
+        let theirs = on_disk(&dir2.join("WS01.caarea"));
+        assert!(read_all(&plain).unwrap().is_none());
+        assert!(describe(&plain).iter().any(|l| l.contains(E_OTHER)), "{:?}", describe(&plain));
+        assert_eq!(names(&dir2), ["WS01.caarea"], "a reading moves nothing");
+        assert_eq!(set(&plain, "window", json!({"view": "timeline"})).unwrap().file, dir2.join("WS01.caarea"));
+        assert_eq!(names(&dir2), ["WS01.caarea", "WS01.caarea.caarea"]);
+        assert_eq!(on_disk(&dir2.join("WS01.caarea.caarea")), theirs, "the object moved whole, as it was");
+        assert_eq!((get(&plain, "window").unwrap()["view"].clone(), get(&dotted, "window").unwrap()["view"].clone()), (json!("timeline"), json!("hunt")));
+        assert_eq!(home_of(&dotted), Home::own(&dir2.join("WS01.caarea.caarea")));
+
+        // a name taken by a timeline with no other name to go to: said, and nothing written over
+        let dir3 = folder("shared_c");
+        let tl = dir3.join("acme.csv");
+        let taken = dir3.join("acme.caarea");
+        std::fs::write(&taken, r#"{"caarea_case": 1, "timeline": "other.csv"}"#).unwrap();
+        let e = set(&tl, "window", json!(1)).unwrap_err().to_string();
+        assert!(e.starts_with("[E-STATE-07] ") && e.contains("other.csv") && e.contains("Rename one of the two timelines"), "{e}");
+        assert_eq!(on_disk(&taken), json!({"caarea_case": 1, "timeline": "other.csv"}));
+        assert!(describe(&tl).iter().any(|l| l.contains(E_OTHER)));
+        assert_eq!(names(&dir3), ["acme.caarea"]);
+
+        // the doubled name is already a file: the object is not moved over it
+        let dir4 = folder("shared_d");
+        let (plain, dotted) = (dir4.join("WS01.csv"), dir4.join("WS01.caarea.csv"));
+        set(&dotted, "window", json!({"view": "hunt"})).unwrap();
+        std::fs::write(dir4.join("WS01.caarea.caarea"), r#"{"timeline": "WS01.caarea.csv", "left": 1}"#).unwrap();
+        let e = set(&plain, "window", json!(1)).unwrap_err().to_string();
+        assert!(e.starts_with("[E-STATE-07] "), "{e}");
+        assert_eq!(on_disk(&dir4.join("WS01.caarea"))["window"]["view"], "hunt");
+        assert_eq!(on_disk(&dir4.join("WS01.caarea.caarea")), json!({"timeline": "WS01.caarea.csv", "left": 1}));
+
+        // a doubled file whose base is free is not looked at: not read, not moved, not removed
+        let dir5 = folder("shared_e");
+        let dotted = dir5.join("WS01.caarea.csv");
+        let left = r#"{"timeline": "WS01.caarea.csv", "window": {"view": "hunt"}}"#;
+        std::fs::write(dir5.join("WS01.caarea.caarea"), left).unwrap();
+        assert_eq!(home_of(&dotted), Home::own(&dir5.join("WS01.caarea")));
+        assert!(read_all(&dotted).unwrap().is_none());
+        assert_eq!(set(&dotted, "window", json!({"view": "timeline"})).unwrap().file, dir5.join("WS01.caarea"));
+        assert_eq!(std::fs::read_to_string(dir5.join("WS01.caarea.caarea")).unwrap(), left);
+        assert_eq!(get(&dotted, "window").unwrap()["view"], "timeline");
+
+        // inside a case there is no name to share: each timeline has its own key
+        let (case_dir, host) = case("shared_case");
+        let (plain, dotted) = (host.join("WS01.csv"), host.join("WS01.caarea.csv"));
+        set(&plain, "window", json!({"view": "timeline"})).unwrap();
+        set(&dotted, "window", json!({"view": "hunt"})).unwrap();
+        assert_eq!((get(&plain, "window").unwrap()["view"].clone(), get(&dotted, "window").unwrap()["view"].clone()), (json!("timeline"), json!("hunt")));
+        assert_eq!(names(&host), Vec::<String>::new());
+        for d in [dir, dir2, dir3, dir4, dir5, case_dir] {
             let _ = std::fs::remove_dir_all(&d);
         }
-        // a file that names another timeline is not written over
-        let d3 = folder("shared_c");
-        std::fs::write(d3.join("acme.caarea"), r#"{"caarea_case": 1, "timeline": "other.csv"}"#).unwrap();
-        let e = set(&d3.join("acme.csv"), "window", json!(1)).unwrap_err().to_string();
-        assert!(e.contains(E_OTHER) && e.contains("other.csv"), "{e}");
-        assert_eq!(on_disk(&d3.join("acme.caarea")), json!({"caarea_case": 1, "timeline": "other.csv"}));
-        assert!(describe(&d3.join("acme.csv")).iter().any(|l| l.contains(E_OTHER)));
-        let _ = std::fs::remove_dir_all(&d3);
     }
 
     #[test]

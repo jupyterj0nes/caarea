@@ -519,12 +519,13 @@ impl Case {
         Value::Object(m)
     }
 
-    /// The file is the one its timeline gives (`<name>.caarea`), not one the analyst named
+    /// The file is the one its timeline gives (`<name>.caarea`, or the doubled name
+    /// `WS01.caarea.csv` keeps while `WS01.csv` has `WS01.caarea`), not one the analyst named
     /// otherwise.
     fn in_its_place(&self) -> bool {
         let timeline = self.timeline_path();
         let same = |p: &Path| p.parent() == self.file.parent() && p.file_name().map(|n| n.to_string_lossy().to_lowercase()) == self.file.file_name().map(|n| n.to_string_lossy().to_lowercase());
-        same(&state::own_path(&timeline))
+        same(&state::own_path(&timeline)) || state::doubled_path(&timeline).is_some_and(|d| same(&d))
     }
 
     /// Writes the case: to a file beside it, then in its place. The file is read again
@@ -585,7 +586,15 @@ impl Case {
             return Ok(());
         }
         let base = std::mem::replace(&mut self.on_disk, ours.clone());
+        // (the file of this case can become the file of another timeline while the window is
+        // open: `WS01.csv` takes `WS01.caarea` and the object of `WS01.caarea.csv` moves to
+        // the doubled name. Nothing of this case is then written into the other's object;
+        // `refresh` sees it and saves the case where it now belongs)
+        let mine = (home.slot.is_none() && self.in_its_place()).then(|| self.timeline_path());
         state::later(&home, move |m| {
+            if mine.as_ref().is_some_and(|t| !state::is_of(m, t)) {
+                return;
+            }
             // (as in `save`: the tables are not the case's, and what another program wrote
             // since stays unless this window changed the same thing)
             let tables: Vec<(String, Value)> = TABLES.iter().filter_map(|k| m.remove(*k).map(|v| (k.to_string(), v))).collect();
@@ -603,6 +612,16 @@ impl Case {
     /// program changed there), once everything this window asked for is written. No disk.
     pub fn refresh(&mut self) {
         let Some((snapshot, settled)) = self.place.as_ref().and_then(state::snapshot) else { return };
+        if settled && self.place.as_ref().is_some_and(|h| h.slot.is_none()) && self.in_its_place() && !state::is_of(&snapshot, &self.timeline_path()) {
+            // the name went to the timeline that has it: this case is saved again, where
+            // its timeline is kept now (the doubled name)
+            self.place = None;
+            self.on_disk = Value::Null;
+            if let Err(e) = self.save() {
+                eprintln!("{e}");
+            }
+            return;
+        }
         let at = std::sync::Arc::as_ptr(&snapshot) as usize;
         if !settled || at == self.seen {
             return;
@@ -977,6 +996,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The case of `WS01.caarea.csv` is in `WS01.caarea` until the case of `WS01.csv` is
+    /// saved: it then moves to `WS01.caarea.caarea`, whole, and each case keeps its own file,
+    /// a window that had the first one open included.
+    #[test]
+    fn the_case_of_the_dotted_timeline_gives_the_name_to_the_plain_one_and_keeps_its_own_file() {
+        let d = dir("gives_way");
+        let mut dotted = Case::new(&d.join("WS01.caarea"));
+        dotted.timeline = "WS01.caarea.csv".into();
+        dotted.name = "dotted".into();
+        dotted.save().unwrap();
+        assert_eq!((dotted.file.clone(), names(&d)), (d.join("WS01.caarea"), vec!["WS01.caarea".to_string()]));
+        let was = on_disk(&d.join("WS01.caarea"));
+        // the case of WS01.csv arrives: the other object moves, as it was
+        let mut plain = Case::new(&d.join("WS01.caarea"));
+        plain.name = "plain".into();
+        plain.save().unwrap();
+        assert_eq!(names(&d), ["WS01.caarea", "WS01.caarea.caarea"]);
+        assert_eq!(on_disk(&d.join("WS01.caarea.caarea")), was);
+        assert_eq!((on_disk(&d.join("WS01.caarea"))["name"].clone(), on_disk(&d.join("WS01.caarea"))["timeline"].clone()), (json!("plain"), json!("WS01.csv")));
+        assert_eq!(case_of_timeline(&d.join("WS01.csv")), Some(d.join("WS01.caarea")));
+        assert_eq!(case_of_timeline(&d.join("WS01.caarea.csv")), Some(d.join("WS01.caarea.caarea")));
+        // the window that has the dotted case open still holds the old place: what it saves
+        // next does not go into the object of WS01.csv, and ends in its own file
+        dotted.name = "dotted, renamed".into();
+        dotted.save_soon().unwrap();
+        state::flush();
+        assert_eq!(on_disk(&d.join("WS01.caarea"))["name"], "plain", "nothing of the other case was written into this one");
+        dotted.refresh();
+        assert_eq!(dotted.file, d.join("WS01.caarea.caarea"));
+        assert_eq!(on_disk(&d.join("WS01.caarea.caarea"))["name"], "dotted, renamed");
+        assert_eq!((on_disk(&d.join("WS01.caarea"))["name"].clone(), names(&d).len()), (json!("plain"), 2));
+        // from there on each is saved in its own
+        dotted.name = "dotted, again".into();
+        dotted.save_soon().unwrap();
+        plain.name = "plain, again".into();
+        plain.save().unwrap();
+        state::flush();
+        assert_eq!((on_disk(&d.join("WS01.caarea"))["name"].clone(), on_disk(&d.join("WS01.caarea.caarea"))["name"].clone()), (json!("plain, again"), json!("dotted, again")));
+        // opened by its doubled name, the case is the dotted timeline's
+        let again = Case::load(&d.join("WS01.caarea.caarea")).unwrap();
+        assert_eq!((again.name.as_str(), again.timeline_path()), ("dotted, again", d.join("WS01.caarea.csv")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_doubled_name_is_no_case_and_a_name_taken_is_refused() {
         let d = dir("doubled");
@@ -993,10 +1056,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&doubled).unwrap(), text);
         assert!(on_disk(&d.join("WS01.caarea")).get("theirs").is_none());
         assert_eq!(case_of_timeline(&d.join("WS01.caarea.csv")), Some(d.join("WS01.caarea")));
-        // a case named WS01 wants the same file for WS01.csv: refused, nothing moved
+        // a case named WS01 wants the same file for WS01.csv, and the doubled name is a
+        // file already: refused, nothing moved, nothing written over
         let mut plain = Case::new(&d.join("WS01.caarea"));
         assert!(plain.save().unwrap_err().contains("E-STATE-07"));
         assert_eq!(on_disk(&d.join("WS01.caarea"))["timeline"], "WS01.caarea.csv");
+        assert_eq!(std::fs::read_to_string(&doubled).unwrap(), text);
         assert_eq!(names(&d), ["WS01.caarea", "WS01.caarea.caarea"]);
         // a file that names a timeline with nowhere else to go is not written over
         let d2 = dir("taken");
