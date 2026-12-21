@@ -236,7 +236,7 @@ pub fn parse_registry_file_with_defaults(
             computer_name = comp.name.clone();
         }
 
-        // Map user profile SIDs to username from ProfileImagePath (e.g. C:\Users\anitkuma -> anitkuma)
+        // Map user profile SIDs to username from ProfileImagePath (e.g. C:\Users\alice -> alice)
         for profile in &id.profiles {
             let mut username = profile.sid.clone();
             if let Some(ref img_path) = profile.image_path {
@@ -1350,7 +1350,7 @@ mod tests {
         assert_eq!(user("/stage/live/e_UsrClass.dat").as_deref(), Some("e"));
         assert_eq!(user("/stage/live/administrator.SRV01_UsrClass.dat").as_deref(), Some("administrator.SRV01"));
         assert_eq!(user("/stage/live/john.doe_ntuser.dat").as_deref(), Some("john.doe"));
-        assert_eq!(user("/triage/anita-NTUSER.DAT").as_deref(), Some("anita"));
+        assert_eq!(user("/triage/carol-NTUSER.DAT").as_deref(), Some("carol"));
         assert_eq!(user("/triage/NTUSER_bob.DAT").as_deref(), Some("bob"));
         // in its own folder
         assert_eq!(user(r"C:\Users\john\NTUSER.DAT").as_deref(), Some("john"));

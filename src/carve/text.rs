@@ -1165,8 +1165,8 @@ mod tests {
         assert!(t.finish().is_empty());
     }
 
-    const ACCESS: &str = "10.240.240.86 - - [23/Sep/2026:15:51:56 +0000] \"POST /rlif.jsp HTTP/1.1\" 200 4096 \"-\" \"curl/7.29.0\"\n\
-10.240.240.86 - - [23/Sep/2026:15:52:00 +0000] \"GET /index.html HTTP/1.1\" 200 120 \"-\" \"-\"\n\
+    const ACCESS: &str = "203.0.113.86 - - [23/Sep/2026:15:51:56 +0000] \"POST /rlif.jsp HTTP/1.1\" 200 4096 \"-\" \"curl/7.29.0\"\n\
+203.0.113.86 - - [23/Sep/2026:15:52:00 +0000] \"GET /index.html HTTP/1.1\" 200 120 \"-\" \"-\"\n\
 10.0.0.9 - bob [23/Sep/2026:15:54:00 +0200] \"GET /shell.php?cmd=whoami%3Bid HTTP/1.1\" 200 120\n\
 10.0.0.9 - - [23/Sep/2026:15:54:01] \"POST /no-zone.php HTTP/1.1\" 200 120\n";
 

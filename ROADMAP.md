@@ -41,7 +41,7 @@ nor Server 2022 record user activities any more. The lab's Server 2022 SRUM has 
 the app timeline table nor the network data usage table; the per-interface SDP tables are
 left out on purpose. `RecentFileCache.bcf` and `Syscache.hve` have unit tests only (no
 Windows 7 host in the lab).
-Phase 10 done: the `blockcarve` crate (`D:\c00pr\tools\blockcarve`, AGPL-3.0, path
+Phase 10 done: the `blockcarve` crate (`../blockcarve`, AGPL-3.0, path
 dependency until published) holds the sources, the scanner (`scan_many` with the block
 callback), the hive-bin chain reader, EVTX chunk checksums and synthetic files with
 bisection against a caller-supplied validator, `FILE`/`INDX` validators (feature `mft`),

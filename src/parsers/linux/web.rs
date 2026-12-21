@@ -73,7 +73,7 @@ pub fn is_script_request(uri: &str) -> bool {
 }
 
 /// One line of an access log in the Common or Combined Log Format, as a row or not:
-/// `10.240.240.86 - - [23/Sep/2026:15:51:56 +0000] "POST /rlif.jsp HTTP/1.1" 200 4096 "..." "..."`
+/// `203.0.113.86 - - [23/Sep/2026:15:51:56 +0000] "POST /rlif.jsp HTTP/1.1" 200 4096 "..." "..."`
 pub struct AccessLog {
     re: Regex,
 }
@@ -173,8 +173,8 @@ mod tests {
         let temp_file = std::env::temp_dir().join(format!("test_web_{}.log", std::process::id()));
         {
             let mut f = File::create(&temp_file).unwrap();
-            writeln!(f, r#"10.240.240.86 - - [23/Sep/2026:15:51:56 +0000] "POST /rlif.jsp HTTP/1.1" 200 4096 "-" "curl/7.29.0""#).unwrap();
-            writeln!(f, r#"10.240.240.86 - - [23/Sep/2026:15:52:00 +0000] "GET /index.html HTTP/1.1" 200 120 "-" "-""#).unwrap();
+            writeln!(f, r#"203.0.113.86 - - [23/Sep/2026:15:51:56 +0000] "POST /rlif.jsp HTTP/1.1" 200 4096 "-" "curl/7.29.0""#).unwrap();
+            writeln!(f, r#"203.0.113.86 - - [23/Sep/2026:15:52:00 +0000] "GET /index.html HTTP/1.1" 200 120 "-" "-""#).unwrap();
             // Benign URLs containing "id" / ".sh" substrings must NOT be flagged
             writeln!(f, r#"10.0.0.1 - - [23/Sep/2026:15:53:00 +0000] "GET /video/guide.shtml?android=1 HTTP/1.1" 200 120 "-" "-""#).unwrap();
             writeln!(f, r#"10.0.0.1 - - [23/Sep/2026:15:53:01 +0000] "GET /static/app.js?v=1234 HTTP/1.1" 200 120 "-" "-""#).unwrap();
@@ -193,7 +193,7 @@ mod tests {
         // the address of the client is not a user: it is in the command line, and the user
         // columns are empty unless the client authenticated (never a made-up `www-data/web`)
         assert_eq!((events[0].subject_username.as_str(), events[0].target_username.as_str()), ("", ""));
-        assert!(events[0].commandline.as_deref().unwrap().contains("Client: 10.240.240.86"));
+        assert!(events[0].commandline.as_deref().unwrap().contains("Client: 203.0.113.86"));
         assert_eq!((events[3].subject_username.as_str(), events[3].target_username.as_str()), ("alice", ""));
         assert_eq!(events[0].artifact, "linux:web:script_execution");
         assert_eq!(events[0].timestamp, "2026-09-23T15:51:56.000000Z");

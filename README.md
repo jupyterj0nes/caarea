@@ -63,8 +63,8 @@ One RFC 4180 CSV with nineteen columns: fourteen that describe the event and the
 
 ```csv
 timestamp,computer,artifact,event_id,state,target_username,reserved_1,processname,parentprocessname,subject_username,reserved_2,pid,commandline,source_file,hunt,hunt_score,hunt_why,verdict,notes
-"2016-09-21T03:41:02.560546Z","IE10Win7","evtx:4688",4688,"live","","","C:\Windows\duKhLYUX.exe","","WORKGROUP\IE10WIN7$","",3744,"C:\Windows\duKhLYUX.exe","metasploit-psexec-native-target-security.evtx",,,,,
-"2026-10-28T22:01:03.000000Z","lab-web01","linux:syslog:sudo",0,"live","root","","/usr/bin/tee","sudo","c00pr","",0,"/usr/bin/tee /etc/cron.d/caarea","web01-logs:var/log/auth.log",,,,,
+"2016-09-21T03:41:02.560546Z","WS01","evtx:4688",4688,"live","","","C:\Windows\duKhLYUX.exe","","WORKGROUP\WS01$","",3744,"C:\Windows\duKhLYUX.exe","metasploit-psexec-native-target-security.evtx",,,,,
+"2026-10-28T22:01:03.000000Z","web01","linux:syslog:sudo",0,"live","root","","/usr/bin/tee","sudo","alice","",0,"/usr/bin/tee /etc/cron.d/caarea","web01-logs:var/log/auth.log",,,,,
 ```
 
 `artifact` names the source, `state` says how the row was obtained (`live`, `vss`, `deleted`, `txlog`, `carved`), `source_file` the file it was read from inside its container (`disk:partition_0_vss_0/Windows/System32/winevt/Logs/Security.evtx`). Every column, with the rules of the tail: [the CSV →](docs/csv-format.md)
@@ -112,7 +112,7 @@ The rules only state what a documented source states: the expected-parent and al
 
 ## How it is tested
 
-`cargo test` runs 455 tests: real-layout records for every binary format, real auditd lines, the public TZif files of two zones, safety tests that try to break out of the staging folder, and the identities the clean reference is matched by. Beyond them, the parsers were checked against:
+`cargo test` runs 452 tests: real-layout records for every binary format, real auditd lines, the public TZif files of two zones, safety tests that try to break out of the staging folder, and the identities the clean reference is matched by. Beyond them, the parsers were checked against:
 
 - 524 public EVTX samples ([EVTX-ATTACK-SAMPLES](https://github.com/sbousseaden/EVTX-ATTACK-SAMPLES), [EVTX-to-MITRE-Attack](https://github.com/mdecrevoisier/EVTX-to-MITRE-Attack), DeepBlueCLI): the count per file matches `Get-WinEvent` exactly for every supported event id.
 - The registry test corpus of [yarp](https://github.com/msuhanov/yarp): the transaction log replay (in the shared [blockcarve](https://github.com/jupyterj0nes/blockcarve) crate) gives the same hive bins as Windows 10 and Windows 7 when they recovered those dirty hives themselves.

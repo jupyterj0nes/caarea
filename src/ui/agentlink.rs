@@ -308,10 +308,10 @@ mod tests {
         Row {
             ts: "2026-11-03T09:14:31.250000Z".into(),
             secs: 1.0,
-            host: "WS-FIN-07.contoso.local".into(),
+            host: "WS-FIN-07.corp.example.com".into(),
             artifact: "evtx:4688".into(),
             target_user: "".into(),
-            user: "CONTOSO\\m.ortega".into(),
+            user: "CORP\\alice".into(),
             process: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".into(),
             parent: "C:\\Program Files\\Microsoft Office\\root\\Office16\\WINWORD.EXE".into(),
             cmd: "powershell -nop -w hidden -file C:\\Users\\Public\\stage.ps1, then".into(),
@@ -339,7 +339,7 @@ mod tests {
     fn a_row_told_to_agentc00pr_names_itself_back() {
         let r = row();
         let line = event_of_row(&r);
-        assert_eq!(line, "2026-11-03 09:14:31.250000,,C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe,WS-FIN-07.contoso.local,evtx:4688,powershell -nop -w hidden -file C:\\Users\\Public\\stage.ps1, then");
+        assert_eq!(line, "2026-11-03 09:14:31.250000,,C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe,WS-FIN-07.corp.example.com,evtx:4688,powershell -nop -w hidden -file C:\\Users\\Public\\stage.ps1, then");
         let n = Named::parse(&line).unwrap();
         assert_eq!(n.command, "powershell -nop -w hidden -file C:\\Users\\Public\\stage.ps1, then", "the command keeps its commas");
         assert!(n.matches(&r));
@@ -352,10 +352,10 @@ mod tests {
     fn an_empty_field_is_not_asked_about_and_time_is_as_precise_as_given() {
         let r = row();
         assert!(Named::parse("2026-11-03 09:14:31,,,WS-FIN-07").unwrap().matches(&r), "a whole second, the short host");
-        assert!(Named::parse("2026-11-03 09:14:31.25,,,ws-fin-07.contoso.local").unwrap().matches(&r));
+        assert!(Named::parse("2026-11-03 09:14:31.25,,,ws-fin-07.corp.example.com").unwrap().matches(&r));
         assert!(!Named::parse("2026-11-03 09:14:31.5,,,").unwrap().matches(&r));
         assert!(!Named::parse("2026-11-03 09:14:32,,,").unwrap().matches(&r));
-        assert!(Named::parse(",m.ortega,,").is_some_and(|n| !n.matches(&r)), "the account is its whole name");
+        assert!(Named::parse(",alice,,").is_some_and(|n| !n.matches(&r)), "the account is its whole name");
         assert!(Named::parse(",,C:\\Program Files\\Microsoft Office\\root\\Office16\\winword.exe,,EVTX:4688").unwrap().matches(&r), "the origin is the process or its parent");
         assert!(Named::parse("").is_none() && Named::parse("# a comment").is_none() && Named::parse(",,,").is_none());
     }

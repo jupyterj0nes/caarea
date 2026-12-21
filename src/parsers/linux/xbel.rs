@@ -118,7 +118,7 @@ mod tests {
             let mut f = File::create(&temp_file).unwrap();
             writeln!(f, r#"<?xml version="1.0" encoding="UTF-8"?>
 <xbel version="1.0" xmlns:bookmark="http://www.freedesktop.org/standards/desktop-bookmarks" xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info">
-  <bookmark href="file:///home/anita/secret_report.pdf" added="2026-09-24T10:00:00Z" modified="2026-09-24T10:05:00Z" visited="2026-09-24T10:00:00Z">
+  <bookmark href="file:///home/alice/secret_report.pdf" added="2026-09-24T10:00:00Z" modified="2026-09-24T10:05:00Z" visited="2026-09-24T10:00:00Z">
     <info>
       <metadata owner="http://freedesktop.org">
         <mime:mime-type type="application/pdf"/>

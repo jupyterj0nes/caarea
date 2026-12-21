@@ -1364,7 +1364,7 @@ mod tests {
 
     fn system(provider: &str, id: u64, extra: &str) -> String {
         format!(
-            r##""System":{{"Provider":{{"#attributes":{{"Name":"{}"}}}},"EventID":{},"TimeCreated":{{"#attributes":{{"SystemTime":"2016-09-21T03:41:02.560546Z"}}}},"Computer":"IE10Win7","Execution":{{"#attributes":{{"ProcessID":5544,"ThreadID":1}}}}{}}}"##,
+            r##""System":{{"Provider":{{"#attributes":{{"Name":"{}"}}}},"EventID":{},"TimeCreated":{{"#attributes":{{"SystemTime":"2016-09-21T03:41:02.560546Z"}}}},"Computer":"WS01","Execution":{{"#attributes":{{"ProcessID":5544,"ThreadID":1}}}}{}}}"##,
             provider, id, extra
         )
     }
@@ -1372,12 +1372,12 @@ mod tests {
     #[test]
     fn test_4688_pid_and_domain() {
         let json = format!(
-            r##"{{"Event":{{{},"EventData":{{"SubjectUserSid":"S-1-5-18","SubjectUserName":"IE10WIN7$","SubjectDomainName":"WORKGROUP","NewProcessId":"0x1e8","NewProcessName":"C:\\Windows\\duKhLYUX.exe","ProcessId":"0x1d0","CommandLine":"C:\\Windows\\duKhLYUX.exe -x","TargetUserName":"-","TargetDomainName":"-","ParentProcessName":"C:\\Windows\\System32\\services.exe"}}}}}}"##,
+            r##"{{"Event":{{{},"EventData":{{"SubjectUserSid":"S-1-5-18","SubjectUserName":"WS01$","SubjectDomainName":"WORKGROUP","NewProcessId":"0x1e8","NewProcessName":"C:\\Windows\\duKhLYUX.exe","ProcessId":"0x1d0","CommandLine":"C:\\Windows\\duKhLYUX.exe -x","TargetUserName":"-","TargetDomainName":"-","ParentProcessName":"C:\\Windows\\System32\\services.exe"}}}}}}"##,
             system("Microsoft-Windows-Security-Auditing", 4688, "")
         );
         let e = extract_event(&json).expect("4688 must be extracted");
         assert_eq!(e.artifact, "evtx:4688");
-        assert_eq!(e.subject_username, "WORKGROUP\\IE10WIN7$");
+        assert_eq!(e.subject_username, "WORKGROUP\\WS01$");
         assert_eq!(e.target_username, "");
         assert_eq!(e.pid, 0x1e8, "pid must come from NewProcessId, not ProcessId (creator)");
         assert_eq!(e.processname, "C:\\Windows\\duKhLYUX.exe");
@@ -1388,7 +1388,7 @@ mod tests {
 
     #[test]
     fn test_7045_account_name_and_qualified_event_id() {
-        let json = r##"{"Event":{"System":{"Provider":{"#attributes":{"Name":"Service Control Manager"}},"EventID":{"#attributes":{"Qualifiers":16384},"#text":7045},"TimeCreated":{"#attributes":{"SystemTime":"2016-09-21T03:41:02.542968Z"}},"Computer":"IE10Win7","Security":{"#attributes":{"UserID":"S-1-5-18"}}},"EventData":{"ServiceName":"KgXItsbKgTJzdzwl","ImagePath":"%SYSTEMROOT%\\duKhLYUX.exe","ServiceType":"user mode service","StartType":"demand start","AccountName":"LocalSystem"}}}"##;
+        let json = r##"{"Event":{"System":{"Provider":{"#attributes":{"Name":"Service Control Manager"}},"EventID":{"#attributes":{"Qualifiers":16384},"#text":7045},"TimeCreated":{"#attributes":{"SystemTime":"2016-09-21T03:41:02.542968Z"}},"Computer":"WS01","Security":{"#attributes":{"UserID":"S-1-5-18"}}},"EventData":{"ServiceName":"KgXItsbKgTJzdzwl","ImagePath":"%SYSTEMROOT%\\duKhLYUX.exe","ServiceType":"user mode service","StartType":"demand start","AccountName":"LocalSystem"}}}"##;
         let e = extract_event(json).unwrap();
         assert_eq!(e.event_id, 7045);
         // the installer is the user of the record, the account the service runs as is the target
@@ -1546,10 +1546,10 @@ mod tests {
         let e = ev("Microsoft-Windows-Sysmon", 20, r##"{"Operation":"Created","User":"H\\u","Name":" \"probe\"","Type":"Script","Destination":" \"var a=1\""}"##).unwrap();
         assert_eq!(e.processname, "probe");
         // 5145: only the pipes of remote execution, and only on IPC$
-        let pipe = |name: &str, share: &str| ev("Microsoft-Windows-Security-Auditing", 5145, &format!(r##"{{"SubjectUserName":"samir","SubjectDomainName":"3B","IpAddress":"172.16.66.25","ShareName":"{}","RelativeTargetName":"{}"}}"##, share, name));
+        let pipe = |name: &str, share: &str| ev("Microsoft-Windows-Security-Auditing", 5145, &format!(r##"{{"SubjectUserName":"alice","SubjectDomainName":"CORP","IpAddress":"203.0.113.25","ShareName":"{}","RelativeTargetName":"{}"}}"##, share, name));
         let e = pipe("svcctl", "\\\\\\\\*\\\\IPC$").unwrap();
-        assert_eq!((e.artifact.as_str(), e.processname.as_str(), e.subject_username.as_str()), ("evtx:5145", "svcctl", "3B\\samir"));
-        assert!(e.commandline.as_deref().unwrap().starts_with("Pipe svcctl opened over SMB from 172.16.66.25"));
+        assert_eq!((e.artifact.as_str(), e.processname.as_str(), e.subject_username.as_str()), ("evtx:5145", "svcctl", "CORP\\alice"));
+        assert!(e.commandline.as_deref().unwrap().starts_with("Pipe svcctl opened over SMB from 203.0.113.25"));
         assert!(pipe("PSEXESVC-HOST-1234-stdin", "\\\\\\\\*\\\\IPC$").is_some());
         assert!(pipe("srvsvc", "\\\\\\\\*\\\\IPC$").is_none() && pipe("report.docx", "\\\\\\\\*\\\\Share").is_none() && pipe("svcctl", "\\\\\\\\*\\\\C$").is_none());
         // 4648

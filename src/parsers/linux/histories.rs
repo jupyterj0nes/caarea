@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::parsers::evtx::Event;
 
-/// Infers username from a history file path (e.g. /home/anita/.bash_history -> anita, /root/.viminfo -> root)
+/// Infers username from a history file path (e.g. /home/alice/.bash_history -> alice, /root/.viminfo -> root)
 pub fn infer_user_from_history_path(path: &Path) -> String {
     let components: Vec<String> = path
         .components()

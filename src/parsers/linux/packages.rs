@@ -277,11 +277,11 @@ mod tests {
     #[test]
     fn test_apt_history_block() {
         let temp = std::env::temp_dir().join(format!("apt_history_{}.log", std::process::id()));
-        std::fs::write(&temp, "Start-Date: 2026-10-28  22:01:08\nCommandline: apt-get -qq install -y sl\nRequested-By: c00pr (1002)\nInstall: sl:amd64 (5.02-1)\nEnd-Date: 2026-10-28  22:01:09\n\nStart-Date: 2026-10-28  22:05:00\nCommandline: apt purge nmap\nRemove: nmap:amd64 (7.80), libpcap0.8:amd64 (1.9)\nEnd-Date: 2026-10-28  22:05:01\n").unwrap();
+        std::fs::write(&temp, "Start-Date: 2026-10-28  22:01:08\nCommandline: apt-get -qq install -y sl\nRequested-By: alice (1002)\nInstall: sl:amd64 (5.02-1)\nEnd-Date: 2026-10-28  22:01:09\n\nStart-Date: 2026-10-28  22:05:00\nCommandline: apt purge nmap\nRemove: nmap:amd64 (7.80), libpcap0.8:amd64 (1.9)\nEnd-Date: 2026-10-28  22:05:01\n").unwrap();
         let rows = parse_apt_history(&temp, "H", &HostTimezone::utc());
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].timestamp, "2026-10-28T22:01:08.000000Z");
-        assert_eq!(rows[0].subject_username, "c00pr");
+        assert_eq!(rows[0].subject_username, "alice");
         assert_eq!(rows[0].processname, "apt-get");
         assert_eq!(rows[0].commandline.as_deref(), Some("apt-get -qq install -y sl | Install 1: sl"));
         assert_eq!(rows[1].commandline.as_deref(), Some("apt purge nmap | Remove 2: nmap, libpcap0.8"));

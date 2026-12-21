@@ -284,8 +284,8 @@ mod tests {
     #[test]
     fn test_parse_cron_syslog() {
         let temp_file = write_temp("test_cron", &[
-            "Sep 20 03:10:01 lvmercand01 CROND[2177]: (root) CMD (/usr/lib64/sa/sa1 1 1)",
-            "Sep 20 03:17:01 lvmercand01 CRON[2201]: (www-data) CMD (php /var/www/cron.php)",
+            "Sep 20 03:10:01 srv01 CROND[2177]: (root) CMD (/usr/lib64/sa/sa1 1 1)",
+            "Sep 20 03:17:01 srv01 CRON[2201]: (www-data) CMD (php /var/www/cron.php)",
         ]);
         let events = parse_syslog_file(&temp_file, "TESTHOST", &HostTimezone::utc());
 
@@ -293,7 +293,7 @@ mod tests {
         assert_eq!(events[0].processname, "/usr/lib64/sa/sa1");
         assert_eq!(events[0].subject_username, "root");
         assert_eq!(events[0].pid, 2177);
-        assert_eq!(events[0].computer, "lvmercand01");
+        assert_eq!(events[0].computer, "srv01");
         assert!(events[0].timestamp.ends_with("-09-20T03:10:01.000000Z"));
         // users with '-' must not be dropped
         assert_eq!(events[1].subject_username, "www-data");
@@ -308,8 +308,8 @@ mod tests {
     #[test]
     fn test_parse_sudo_syslog() {
         let temp_file = write_temp("test_sudo", &[
-            "Sep 25 03:40:36 lvmercand01 sudo:  ansible : TTY=unknown ; PWD=/home/ansible ; USER=root ; COMMAND=/bin/pkill -9 -f @pts/",
-            "Sep 25 03:40:37 lvmercand01 sudo: pam_unix(sudo:session): session opened for user root(uid=0) by ansible(uid=1100)",
+            "Sep 25 03:40:36 srv01 sudo:  ansible : TTY=unknown ; PWD=/home/ansible ; USER=root ; COMMAND=/bin/pkill -9 -f @pts/",
+            "Sep 25 03:40:37 srv01 sudo: pam_unix(sudo:session): session opened for user root(uid=0) by ansible(uid=1100)",
         ]);
         let events = parse_syslog_file(&temp_file, "TESTHOST", &HostTimezone::utc());
         let _ = std::fs::remove_file(&temp_file);

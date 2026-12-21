@@ -164,7 +164,7 @@ mod tests {
         assert_eq!(rows[1].subject_username, "alice");
         assert_eq!(rows[1].timestamp, "2024-03-18T12:53:20.000000Z");
         assert_eq!(rows[2].artifact, "linux:utmp:logout");
-        std::fs::write(dir.join("btmp"), record(USER_PROCESS, 99, "ssh:notty", "root", "1.2.3.4", 1710766600)).unwrap();
+        std::fs::write(dir.join("btmp"), record(USER_PROCESS, 99, "ssh:notty", "root", "203.0.113.4", 1710766600)).unwrap();
         let b = parse_file(&dir.join("btmp"), "H");
         assert_eq!(b[0].artifact, "linux:utmp:failed_login");
         let _ = std::fs::remove_dir_all(&dir);

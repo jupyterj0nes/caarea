@@ -38,14 +38,14 @@ Timestamps are UTC with a fixed width (`YYYY-MM-DDTHH:MM:SS.ffffffZ`), so sortin
 Two real rows (the empty tail is written bare, `,,,,,`, as masstin writes it; an empty event field is `""`):
 
 ```csv
-"2016-09-21T03:41:02.560546Z","IE10Win7","evtx:4688",4688,"live","","","C:\Windows\duKhLYUX.exe","","WORKGROUP\IE10WIN7$","",3744,"C:\Windows\duKhLYUX.exe","metasploit-psexec-native-target-security.evtx",,,,,
-"2026-10-28T22:01:03.000000Z","lab-web01","linux:syslog:sudo",0,"live","root","","/usr/bin/tee","sudo","c00pr","",0,"/usr/bin/tee /etc/cron.d/caarea","web01-logs:var/log/auth.log",,,,,
+"2016-09-21T03:41:02.560546Z","WS01","evtx:4688",4688,"live","","","C:\Windows\duKhLYUX.exe","","WORKGROUP\WS01$","",3744,"C:\Windows\duKhLYUX.exe","metasploit-psexec-native-target-security.evtx",,,,,
+"2026-10-28T22:01:03.000000Z","web01","linux:syslog:sudo",0,"live","root","","/usr/bin/tee","sudo","alice","",0,"/usr/bin/tee /etc/cron.d/caarea","web01-logs:var/log/auth.log",,,,,
 ```
 
 The same first row after `caarea --hunt` (the fourteen event columns do not change a byte; only the tail is filled):
 
 ```csv
-"2016-09-21T03:41:02.560546Z","IE10Win7","evtx:4688",4688,"live","","","C:\Windows\duKhLYUX.exe","","WORKGROUP\IE10WIN7$","",3744,"C:\Windows\duKhLYUX.exe","metasploit-psexec-native-target-security.evtx","candidate",72,"rule PATH-WINDOWS-ROOT (medium): duKhLYUX.exe ran from the root of C:\Windows [T1036.005]; rule NAM-RANDOM (low): duKhLYUX.exe has a generated-looking name (random letters) [T1036]; lineage: duKhLYUX.exe",,
+"2016-09-21T03:41:02.560546Z","WS01","evtx:4688",4688,"live","","","C:\Windows\duKhLYUX.exe","","WORKGROUP\WS01$","",3744,"C:\Windows\duKhLYUX.exe","metasploit-psexec-native-target-security.evtx","candidate",72,"rule PATH-WINDOWS-ROOT (medium): duKhLYUX.exe ran from the root of C:\Windows [T1036.005]; rule NAM-RANDOM (low): duKhLYUX.exe has a generated-looking name (random letters) [T1036]; lineage: duKhLYUX.exe",,
 ```
 
 ## Reading it

@@ -83,7 +83,7 @@ fn hostname_among<'a>(base: &Path, files: impl Iterator<Item = &'a Path> + Clone
         }
     }
 
-    // 2. Infer from a folder / archive name like uac-lvmercand01.sir.example.es-linux-20260926001450
+    // 2. Infer from a folder / archive name like uac-srv01.corp.example.com-linux-20260926001450
     let mut named: Vec<&Path> = files.chain(dirs).filter(|p| depth_under(base, p) <= 3).collect();
     named.sort();
     std::iter::once(base).chain(named).find_map(|p| hostname_from_uac_name(&p.file_name()?.to_string_lossy()))
@@ -832,7 +832,7 @@ mod tests {
     #[test]
     fn test_uac_hostname_parsing() {
         assert_eq!(hostname_from_uac_name("uac-srv-web01-linux-20261028150000.tar.gz").as_deref(), Some("srv-web01"));
-        assert_eq!(hostname_from_uac_name("uac-lvmercand01.sir.example.es-linux-20260926001450").as_deref(), Some("lvmercand01.sir.example.es"));
+        assert_eq!(hostname_from_uac_name("uac-srv01.corp.example.com-linux-20260926001450").as_deref(), Some("srv01.corp.example.com"));
         assert_eq!(hostname_from_uac_name("uac-host-aix-20260101000000").as_deref(), Some("host"));
         assert_eq!(hostname_from_uac_name("uac_results_box01_full").as_deref(), Some("box01"));
         assert_eq!(hostname_from_uac_name("kape_output.zip"), None);

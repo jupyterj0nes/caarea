@@ -49,8 +49,8 @@
     <rect x="246" y="138" width="78" height="20" rx="10" class="chip"/>
     <text x="285" y="152" text-anchor="middle" class="chiptext">candidate</text>
     <text x="372" y="152" class="score">72</text>
-    <text x="440" y="152" class="proc">C:\Users\IEUser\AppData\Local\Temp\7zS3C5A.tmp\setup.exe</text>
-    <text x="24" y="174" class="parent">C:\Users\IEUser\Downloads\Thunderbird Setup 45.2.0.exe (PID: 4176)</text>
+    <text x="440" y="152" class="proc">C:\Users\alice\AppData\Local\Temp\7zS3C5A.tmp\setup.exe</text>
+    <text x="24" y="174" class="parent">C:\Users\alice\Downloads\Thunderbird Setup 45.2.0.exe (PID: 4176)</text>
     <text x="24" y="196" class="why"><tspan class="rule">rule PATH-ARCHIVE-TEMP</tspan> <tspan class="lvl">(medium)</tspan>: setup.exe ran from the temporary extraction of an archive <tspan class="mitre">[T1204.002]</tspan>;</text>
     <text x="24" y="214" class="why"><tspan class="rule">rule PATH-SCRATCH</tspan> <tspan class="lvl">(low)</tspan>: setup.exe ran from Temp <tspan class="mitre">[T1036]</tspan>;</text>
     <text x="24" y="232" class="why"><tspan class="lineage">lineage: userinit.exe &gt; explorer.exe &gt; chrome.exe &gt; Thunderbird Setup 45.2.0.exe &gt; setup.exe</tspan></text>

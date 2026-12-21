@@ -1617,7 +1617,7 @@ mod tests {
         let body = format!(
             "{}\n{}\n{}\n",
             HEADER,
-            "\"2026-11-03T09:14:31.660000Z\",\"WS\",\"evtx:sysmon:1\",1,\"live\",\"\",\"\",\"C:\\Windows\\powershell.exe\",\"WINWORD.EXE\",\"CONTOSO\\ana\",\"\",7412,\"powershell -c \"\"a,b\"\"\nsecond line\",\"Sysmon.evtx\",\"significant\",62,\"rule X (high): a \"\"b\"\"\",,",
+            "\"2026-11-03T09:14:31.660000Z\",\"WS\",\"evtx:sysmon:1\",1,\"live\",\"\",\"\",\"C:\\Windows\\powershell.exe\",\"WINWORD.EXE\",\"CORP\\ana\",\"\",7412,\"powershell -c \"\"a,b\"\"\nsecond line\",\"Sysmon.evtx\",\"significant\",62,\"rule X (high): a \"\"b\"\"\",,",
             "\"2026-11-03T09:15:00.000000Z\",\"WS\",\"prefetch\",0,\"live\",\"\",\"\",\"CMD.EXE\",\"\",\"\",\"\",0,\"N/A\",\"CMD.EXE-1.pf\",,,,,"
         );
         let p = write(&dir, "t.csv", &body);

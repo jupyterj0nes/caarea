@@ -142,7 +142,7 @@ Every part of the code was read against the formats it parses and against eviden
 - The command history of vim on a host in English; the stamps of a tcsh history, which came out as commands.
 
 **Rows that said the wrong thing.**
-- `ExecStart=/usr/bin/env X=1 /tmp/evil --c2=1.2.3.4` was cut at the second `=`.
+- `ExecStart=/usr/bin/env X=1 /tmp/evil --c2=203.0.113.4` was cut at the second `=`.
 - The `COMMAND=` of sudo in the journal was cut at the first ` ; ` or `]` of the command itself.
 - A sudo that was **refused** (not in sudoers, command not allowed, wrong password) looked like one that ran: it now starts `[sudo refused: <why>]`.
 - A scheduled task with several actions kept only the last: the row is named after the first and its command line carries all of them.

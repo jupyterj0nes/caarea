@@ -156,7 +156,7 @@ mod tests {
             writeln!(f, "  PID USER                      STARTED COMMAND").unwrap();
             writeln!(f, "    1 root     Sat Sep 26 00:08:30 2026 /sbin/init").unwrap();
             writeln!(f, " 1058 root     Sat Sep 26 00:08:30 2026 /sbin/udevd -d").unwrap();
-            writeln!(f, "10615 anita    Sat Sep 26 00:14:52 2026 /bin/sh ./uac full /tmp/out").unwrap();
+            writeln!(f, "10615 alice    Sat Sep 26 00:14:52 2026 /bin/sh ./uac full /tmp/out").unwrap();
         }
 
         let events = parse_ps_lstart_file(&temp_file, "TESTHOST", &HostTimezone::utc());
@@ -170,6 +170,6 @@ mod tests {
 
         assert_eq!(events[2].pid, 10615);
         assert_eq!(events[2].processname, "/bin/sh");
-        assert_eq!(events[2].subject_username, "anita");
+        assert_eq!(events[2].subject_username, "alice");
     }
 }
