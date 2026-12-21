@@ -221,11 +221,11 @@ pub fn add(exe: &Path, folder: &str, new_name: Option<&str>, timelines: &[PathBu
 /// with no window of caarea. `folder` is a case of agentc00pr or a folder where one is made
 /// (named `name`, or as the folder). What was done comes back in words.
 pub fn take(folder: &str, name: Option<&str>, timelines: &[PathBuf]) -> Result<String, String> {
-    let exe = find_exe().ok_or("❌ Error: agentc00pr was not found next to caarea nor on the PATH (AGENTC00PR_EXE names it otherwise)")?;
+    let exe = find_exe().ok_or("agentc00pr was not found next to caarea nor on the PATH (AGENTC00PR_EXE names it otherwise)")?;
     let mut whole = Vec::new();
     for t in timelines {
         if !t.is_file() {
-            return Err(format!("❌ Error: {}: no such timeline", t.display()));
+            return Err(format!("{}: no such timeline", t.display()));
         }
         whole.push(std::fs::canonicalize(t).unwrap_or_else(|_| t.clone()));
     }
@@ -237,13 +237,13 @@ pub fn take(folder: &str, name: Option<&str>, timelines: &[PathBuf]) -> Result<S
         None
     } else {
         let given = name.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
-        Some(given.or_else(|| folder_abs.file_name().map(|n| n.to_string_lossy().to_string())).ok_or_else(|| format!("❌ Error: {folder}: a new case needs a name (--agentc00pr-name)"))?)
+        Some(given.or_else(|| folder_abs.file_name().map(|n| n.to_string_lossy().to_string())).ok_or_else(|| format!("{folder}: a new case needs a name (--agentc00pr-name)"))?)
     };
     let missing: Vec<PathBuf> = whole.iter().filter(|t| !in_case(&folder, t)).cloned().collect();
     if !missing.is_empty() || new_name.is_some() {
-        add(&exe, &folder, new_name.as_deref(), &missing).map_err(|e| format!("❌ Error: agentc00pr did not take it: {e}"))?;
+        add(&exe, &folder, new_name.as_deref(), &missing).map_err(|e| format!("agentc00pr did not take it: {e}"))?;
     }
-    open(&exe, &folder, &[]).map_err(|e| format!("❌ Error: {e}"))?;
+    open(&exe, &folder, &[])?;
     Ok(match (&new_name, missing.len()) {
         (Some(n), added) => format!("agentc00pr: case \"{n}\" made in {folder} with {added} timeline(s); its window opens on it"),
         (None, 0) => format!("agentc00pr: the case in {folder} already has the timeline(s); its window opens on it"),

@@ -365,6 +365,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         #[cfg(feature = "ui")]
         {
             let timelines: Vec<std::path::PathBuf> = matches.get_many::<String>("ui_timeline").map(|v| v.map(std::path::PathBuf::from).collect()).unwrap_or_default();
+            if let Some(none) = timelines.iter().find(|t| !t.is_file()) {
+                return Err(cli::refused(cli::E_ARG_PLACE, format!("--ui-timeline {}: no such timeline", none.display())).into());
+            }
             let said = ui::agentlink::take(folder, matches.get_one::<String>("agentc00pr_name").map(|s| s.as_str()), &timelines)?;
             println!("{said}");
             return Ok(());
@@ -372,7 +375,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         #[cfg(not(feature = "ui"))]
         {
             let _ = folder;
-            return Err("❌ Error: this build of caarea has no window, and --to-agentc00pr is part of it".into());
+            return Err("this build of caarea has no window, and --to-agentc00pr is part of it".into());
         }
     }
     // What is kept of a timeline, with no evidence read: where, what, and one part of it out.

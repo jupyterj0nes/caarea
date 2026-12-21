@@ -382,10 +382,98 @@ fn a_timeline_is_taken_to_agentc00pr_from_the_command_line() {
     assert!(ok && said.contains("already has"), "{said}");
     assert_eq!(wait(3).lines().count(), 3, "only the window is asked for");
     // what cannot be done is said
-    let (ok, said) = run(&["--to-agentc00pr", folder.to_str().unwrap(), "--ui-timeline", d.join("none.csv").to_str().unwrap()]);
-    assert!(!ok && said.contains("no such timeline"), "{said}");
+    let before = wait(3);
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea")).env("AGENTC00PR_EXE", &fake).args(["--to-agentc00pr", folder.to_str().unwrap(), "--ui-timeline", d.join("none.csv").to_str().unwrap()]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.code() == Some(2) && said.contains("[E-ARG-07]") && said.contains("no such timeline") && !said.contains("Error: ❌"), "a timeline that is not there is an option that cannot be honoured: {said}");
+    assert_eq!(wait(3), before, "and agentc00pr is not asked anything");
     let (ok, said) = run(&["--ui-timeline", csv.to_str().unwrap()]);
     assert!(!ok && said.contains("--ui-timeline"), "{said}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `--to-agentc00pr` against agentc00pr itself, built in the folder next to this one: the
+/// case is made with the timeline in it, a second run adds nothing, a second timeline is
+/// added, and the window it opens holds the rows. agentc00pr's settings and cache go to a
+/// temporary folder, and its window is drawn to a picture (`--renderer picture --shot`):
+/// no window is opened and the settings of the person who runs this are not touched.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs agentc00pr built at ../agentc00pr/target/debug/agentc00pr"]
+fn a_timeline_is_taken_to_the_real_agentc00pr() {
+    use std::os::unix::fs::PermissionsExt;
+    let real = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("agentc00pr").join("target").join("debug").join("agentc00pr");
+    assert!(real.is_file(), "{} is not there: build agentc00pr first", real.display());
+    let d = std::env::temp_dir().join(format!("caarea_realagent_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    for sub in ["ev", "cfg", "cache"] {
+        std::fs::create_dir_all(d.join(sub)).unwrap();
+    }
+    // agentc00pr as it is, but for the call that opens its window: that one draws a picture
+    let (calls, shot) = (d.join("calls.txt"), d.join("window.png"));
+    let wrapper = d.join("agentc00pr");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\necho \"$@\" >> '{calls}'\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--panel\" ]; then\n    exec '{real}' \"$@\" --renderer picture --shot '{shot}' --shot-after 1\n  fi\ndone\nexec '{real}' \"$@\"\n", calls = calls.display(), real = real.display(), shot = shot.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let caarea = |args: &[&str]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea")).env("AGENTC00PR_EXE", &wrapper).env("AGENTC00PR_CONFIG_DIR", d.join("cfg")).env("AGENTC00PR_CACHE_DIR", d.join("cache")).env_remove("AGENTC00PR_CASE").args(args).output().unwrap();
+        (o.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+    // a timeline of one process start, written by caarea itself
+    std::fs::write(d.join("ev").join("audit.log"), "type=SYSCALL msg=audit(1762160400.100:1): arch=c000003e syscall=59 success=yes exit=0 a0=1 a1=0 a2=0 a3=a items=2 ppid=1 pid=100 auid=1000 uid=1000 gid=1000 euid=1000 suid=1000 fsuid=1000 egid=1000 sgid=1000 fsgid=1000 tty=pts0 ses=3 comm=\"bash\" exe=\"/bin/bash\" key=\"exec\"\ntype=EXECVE msg=audit(1762160400.100:1): argc=1 a0=\"/bin/bash\"\n").unwrap();
+    let (csv, second) = (d.join("WS01.csv"), d.join("SRV01.csv"));
+    let (exit, said) = caarea(&["-d", d.join("ev").to_str().unwrap(), "-o", csv.to_str().unwrap(), "-m", "linux", "--silent"]);
+    assert_eq!(exit, 0, "{said}");
+    std::fs::copy(&csv, &second).unwrap();
+    let case = d.join("case");
+    let picture = |after: usize| {
+        // the window call returns at once: its picture is there when agentc00pr has drawn it
+        for _ in 0..600 {
+            if shot.is_file() && std::fs::read_to_string(&calls).map(|c| c.lines().filter(|l| l.contains("--panel")).count() >= after).unwrap_or(false) {
+                return std::fs::metadata(&shot).unwrap().len();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("agentc00pr drew no picture of its window: {}", std::fs::read_to_string(&calls).unwrap_or_default());
+    };
+    let evidence = || -> Vec<(String, String)> {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(case.join("case.json")).unwrap()).unwrap();
+        v["evidence"].as_array().unwrap().iter().map(|e| (e["original_path"].as_str().unwrap_or("").rsplit('/').next().unwrap().to_string(), e["csv_tool"].as_str().unwrap_or("").to_string())).collect()
+    };
+    // a folder that is no case: made, named, with the timeline known as caarea's
+    let (exit, said) = caarea(&["--to-agentc00pr", case.to_str().unwrap(), "--agentc00pr-name", "acme", "--ui-timeline", csv.to_str().unwrap()]);
+    assert!(exit == 0 && said.contains("case \"acme\" made") && said.contains("1 timeline(s)"), "{exit} {said}");
+    assert_eq!(evidence(), [("WS01.csv".to_string(), "caarea".to_string())]);
+    assert!(picture(1) > 10_000, "the window was drawn");
+    std::fs::remove_file(&shot).unwrap();
+    // the same again: nothing added
+    let (exit, said) = caarea(&["--to-agentc00pr", case.to_str().unwrap(), "--ui-timeline", csv.to_str().unwrap()]);
+    assert!(exit == 0 && said.contains("already has"), "{exit} {said}");
+    picture(2);
+    std::fs::remove_file(&shot).unwrap();
+    // a second timeline: that one alone is added
+    // (while the window of the run before is closing, agentc00pr refuses to write the case
+    // under it, and caarea says so: waited for, as a person would)
+    let mut tries = 0;
+    let (exit, said) = loop {
+        let (exit, said) = caarea(&["--to-agentc00pr", case.to_str().unwrap(), "--ui-timeline", csv.to_str().unwrap(), "--ui-timeline", second.to_str().unwrap()]);
+        tries += 1;
+        if !(exit == 1 && said.contains("open in a window of agentc00pr")) || tries == 100 {
+            break (exit, said);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    assert!(exit == 0 && said.contains("1 timeline(s) added"), "{exit} {said}");
+    assert_eq!(evidence().iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["WS01.csv", "SRV01.csv"]);
+    picture(3);
+    let asked = std::fs::read_to_string(&calls).unwrap();
+    let adds: Vec<&str> = asked.lines().filter(|l| l.contains("--add")).collect();
+    assert!(adds[0].contains("--new-case acme") && adds[0].contains("WS01.csv"), "{asked}");
+    assert!(adds.len() >= 2 && adds[1..].iter().all(|l| l.contains("SRV01.csv") && !l.contains("WS01.csv") && !l.contains("--new-case")), "the timeline the case has is not added again: {asked}");
+    assert!(d.join("cfg").join("config.toml").is_file(), "agentc00pr kept its settings in the folder given");
     let _ = std::fs::remove_dir_all(&d);
 }
 

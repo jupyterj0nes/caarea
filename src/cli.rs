@@ -401,7 +401,7 @@ pub fn build_cli() -> Command {
                 .requires("ui_timeline")
                 .conflicts_with("ui")
                 .help_heading("Window")
-                .help("Take the timelines given with --ui-timeline to agentc00pr and open its window on them, as \"agentc00pr\" in the window does, with no window of caarea: FOLDER is the folder of a case of agentc00pr (a timeline it does not have yet is added to it) or a folder that is not a case yet (the case is made there, see --agentc00pr-name). agentc00pr is the one AGENTC00PR_EXE names, the one next to caarea, or the one on the PATH. No evidence is read. Exit code 1, with the reason, when agentc00pr is not found or does not take a timeline"),
+                .help("Take the timelines given with --ui-timeline to agentc00pr and open its window on them, as \"agentc00pr\" in the window does, with no window of caarea: FOLDER is the folder of a case of agentc00pr (a timeline it does not have yet is added to it) or a folder that is not a case yet (the case is made there, see --agentc00pr-name). agentc00pr is the one AGENTC00PR_EXE names, the one next to caarea, or the one on the PATH. No evidence is read. A timeline that is not there is refused before agentc00pr is asked anything (E-ARG-07, exit code 2). Exit code 1, with the reason, when agentc00pr is not found or does not take a timeline (a case open in a window of agentc00pr is saved by that window: add the timeline from there, or close it)"),
         )
         .arg(
             Arg::new("agentc00pr_name")
