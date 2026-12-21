@@ -150,6 +150,8 @@ pub fn run(events: &[Event], tree: &ProcessTree) -> Vec<Finding> {
     // Boot markers per host, to count core process instances per boot.
     let mut core_starts: std::collections::HashMap<(String, String), Vec<usize>> = std::collections::HashMap::new();
     let mut boots: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    // the wininit.exe the last marker of a host was taken from: its PID
+    let mut marked_by: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
 
     for (i, e) in events.iter().enumerate() {
         if !is_process_start(&e.artifact) {
@@ -165,7 +167,14 @@ pub fn run(events: &[Event], tree: &ProcessTree) -> Vec<Finding> {
         if win {
             let host = super::tree::host_key(e);
             if child == "wininit.exe" {
-                boots.entry(host.clone()).or_default().push(e.timestamp.clone());
+                // one start is written by Security (4688) and by Sysmon (1), moments apart:
+                // the second row of the same PID is the same wininit, not another boot
+                let marks = boots.entry(host.clone()).or_default();
+                let same = e.pid != 0 && marked_by.get(&host) == Some(&e.pid) && marks.last().is_some_and(|m| seconds_between(m, &e.timestamp) < super::tree::BOOT_GRACE_SECONDS);
+                if !same {
+                    marks.push(e.timestamp.clone());
+                    marked_by.insert(host.clone(), e.pid);
+                }
             }
             if matches!(child.as_str(), "lsass.exe" | "services.exe" | "wininit.exe" | "lsaiso.exe") {
                 core_starts.entry((host, child.clone())).or_default().push(i);
@@ -352,15 +361,26 @@ pub fn run(events: &[Event], tree: &ProcessTree) -> Vec<Finding> {
             per_boot.entry(boot).or_default().push(i);
         }
         for (_, rows) in per_boot {
-            if rows.len() < 2 {
+            // a process is a PID: the rows of one PID in one boot are one start seen by more
+            // than one log (Security 4688 and Sysmon 1), not two processes. A row with no
+            // PID cannot be told from the others and counts as none.
+            let mut pids: Vec<u32> = Vec::new();
+            for &i in &rows {
+                if events[i].pid != 0 && !pids.contains(&events[i].pid) {
+                    pids.push(events[i].pid);
+                }
+            }
+            if pids.len() < 2 {
                 continue;
             }
-            for &i in rows.iter().skip(1) {
+            let first = rows.iter().copied().find(|&i| events[i].pid == pids[0]).unwrap_or(rows[0]);
+            for &i in rows.iter().filter(|&&i| events[i].pid != 0 && events[i].pid != pids[0]) {
+                let nth = pids.iter().position(|p| *p == events[i].pid).unwrap_or(0) + 1;
                 out.push(finding_related(
                     events, tree, i, "GEN-DUPLICATE-CORE", 75, "T1036.005",
                     format!("second {} in the same boot", name),
-                    format!("Windows runs exactly one {} per boot; this is instance {} since the last wininit.exe start on {}. A look-alike binary or a renamed tool is running under that name.", name, rows.iter().position(|r| *r == i).unwrap_or(0) + 1, events[i].computer),
-                    format!("first instance {}", events[rows[0]].timestamp),
+                    format!("Windows runs exactly one {} per boot; this is process {} (PID {}) since the last wininit.exe start on {}, after PID {}. A look-alike binary or a renamed tool is running under that name.", name, nth, events[i].pid, events[i].computer, pids[0]),
+                    format!("first instance {}", events[first].timestamp),
                 ));
             }
         }
@@ -517,6 +537,41 @@ mod tests {
         let r = rules(&events);
         assert!(r.contains(&"GEN-PARENT-GONE"), "{:?}", r);
         assert!(r.contains(&"GEN-DUPLICATE-CORE"), "{:?}", r);
+    }
+
+    /// One process start is written by Security (4688) and by Sysmon (1), a few
+    /// milliseconds apart: two rows, one process, one PID. Only a core process with another
+    /// PID in the same boot is a second one.
+    #[test]
+    fn a_start_seen_by_security_and_by_sysmon_is_one_core_process() {
+        let sysmon = |ts: &str, pid: u32, ppid: u32, name: &str, parent: &str| {
+            let mut e = win(ts, pid, ppid, name, parent, "NT AUTHORITY\\SYSTEM");
+            e.artifact = "evtx:sysmon:1".to_string();
+            e.event_id = 1;
+            e
+        };
+        let (smss, wininit, lsass, services) = (r"C:\Windows\System32\smss.exe", r"C:\Windows\System32\wininit.exe", r"C:\Windows\System32\lsass.exe", r"C:\Windows\System32\services.exe");
+        let boot = |day: u32, wininit_pid: u32| {
+            vec![
+                win(&format!("2026-01-{day:02}T00:00:00.000000Z"), wininit_pid, 300, wininit, smss, "SYSTEM"),
+                sysmon(&format!("2026-01-{day:02}T00:00:00.004000Z"), wininit_pid, 300, wininit, smss),
+                win(&format!("2026-01-{day:02}T00:00:01.000000Z"), 600, wininit_pid, services, wininit, "SYSTEM"),
+                sysmon(&format!("2026-01-{day:02}T00:00:01.000000Z"), 600, wininit_pid, services, wininit),
+                sysmon(&format!("2026-01-{day:02}T00:00:01.100000Z"), 610, wininit_pid, lsass, wininit),
+                win(&format!("2026-01-{day:02}T00:00:01.103000Z"), 610, wininit_pid, lsass, wininit, "SYSTEM"),
+            ]
+        };
+        // two boots, the second with the same PIDs as the first, as a machine often has
+        let mut events = boot(1, 500);
+        events.extend(boot(2, 500));
+        assert_eq!(rules(&events), Vec::<&str>::new(), "the twin of a start is not a second process");
+        // a second lsass in the second boot, itself seen by both logs: each of its rows, and no other
+        events.push(win("2026-01-02T00:05:00.000000Z", 999, 500, r"C:\Users\Public\lsass.exe", wininit, "SYSTEM"));
+        events.push(sysmon("2026-01-02T00:05:00.002000Z", 999, 500, r"C:\Users\Public\lsass.exe", wininit));
+        let tree = ProcessTree::build(&events);
+        let found: Vec<(&str, usize, String)> = run(&events, &tree).into_iter().filter(|f| f.rule_id == "GEN-DUPLICATE-CORE").map(|f| (f.rule_id, f.row, f.explanation)).collect();
+        assert_eq!(found.iter().map(|f| f.1).collect::<Vec<_>>(), [12, 13], "{found:?}");
+        assert!(found.iter().all(|f| f.2.contains("this is process 2 ") && f.2.contains("PID 999") && f.2.contains("PID 610")), "{found:?}");
     }
 
     #[test]

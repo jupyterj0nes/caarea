@@ -58,7 +58,7 @@ The rules only state what a documented source states. The expected-parent and al
 | `GEN-SVCHOST-SHELL` | A service host launched `cmd`, `powershell`, `mshta`, `wscript`, `cscript`, `certutil` or `bitsadmin`. Scheduled tasks do this legitimately, so it is a pointer, not a verdict | 35 |
 | `GEN-EXPLORER-SYSTEM` | A child of `explorer.exe` was created by a SYSTEM or service token | 65 |
 | `GEN-PARENT-GONE` | The creator PID belongs to a process that had already exited: PID reuse the logs do not cover, or a spoofed parent | 55 |
-| `GEN-DUPLICATE-CORE` | A second `lsass`, `services`, `wininit` or `LsaIso` started in the same boot | 75 |
+| `GEN-DUPLICATE-CORE` | A second `lsass`, `services`, `wininit` or `LsaIso` started in the same boot: another PID. The rows Security 4688 and Sysmon 1 write for one start have one PID and are one process | 75 |
 | `GEN-CRON-SCRATCH` | cron ran a binary from `/tmp`, `/dev/shm`, `/var/tmp` | 75 |
 | `NAM-SYSTEM-PATH` | A binary with the name of a system process (`svchost`, `lsass`, `csrss`, `explorer`, `rundll32`, some 150 more; on Linux `sshd`, `cron`, `bash`, `ps`, `ss`, the daemons and coreutils a rootkit replaces) ran or was written outside the folder it belongs to. `/usr/local` and `/opt` copies score 60 | 60 to 90 |
 | `NAM-FAKE-KERNEL` | A process named like a kernel thread (`[kworker/0:1]`, `kthreadd`, `ksoftirqd`) came from an `execve` or has a path: kernel threads do neither | 95 |
