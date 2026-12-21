@@ -86,7 +86,7 @@ None of this changes the output: files are listed and sorted first, parsed in th
 
 ## What comes back
 
-The CSV is written at the end of the run, in one piece; an existing file is not touched unless `--overwrite` is given. The same holds for the findings and for the process table. An option that cannot do what it says stops the run with its name: a `--start-time`, `--end-time` or `--toi-window` that cannot be read, `--toi` given with `--start-time` or `--end-time`, `--hunt-output` without `--hunt`. `--hunt-from` and `--hunt-to` give the hunt a span of its own: it reports only what happened between them (from when the attacker could have been in), while every row stays in the timeline and what ran before still builds the process tree. `--hunt` writes its verdict into the tail of each row it judges and keeps the detailed findings with the timeline (part `hunt` of the one file, below); `--hunt-output` also writes them as a CSV. The console prints what was found per source and, with `--hunt`, how many rows were judged, which rules fired and the rows that deserve reading first with the reason in words; `-s` keeps only errors. Nothing is ever written into the evidence: archives and images are unpacked to a per-run temporary folder that is removed afterwards, or kept where `--stage-dir` says.
+The CSV is written at the end of the run, in one piece; an existing file is not touched unless `--overwrite` is given. The same holds for the findings and for the process table. An option that cannot be honoured stops the command before anything is read or written, with a numbered error and exit code 2: a `--start-time`, `--end-time` or `--toi-window` that cannot be read, `--toi-window` without `--toi`, `--toi` given with `--start-time` or `--end-time`, `--hunt-output` without `--hunt`, and every other case of "Exit codes and options refused" below. No value is replaced by a default in silence. `--hunt-from` and `--hunt-to` give the hunt a span of its own: it reports only what happened between them (from when the attacker could have been in), while every row stays in the timeline and what ran before still builds the process tree. `--hunt` writes its verdict into the tail of each row it judges and keeps the detailed findings with the timeline (part `hunt` of the one file, below); `--hunt-output` also writes them as a CSV. The console prints what was found per source and, with `--hunt`, how many rows were judged, which rules fired and the rows that deserve reading first with the reason in words; `-s` keeps only errors. Nothing is ever written into the evidence: archives and images are unpacked to a per-run temporary folder that is removed afterwards, or kept where `--stage-dir` says.
 
 ## What is kept of a timeline: one file
 
@@ -170,6 +170,29 @@ Two things are still decided for the whole object and not by part, on purpose: a
 
 A window opened for a picture (`--ui-shot`, with any `--ui-renderer`) looks and does not write: no state file is made or changed, the case is not saved, and how the window was left is not kept. The picture of a timeline can be taken from a read-only folder, and taking it twice leaves the same files. A run the picture starts (`--ui-fire`) is another process and writes its timeline and its tables as any run does.
 
+## Exit codes and options refused
+
+| Exit code | |
+| :--- | :--- |
+| `0` | Done: the timeline is written, the question answered, the window closed. `--help` and `--version` too. |
+| `1` | The work failed: evidence that could not be read, a file that could not be written, a state file that does not read (`E-STATE-..`), a window that could not open (`E-DRAW-..`). |
+| `2` | An option could not be honoured. Nothing was read and nothing was written. |
+
+With exit code 2 the standard error holds one line, `Error: [E-ARG-NN] ...`, and the standard output nothing (with `--progress-json`, one `error` line). Every option is checked before the evidence is opened, so a typing mistake costs no run: `--hunt-from` is read at the start, not after the hours an image takes.
+
+| Code | What was wrong | Examples |
+| :--- | :--- | :--- |
+| `E-ARG-01` | The command line could not be read: an option that is none, a value missing or not among those the option takes, two options that exclude each other, an option without the one it needs. The message is the parser's, with the usage. | `--bogus`, `-m cloud`, `--threads many`, `--priority high`, `--hunt-from` without `--hunt`, `--ui-view` without `--ui` |
+| `E-ARG-02` | A moment that is no date or date and time, or a start that is after its end (nothing would be between them). | `--start-time yesterday`, `--toi noon`, `--start-time 2026-11-05 --end-time 2026-11-01`, the same with `--hunt-from` / `--hunt-to` |
+| `E-ARG-03` | `--toi-window` that is not a number of hours from 0 on, or given without `--toi` (it would keep every row). | `-w abc`, `-w NaN`, `-w=-2`, `--toi-window 6` alone |
+| `E-ARG-04` | An option that would have no effect. `--state`, `--ui` and `--to-agentc00pr` read no evidence themselves, so an option of a run given with one of them is refused, and so is an option of theirs given to a run. | `--hunt-output` without `--hunt`, `--toi` with `--start-time`, `--state X.csv --hunt`, `--state X.csv --overwrite` (without `--state-output`), `--ui -o out.csv`, `--to-agentc00pr DIR --ui-timeline X.csv --carve`, `--ui-timeline X.csv` alone, `--state-part procs` without `--state` |
+| `E-ARG-05` | `--tz` that is no IANA name, `UTC` or `±HH:MM`. | `--tz Mars/Olympus` |
+| `E-ARG-06` | A value outside what the option takes. | `--threads 0`, `RAYON_NUM_THREADS=many`, `--ui-shot-scale 0`, `--ui-shot-after=-1`, `--ui-shot-size big`, a `--ui-event`, a line of `--ui-events-file` or a `--ui-filter` that cannot be read |
+| `E-ARG-07` | The evidence or the place of an output: no `-d` and no `-f`, no `-o`, a folder or file that is not there, an output in a folder that is not there, two outputs that name one file. | `-o out.csv --process-tree-output out.csv` |
+| `E-ARG-08` | A file to write is already there and `--overwrite` was not given (`-o`, `--process-tree-output`, `--hunt-output`). | |
+
+What the window is asked to show and does not find in the timeline (`--ui-host`, `--ui-row`, `--ui-session`, `--ui-rule`) is not an error of the command line: the window opens and says it on its status line.
+
 ## Codes
 
 Every failure of the above, and of the drawing of the window, carries a code at the start of its line.
@@ -188,6 +211,6 @@ Every failure of the above, and of the drawing of the window, carries a code at 
 | `W-STATE-11` | A part of what is kept holds a value this caarea does not read (another type, a word a later caarea added). That part alone is left aside, the rest is read, and every writing puts it back as found. | Open the timeline with the caarea that wrote it, or correct the value in the file. |
 | `W-STATE-16` | A process table or the findings are needed and none is kept that fits the timeline. They cannot be worked out from the CSV (no creator PID, no process GUID, no logon session in its columns): the window guesses the tree from names. | Run the command the message gives: caarea again on the evidence, writing this timeline, with `--process-tree` / `--hunt` (the verdicts and notes typed into the timeline are not in the new one). Or `Fire` in the window, which keeps them. |
 | `W-DRAW-01` | OpenGL could not open the window. The same command was started again drawn by the CPU (`CAAREA_UI_RENDERER=software`), and this one ends with its exit code. | Nothing; `--ui-renderer software` asks for it from the start. |
-| `E-DRAW-02` | The window could not be opened or ended with an error: OpenGL asked for by name and failed, the CPU window failed, a renderer name that is none, `--ui-shot-size` that is no size. | Leave `--ui-renderer` out, or use `software` or `picture`. |
+| `E-DRAW-02` | The window could not be opened or ended with an error: OpenGL asked for by name and failed, the CPU window failed, a renderer name that is none. | Leave `--ui-renderer` out, or use `software` or `picture`. |
 | `W-DRAW-03` | 24 frames in a row came more than 80 ms apart while things moved. Motion was turned off; said once. | The `Motion` box turns it on again; `--ui-motion` keeps it on. |
 | `E-LOAD-01` | The timeline would take more memory than is free (about twice its size). It is not read. | Close other programs, open a shorter timeline, or `CAAREA_UI_MEMORY_CHECK=off`. |

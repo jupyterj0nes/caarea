@@ -40,6 +40,7 @@ fn main() {
     if let Err(e) = run() {
         caarea::progress::emit("error", serde_json::json!({"message": e.to_string()}));
         eprintln!("Error: {}", e);
-        std::process::exit(1);
+        // an option that could not be honoured: 2, as a command line that could not be read
+        std::process::exit(if e.downcast_ref::<caarea::cli::ArgError>().is_some() { 2 } else { 1 });
     }
 }

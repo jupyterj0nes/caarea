@@ -1,6 +1,6 @@
 pub mod carve;
 pub mod casefile;
-mod cli;
+pub mod cli;
 pub mod hunt;
 pub mod ingest;
 pub mod parsers;
@@ -209,26 +209,38 @@ fn resolve_time_window(
     start_time: Option<&str>,
     end_time: Option<&str>,
 ) -> Result<(Option<String>, Option<String>), String> {
+    use cli::{E_ARG_NO_EFFECT, E_ARG_TIME, E_ARG_WINDOW};
     if toi.is_some() && (start_time.is_some() || end_time.is_some()) {
-        return Err("❌ Error: --toi cannot be given with --start-time or --end-time: one says a moment and a width, the others the two ends".to_string());
+        return Err(format!("[{}] --toi cannot be given with --start-time or --end-time: one says a moment and a width, the others the two ends", E_ARG_NO_EFFECT));
     }
-    for (name, value, is_end) in [("--start-time", start_time, false), ("--end-time", end_time, true)] {
-        if let Some(v) = value {
-            if utils::parse_toi_bound(v, is_end).is_none() {
-                return Err(format!("❌ Error: cannot parse {} value '{}' (a date such as 2026-11-03, or a date and time such as 2026-11-03T09:30:00Z)", name, v));
-            }
-        }
-    }
+    ends_in_order("--start-time", start_time, "--end-time", end_time)?;
     if let Some(center) = toi {
         let center_dt = utils::parse_flexible_time(center)
-            .ok_or_else(|| format!("❌ Error: cannot parse --toi value '{}'", center))?;
+            .ok_or_else(|| format!("[{}] cannot parse --toi value '{}' (a date and time such as 2026-11-03T09:30:00Z)", E_ARG_TIME, center))?;
         if !toi_window_hours.is_finite() || toi_window_hours < 0.0 {
-            return Err("❌ Error: --toi-window must be a non-negative number of hours".to_string());
+            return Err(format!("[{}] --toi-window must be a number of hours from 0 on (6, 0.5)", E_ARG_WINDOW));
         }
         let half = chrono::Duration::seconds((toi_window_hours * 3600.0) as i64);
         return Ok((Some(utils::iso_utc(&(center_dt - half))), Some(utils::iso_utc(&(center_dt + half)))));
     }
     Ok((start_time.map(|s| s.to_string()), end_time.map(|s| s.to_string())))
+}
+
+/// The two ends of a span as they were given: each must read as a date or a date and time,
+/// and the first must not be after the second (nothing would be between them).
+fn ends_in_order(from_name: &str, from: Option<&str>, to_name: &str, to: Option<&str>) -> Result<(), String> {
+    let mut read: [Option<String>; 2] = [None, None];
+    for (n, (name, value, is_end)) in [(from_name, from, false), (to_name, to, true)].into_iter().enumerate() {
+        if let Some(v) = value {
+            read[n] = Some(utils::parse_toi_bound(v, is_end).ok_or_else(|| format!("[{}] cannot parse {} value '{}' (a date such as 2026-11-03, or a date and time such as 2026-11-03T09:30:00Z)", cli::E_ARG_TIME, name, v))?);
+        }
+    }
+    if let [Some(a), Some(b)] = &read {
+        if a > b {
+            return Err(format!("[{}] {} ({}) is after {} ({}): nothing is between them", cli::E_ARG_TIME, from_name, a, to_name, b));
+        }
+    }
+    Ok(())
 }
 
 /// Where a file given with `-f` goes: to the family that reads it, or nowhere, with the
@@ -334,7 +346,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         std::process::exit(code);
     }
     // Build CLI and parse arguments
-    let matches = cli::build_cli().get_matches();
+    let matches = match cli::build_cli().try_get_matches() {
+        Ok(m) => m,
+        Err(e) => {
+            // --help and --version are answers, not errors: printed, exit code 0
+            if !e.use_stderr() {
+                e.exit();
+            }
+            let said = e.render().to_string();
+            return Err(cli::refused(cli::E_ARG_SYNTAX, said.trim_start_matches("error: ").trim_end()).into());
+        }
+    };
+    // an option that has nothing to act on in this way of running is refused, not dropped
+    cli::out_of_place(&matches)?;
 
     // To agentc00pr with no window of caarea: timelines written before, and its window on them.
     if let Some(folder) = matches.get_one::<String>("to_agentc00pr") {
@@ -357,8 +381,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             // (hidden: the tests of the file routine, several processes at once)
             let parts: Vec<&str> = add.splitn(3, ':').collect();
             let (tool, key, times) = match parts.as_slice() {
-                [tool, key, times] => (*tool, *key, times.parse::<u64>().map_err(|_| format!("--state-add '{}': TIMES is not a number", add))?),
-                _ => return Err(format!("--state-add '{}' is not TOOL:KEY:TIMES", add).into()),
+                [tool, key, times] => (*tool, *key, times.parse::<u64>().map_err(|_| cli::refused(cli::E_ARG_VALUE, format!("--state-add '{}': TIMES is not a number", add)))?),
+                _ => return Err(cli::refused(cli::E_ARG_VALUE, format!("--state-add '{}' is not TOOL:KEY:TIMES", add)).into()),
             };
             let mut busy = 0u64;
             for _ in 0..times {
@@ -375,21 +399,29 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         return state_command(Path::new(csv), matches.get_one::<String>("state_part").map(|s| s.as_str()), matches.get_one::<String>("state_output").map(|s| s.as_str()), matches.get_flag("overwrite"));
     }
-    if matches.get_many::<String>("ui_timeline").is_some() && !matches.get_flag("ui") {
-        return Err("❌ Error: --ui-timeline names a timeline for the window (--ui) or for agentc00pr (--to-agentc00pr): give one of the two".into());
-    }
     // The window: no evidence is read here, the timelines it opens were written before.
     if matches.get_flag("ui") {
         #[cfg(feature = "ui")]
         {
             let paths = |name: &str| -> Vec<std::path::PathBuf> { matches.get_many::<String>(name).map(|v| v.map(std::path::PathBuf::from).collect()).unwrap_or_default() };
-            let mut named: Vec<ui::agentlink::Named> = matches.get_many::<String>("ui_event").map(|v| v.filter_map(|e| ui::agentlink::Named::parse(e)).collect()).unwrap_or_default();
+            let mut named: Vec<ui::agentlink::Named> = Vec::new();
+            for e in matches.get_many::<String>("ui_event").into_iter().flatten() {
+                named.push(ui::agentlink::Named::parse(e).ok_or_else(|| cli::refused(cli::E_ARG_VALUE, format!("--ui-event '{}' names no row: TIME,USER,ORIGIN,HOST,ARTIFACT,COMMAND with at least one of them given", e)))?);
+            }
             if let Some(file) = matches.get_one::<String>("ui_events_file") {
-                named.extend(ui::agentlink::named_in_file(Path::new(file))?);
+                named.extend(ui::agentlink::named_in_file(Path::new(file)).map_err(|e| cli::refused(cli::E_ARG_VALUE, format!("--ui-events-file {}", e)))?);
             }
             let mut filters = Vec::new();
             for f in matches.get_many::<String>("ui_filter").into_iter().flatten() {
-                filters.push(ui::data::Clause::parse(f)?);
+                filters.push(ui::data::Clause::parse(f).map_err(|e| cli::refused(cli::E_ARG_VALUE, format!("--ui-filter '{}': {}", f, e)))?);
+            }
+            let shot_after = matches.get_one::<f64>("ui_shot_after").copied();
+            if shot_after.is_some_and(|s| !s.is_finite() || s < 0.0) {
+                return Err(cli::refused(cli::E_ARG_VALUE, "--ui-shot-after is a number of seconds from 0 on (0.3, 5)").into());
+            }
+            let shot_scale = matches.get_one::<f32>("ui_shot_scale").copied();
+            if shot_scale.is_some_and(|s| !(1.0..=3.0).contains(&s)) {
+                return Err(cli::refused(cli::E_ARG_VALUE, "--ui-shot-scale is the pixels for each point of the picture, a number from 1 to 3").into());
             }
             let mut evidence = paths("directories");
             evidence.extend(paths("files"));
@@ -414,14 +446,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 motion: matches.get_flag("ui_motion"),
                 on_cpu: false,
                 shot_size: match matches.get_one::<String>("ui_shot_size") {
-                    Some(text) => Some(ui::shot_size(text)?),
+                    Some(text) => Some(ui::shot_size(text).map_err(|e| cli::refused(cli::E_ARG_VALUE, e))?),
                     None => None,
                 },
                 sources: matches.get_flag("ui_sources"),
                 renderer: matches.get_one::<String>("ui_renderer").cloned(),
                 shot: matches.get_one::<String>("ui_shot").map(std::path::PathBuf::from),
-                shot_after: matches.get_one::<f64>("ui_shot_after").copied(),
-                shot_scale: matches.get_one::<f32>("ui_shot_scale").copied().unwrap_or(1.0),
+                shot_after,
+                shot_scale: shot_scale.unwrap_or(1.0),
             };
             return ui::run(start).map_err(|e| e.into());
         }
@@ -429,15 +461,80 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         return Err("this caarea was built without the window (--no-default-features); build it with `cargo build --release`".into());
     }
 
+    // Every option is checked before anything is read, written or said: one that cannot be
+    // honoured ends the command here (`cli::ArgError`, exit code 2).
+    let directories = matches.get_many::<String>("directories").map(|v| v.cloned().collect());
+    let files = matches.get_many::<String>("files").map(|v| v.cloned().collect());
+    let modules = matches.get_one::<String>("modules").map(|s| s.as_str()).unwrap_or("all");
+    let output = matches.get_one::<String>("output").ok_or_else(|| cli::refused(cli::E_ARG_PLACE, "-o/--output is required: the path of the timeline CSV to write"))?;
+    // The run as JSON lines: the console's words are left out, stdout carries the lines alone
+    // (an option refused is then one `error` line there, for the program that reads them).
+    let progress_json = matches.get_flag("progress_json");
+    if progress_json {
+        progress::enable();
+    }
+    let silent = matches.get_flag("silent") || progress_json;
+    let overwrite = matches.get_flag("overwrite");
+    let given = |id: &str| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+    let threads_asked = match matches.get_one::<usize>("threads").copied() {
+        Some(0) => return Err(cli::refused(cli::E_ARG_VALUE, "--threads 0: a number of threads from 1 on (1 runs serial). Leave the option out to let caarea decide from the machine").into()),
+        Some(n) => Some(n),
+        None => match std::env::var("RAYON_NUM_THREADS") {
+            Ok(text) if !text.trim().is_empty() => Some(text.trim().parse::<usize>().map_err(|_| cli::refused(cli::E_ARG_VALUE, format!("RAYON_NUM_THREADS holds '{}', which is not a number of threads. Unset it, or give --threads N", text)))?),
+            _ => None,
+        },
+    };
+    let toi = matches.get_one::<String>("toi").map(|s| s.as_str());
+    if given("toi_window") && toi.is_none() {
+        return Err(cli::refused(cli::E_ARG_WINDOW, "--toi-window is the width around --toi, and no --toi was given: it would keep every row. Add --toi TIMESTAMP, or leave --toi-window out").into());
+    }
+    let toi_window: f64 = match matches.get_one::<String>("toi_window") {
+        Some(s) => s.trim().parse().map_err(|_| cli::refused(cli::E_ARG_WINDOW, format!("cannot parse --toi-window value '{}' (a number of hours, such as 6 or 0.5)", s)))?,
+        None => 24.0,
+    };
+    let start_arg = matches.get_one::<String>("start_time").map(|s| s.as_str());
+    let end_arg = matches.get_one::<String>("end_time").map(|s| s.as_str());
+    let (start_time, end_time) = resolve_time_window(toi, toi_window, start_arg, end_arg).map_err(cli::ArgError)?;
+    let tz_override: Option<HostTimezone> = match matches.get_one::<String>("tz") {
+        Some(spec) => Some(HostTimezone::from_spec(spec).ok_or_else(|| cli::refused(cli::E_ARG_ZONE, format!("cannot parse --tz value '{}' (use an IANA name such as Europe/Madrid, UTC, or ±HH:MM)", spec)))?),
+        None => None,
+    };
+    let carve = matches.get_flag("carve");
+    let hunt = matches.get_flag("hunt");
+    // The findings and the process table are kept in the one file of the timeline; each is
+    // also written as a CSV of its own where an option names the file.
+    let hunt_csv = matches.get_one::<String>("hunt_output").cloned();
+    let procs_csv = matches.get_one::<String>("process_tree_output").cloned();
+    if !hunt && hunt_csv.is_some() {
+        return Err(cli::refused(cli::E_ARG_NO_EFFECT, "--hunt-output says where the findings go, and without --hunt there are none. Add --hunt.").into());
+    }
+    // the span of the hunt, read now and not after the evidence
+    let hunt_from = matches.get_one::<String>("hunt_from").map(|s| s.as_str());
+    let hunt_to = matches.get_one::<String>("hunt_to").map(|s| s.as_str());
+    ends_in_order("--hunt-from", hunt_from, "--hunt-to", hunt_to).map_err(cli::ArgError)?;
+    let process_tree = matches.get_flag("process_tree") || procs_csv.is_some();
+    cli::validate_input(&directories, &files, output, modules, true, true).map_err(cli::ArgError)?;
+    // an output is one file: two that name the same one would write over each other
+    let outputs = [("--output", Some(output)), ("--process-tree-output", procs_csv.as_ref()), ("--hunt-output", hunt_csv.as_ref())];
+    for (n, (name, path)) in outputs.iter().enumerate() {
+        let Some(path) = path else { continue };
+        if let Some((other, _)) = outputs[..n].iter().find(|(_, p)| p.is_some_and(|p| cli::normalize_path(p) == cli::normalize_path(path))) {
+            return Err(cli::refused(cli::E_ARG_PLACE, format!("{} names the same file as {} ('{}'): each output needs a file of its own", name, other, path)).into());
+        }
+    }
+    for (what, named) in [("Process table", &procs_csv), ("Hunt output", &hunt_csv)] {
+        if let Some(path) = named.as_deref().filter(|p| Path::new(p).exists() && !overwrite) {
+            return Err(cli::refused(cli::E_ARG_EXISTS, format!("{} file '{}' already exists. Use '--overwrite' to replace it.", what, path)).into());
+        }
+    }
+    // (the output last of the checks, and the folders said: nothing was printed until here)
+    cli::validate_input(&directories, &files, output, modules, silent || progress_json, overwrite).map_err(cli::ArgError)?;
+
     // The worker pool and the memory budget, decided from the machine unless --threads or
     // RAYON_NUM_THREADS says otherwise (`threads`). Nothing downstream depends on either: the
     // parsers collect in file order, wave after wave, and the timeline is sorted on a total
     // order, so the CSV is the same byte with 1 thread or 96 and whatever the memory.
-    let asked = matches
-        .get_one::<usize>("threads")
-        .copied()
-        .or_else(|| std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.trim().parse().ok()));
-    let decision = threads::decide(asked);
+    let decision = threads::decide(threads_asked);
     threads::install(&decision)?;
     // Normal priority by default: a low-priority run is starved for tens of seconds while the
     // antivirus scans the evidence or the CSV just written (measured 10 to 73 s against 1.5 to
@@ -446,46 +543,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         lower_process_priority();
     }
 
-    // Extract CLI arguments
-    let directories = matches.get_many::<String>("directories").map(|v| v.cloned().collect());
-    let files = matches.get_many::<String>("files").map(|v| v.cloned().collect());
-    let modules = matches.get_one::<String>("modules").map(|s| s.as_str()).unwrap_or("all");
-    let output = matches.get_one::<String>("output").ok_or("-o/--output is required")?;
-    // The run as JSON lines: the console's words are left out, stdout carries the lines alone.
-    let progress_json = matches.get_flag("progress_json");
-    if progress_json {
-        progress::enable();
-    }
     let run_started = std::time::Instant::now();
-    let silent = matches.get_flag("silent") || progress_json;
-    let overwrite = matches.get_flag("overwrite");
-    let toi = matches.get_one::<String>("toi").map(|s| s.as_str());
-    let toi_window: f64 = match matches.get_one::<String>("toi_window") {
-        Some(s) => s.trim().parse().map_err(|_| format!("❌ Error: cannot parse --toi-window value '{}' (a number of hours, such as 6 or 0.5)", s))?,
-        None => 24.0,
-    };
-    let start_arg = matches.get_one::<String>("start_time").map(|s| s.as_str());
-    let end_arg = matches.get_one::<String>("end_time").map(|s| s.as_str());
-    let tz_override: Option<HostTimezone> = match matches.get_one::<String>("tz") {
-        Some(spec) => Some(HostTimezone::from_spec(spec).ok_or_else(|| {
-            format!("❌ Error: cannot parse --tz value '{}' (use an IANA name such as Europe/Madrid, UTC, or ±HH:MM)", spec)
-        })?),
-        None => None,
-    };
 
     log_message(silent, &format!("CAAREA v{} - Execution Artifacts Timeliner", env!("CARGO_PKG_VERSION")));
     log_message(silent, "Extracting and analyzing execution artifacts for digital forensics and incident response (DFIR)");
     log_message(silent, &threads::banner(&decision));
-    progress::emit("start", serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "threads": rayon::current_num_threads(), "output": output, "carve": matches.get_flag("carve"), "hunt": matches.get_flag("hunt")}));
-
-    // Validate inputs
-    cli::validate_input(&directories, &files, output, modules, silent, overwrite)?;
+    progress::emit("start", serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "threads": rayon::current_num_threads(), "output": output, "carve": carve, "hunt": hunt}));
 
     if let Some(ref tz) = tz_override {
         log_message(silent, &format!("🕒 Linux host time zone forced by --tz: {}", tz.name));
     }
 
-    let (start_time, end_time) = resolve_time_window(toi, toi_window, start_arg, end_arg)?;
     if start_time.is_some() || end_time.is_some() {
         log_message(
             silent,
@@ -499,21 +567,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     // Prepare evidence targets (unpacking triage archives, ZIP, TAR.GZ, disk images if present)
     let stage_dir = matches.get_one::<String>("stage_dir").map(std::path::PathBuf::from);
-    let carve = matches.get_flag("carve");
-    let hunt = matches.get_flag("hunt");
-    // The findings and the process table are kept in the one file of the timeline; each is
-    // also written as a CSV of its own where an option names the file.
-    let hunt_csv = matches.get_one::<String>("hunt_output").cloned();
-    let procs_csv = matches.get_one::<String>("process_tree_output").cloned();
-    if !hunt && hunt_csv.is_some() {
-        return Err("❌ Error: --hunt-output says where the findings go, and without --hunt there are none. Add --hunt.".into());
-    }
-    let process_tree = matches.get_flag("process_tree") || procs_csv.is_some();
-    for (what, named) in [("Process table", &procs_csv), ("Hunt output", &hunt_csv)] {
-        if let Some(path) = named.as_deref().filter(|p| Path::new(p).exists() && !overwrite) {
-            return Err(format!("❌ Error: {} file '{}' already exists. Use '--overwrite' to replace it.", what, path).into());
-        }
-    }
     // said on every run: the switch is of the process, and the window runs several
     ingest::follow_links_outside(matches.get_flag("follow_links"));
     let workspace = {
@@ -698,15 +751,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     let findings = if hunt {
         // the hunt's own span, when given: every row stays, only these report
-        let from = matches.get_one::<String>("hunt_from").map(|s| s.as_str()).or(start_time.as_deref());
-        let to = matches.get_one::<String>("hunt_to").map(|s| s.as_str()).or(end_time.as_deref());
+        let from = hunt_from.or(start_time.as_deref());
+        let to = hunt_to.or(end_time.as_deref());
         let s = from.and_then(|s| utils::parse_toi_bound(s, false));
         let e = to.and_then(|e| utils::parse_toi_bound(e, true));
-        for (flag, given, read) in [("--hunt-from", matches.get_one::<String>("hunt_from"), &s), ("--hunt-to", matches.get_one::<String>("hunt_to"), &e)] {
-            if let (Some(g), None) = (given, read) {
-                return Err(format!("{} '{}' is not a date or a date and time (2026-10-28 or 2026-10-28T14:00:00Z)", flag, g).into());
-            }
-        }
         let _t = Phase::start("hunt rules");
         Some(hunt::run(&all_events, s.as_deref(), e.as_deref()))
     } else {

@@ -92,7 +92,16 @@ impl Named {
 /// The rows named in a file, one a line; blank lines and lines that start with `#` are not rows.
 pub fn named_in_file(path: &Path) -> Result<Vec<Named>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-    Ok(text.lines().filter_map(Named::parse).collect())
+    let mut named = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let plain = line.trim();
+        // an empty line and a comment are no rows; any other line must name one
+        if plain.is_empty() || plain.starts_with('#') {
+            continue;
+        }
+        named.push(Named::parse(line).ok_or_else(|| format!("{}: line {} names no row ('{}'): TIME,USER,ORIGIN,HOST,ARTIFACT,COMMAND with at least one of them given", path.display(), n + 1, plain))?);
+    }
+    Ok(named)
 }
 
 /// A path as two ways of writing it compare: absolute, `/` between its parts, no case.

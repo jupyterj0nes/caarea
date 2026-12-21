@@ -215,6 +215,130 @@ fn options_that_cannot_be_honoured_are_refused_by_name() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Every option that cannot be honoured stops the command before anything is read or
+/// written, with a numbered error on the standard error and exit code 2. Nothing is taken
+/// as a default in silence: not a value that cannot be read, not an option that has no
+/// effect in the way caarea was asked to run.
+#[test]
+fn an_option_that_cannot_be_honoured_ends_with_its_number_and_exit_code_2() {
+    let d = std::env::temp_dir().join(format!("caarea_args_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("ev")).unwrap();
+    std::fs::write(d.join("ev").join("readme.txt"), "nothing to read").unwrap();
+    std::fs::write(d.join("there.csv"), "kept").unwrap();
+    let (ev, out, there) = (d.join("ev"), d.join("t.csv"), d.join("there.csv"));
+    let (ev, out, there) = (ev.to_str().unwrap(), out.to_str().unwrap(), there.to_str().unwrap());
+    let missing = d.join("none").join("t.csv");
+    let (missing, no_dir) = (missing.to_str().unwrap(), d.join("none"));
+    let no_dir = no_dir.to_str().unwrap();
+    let call = |args: &[&str], env: &[(&str, &str)]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_caarea"));
+        c.args(args).env_remove("RAYON_NUM_THREADS");
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let o = c.output().unwrap();
+        (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string())
+    };
+    let run = ["-d", ev, "-o", out, "--silent"];
+    let with = |extra: &[&str]| -> Vec<String> { run.iter().chain(extra).map(|s| s.to_string()).collect() };
+    let own = |args: &[&str]| -> Vec<String> { args.iter().map(|s| s.to_string()).collect() };
+    let t = "2026-11-03T09:00:00Z";
+    // (the arguments, the code, a word of the message that names what was wrong)
+    let cases: Vec<(Vec<String>, &str, &str)> = vec![
+        // the command line itself
+        (with(&["--bogus"]), "E-ARG-01", "--bogus"),
+        (with(&["--threads", "many"]), "E-ARG-01", "--threads"),
+        (with(&["-m", "cloud"]), "E-ARG-01", "cloud"),
+        (with(&["--priority", "high"]), "E-ARG-01", "high"),
+        (with(&["--ui-view", "hunt"]), "E-ARG-01", "--ui"),
+        (with(&["--state-part", "procs"]), "E-ARG-04", "--state"),
+        (with(&["--agentc00pr-name", "x"]), "E-ARG-01", "--to-agentc00pr"),
+        (with(&["--hunt-from", "2026-11-01"]), "E-ARG-01", "--hunt"),
+        // a moment that cannot be read, two ends the wrong way round
+        (with(&["--start-time", "yesterday"]), "E-ARG-02", "--start-time"),
+        (with(&["--end-time", "32/13/2026"]), "E-ARG-02", "--end-time"),
+        (with(&["--toi", "noon"]), "E-ARG-02", "--toi"),
+        (with(&["--start-time", "2026-11-05", "--end-time", "2026-11-01"]), "E-ARG-02", "after"),
+        (with(&["--hunt", "--hunt-from", "last week"]), "E-ARG-02", "--hunt-from"),
+        (with(&["--hunt", "--hunt-to", "soon"]), "E-ARG-02", "--hunt-to"),
+        (with(&["--hunt", "--hunt-from", "2026-11-05", "--hunt-to", "2026-11-01"]), "E-ARG-02", "after"),
+        // the width of the window around --toi
+        (with(&["--toi", t, "--toi-window", "abc"]), "E-ARG-03", "--toi-window"),
+        (with(&["--toi", t, "-w", "NaN"]), "E-ARG-03", "--toi-window"),
+        (with(&["--toi", t, "-w=-2"]), "E-ARG-03", "--toi-window"),
+        (with(&["--toi", t, "-w", "inf"]), "E-ARG-03", "--toi-window"),
+        (with(&["--toi-window", "6"]), "E-ARG-03", "--toi"),
+        // an option with nothing to act on
+        (with(&["--toi", t, "--start-time", "2026-11-01"]), "E-ARG-04", "--toi cannot"),
+        (with(&["--hunt-output", there, "--overwrite"]), "E-ARG-04", "--hunt-output"),
+        (own(&["--state", there, "--hunt"]), "E-ARG-04", "--hunt"),
+        (own(&["--state", there, "-o", out]), "E-ARG-04", "--output"),
+        (own(&["--state", there, "--overwrite"]), "E-ARG-04", "--overwrite"),
+        (own(&["--state", there, "--threads", "2"]), "E-ARG-04", "--threads"),
+        (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "-o", out]), "E-ARG-04", "--output"),
+        (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--hunt"]), "E-ARG-04", "--hunt"),
+        (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--toi", t]), "E-ARG-04", "--toi"),
+        (own(&["--to-agentc00pr", no_dir, "--ui-timeline", there, "--carve"]), "E-ARG-04", "--carve"),
+        (own(&["--ui-timeline", there]), "E-ARG-04", "--ui-timeline"),
+        // the zone
+        (with(&["--tz", "Mars/Olympus"]), "E-ARG-05", "--tz"),
+        // a value out of what the option takes
+        (with(&["--threads", "0"]), "E-ARG-06", "--threads"),
+        (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--ui-shot-scale", "0"]), "E-ARG-06", "--ui-shot-scale"),
+        (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--ui-shot-scale", "NaN"]), "E-ARG-06", "--ui-shot-scale"),
+        (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--ui-shot-after=-1"]), "E-ARG-06", "--ui-shot-after"),
+        (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--ui-shot-size", "big"]), "E-ARG-06", "--ui-shot-size"),
+        (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--ui-event", ",,,,,"]), "E-ARG-06", "--ui-event"),
+        (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--ui-events-file", missing]), "E-ARG-06", "--ui-events-file"),
+        (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--ui-filter", "nonsense"]), "E-ARG-06", "--ui-filter"),
+        (own(&["--state", there, "--state-add", "caarea:n"]), "E-ARG-06", "--state-add"),
+        // the evidence and the place of the output
+        (own(&["-o", out]), "E-ARG-07", "-d"),
+        (own(&["-d", ev]), "E-ARG-07", "--output"),
+        (own(&[]), "E-ARG-07", "--output"),
+        (own(&["-d", no_dir, "-o", out]), "E-ARG-07", "none"),
+        (own(&["-f", missing, "-o", out]), "E-ARG-07", "none"),
+        (own(&["-d", ev, "-o", missing]), "E-ARG-07", "none"),
+        (with(&["--process-tree-output", out]), "E-ARG-07", "--process-tree-output"),
+        (with(&["--hunt", "--hunt-output", out]), "E-ARG-07", "--hunt-output"),
+        (with(&["--hunt", "--hunt-output", there, "--process-tree-output", there, "--overwrite"]), "E-ARG-07", "--hunt-output"),
+        // a file that is there and no --overwrite
+        (own(&["-d", ev, "-o", there]), "E-ARG-08", "--overwrite"),
+        (with(&["--process-tree-output", there]), "E-ARG-08", "--overwrite"),
+        (with(&["--hunt", "--hunt-output", there]), "E-ARG-08", "--overwrite"),
+    ];
+    let mut wrong = Vec::new();
+    for (args, code, word) in &cases {
+        let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let (exit, said, err) = call(&args, &[]);
+        // exit code 2, its code and what was wrong on the standard error, once, and nothing said
+        if exit != 2 || !err.contains(&format!("[{code}]")) || !err.contains(word) || err.matches("[E-ARG-").count() != 1 || !said.is_empty() {
+            wrong.push(format!("{:?} should end with 2 and say [{code}] and `{word}`: exit {exit}\n{said}{err}", &args[..]));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {} cases:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
+    // a variable of the environment that sets the threads, and cannot be read
+    let (exit, _, err) = call(&run, &[("RAYON_NUM_THREADS", "many")]);
+    assert!(exit == 2 && err.contains("[E-ARG-06]") && err.contains("RAYON_NUM_THREADS"), "{exit} {err}");
+    // none of them wrote, removed or changed anything
+    assert!(!d.join("t.csv").exists() && !d.join("t.caarea").exists() && !d.join("none").exists());
+    assert_eq!(std::fs::read_to_string(d.join("there.csv")).unwrap(), "kept");
+    // --help and --version are no error; each code is in the help, with what it means
+    let (exit, help, _) = call(&["--help"], &[]);
+    assert_eq!(exit, 0);
+    for code in ["E-ARG-01", "E-ARG-02", "E-ARG-03", "E-ARG-04", "E-ARG-05", "E-ARG-06", "E-ARG-07", "E-ARG-08"] {
+        assert!(help.contains(code), "--help does not explain {code}");
+    }
+    assert!(help.contains("Exit code") || help.contains("exit code"), "--help says the exit codes");
+    assert_eq!(call(&["--version"], &[]).0, 0);
+    // and what can be honoured still runs: the same command with good values
+    let (exit, _, err) = call(&with(&["--toi", t, "-w", "0.5", "--tz", "-05:00", "--threads", "2", "--hunt", "--hunt-from", "2026-11-01", "--hunt-to", "2026-11-05", "-m", "linux"]).iter().map(|s| s.as_str()).collect::<Vec<_>>(), &[("RAYON_NUM_THREADS", "2")]);
+    assert_eq!(exit, 0, "{err}");
+    assert!(d.join("t.csv").is_file());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `--to-agentc00pr`: what the window's "agentc00pr" does, from the command line. A script in
 /// the place of agentc00pr writes down what it is asked.
 #[cfg(unix)]

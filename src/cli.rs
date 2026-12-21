@@ -5,11 +5,77 @@ use std::path::Path;
 /// Valid values for `--modules`
 pub const VALID_MODULES: [&str; 5] = ["all", "evtx", "registry", "windows", "linux"];
 
+/// The command line could not be read: an option that is none, a value missing or not
+/// among those the option takes, two options that exclude each other, one that needs another.
+pub const E_ARG_SYNTAX: &str = "E-ARG-01";
+/// A moment that cannot be read, or two ends given the wrong way round.
+pub const E_ARG_TIME: &str = "E-ARG-02";
+/// `--toi-window` that is no width, or given without `--toi`.
+pub const E_ARG_WINDOW: &str = "E-ARG-03";
+/// An option with nothing to act on in the way caarea was asked to run.
+pub const E_ARG_NO_EFFECT: &str = "E-ARG-04";
+/// `--tz` that names no zone.
+pub const E_ARG_ZONE: &str = "E-ARG-05";
+/// A value outside what its option takes.
+pub const E_ARG_VALUE: &str = "E-ARG-06";
+/// The evidence or the place of an output: none given, not there, one file for two outputs.
+pub const E_ARG_PLACE: &str = "E-ARG-07";
+/// A file to write is already there and `--overwrite` was not given.
+pub const E_ARG_EXISTS: &str = "E-ARG-08";
+
+/// An option that cannot be honoured. Its text starts with its code in brackets; the
+/// command ends with exit code 2 before anything is read or written.
+#[derive(Debug)]
+pub struct ArgError(pub String);
+
+impl std::fmt::Display for ArgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ArgError {}
+
+/// An [`ArgError`] with its code in front.
+pub fn refused(code: &str, text: impl std::fmt::Display) -> ArgError {
+    ArgError(format!("[{}] {}", code, text))
+}
+
+/// The exit codes and the codes of an option refused, as `--help` ends.
+const AFTER_HELP: &str = "Exit codes:
+  0  done: the timeline is written, the question answered, the window closed
+  1  the work failed: evidence that could not be read, a file that could not be written,
+     a state file that does not read (E-STATE-..), a window that could not open (E-DRAW-..)
+  2  an option could not be honoured. Nothing was read and nothing written. The standard
+     error holds one line that starts with its code, the standard output nothing:
+       E-ARG-01  the command line could not be read: an option that is none, a value missing or
+                 not among those the option takes (-m cloud, --threads many), two options that
+                 exclude each other, an option given without the one it needs (--hunt-from
+                 without --hunt, --ui-shot-after without --ui-shot)
+       E-ARG-02  a moment that is no date or date and time (--toi, --start-time, --end-time,
+                 --hunt-from, --hunt-to), or a start that is after its end
+       E-ARG-03  --toi-window that is not a number of hours from 0 on, or given without --toi
+       E-ARG-04  an option that would have no effect: --hunt-output without --hunt, --toi with
+                 --start-time or --end-time, --ui-timeline without --ui or --to-agentc00pr, a
+                 --ui-... option without --ui, --state-part without --state, an
+                 option of a run (-o, --hunt, --carve, --threads, ...) given with --state, --ui
+                 or --to-agentc00pr, which read no evidence themselves
+       E-ARG-05  --tz that is no IANA name, UTC or +HH:MM / -HH:MM
+       E-ARG-06  a value outside what the option takes: --threads 0, RAYON_NUM_THREADS that is no
+                 number, --ui-shot-scale outside 1 to 3, --ui-shot-after below 0, --ui-shot-size
+                 that is no WIDTHxHEIGHT, a --ui-event, a line of --ui-events-file or a
+                 --ui-filter that cannot be read
+       E-ARG-07  the evidence or the place of an output: no -d and no -f, no -o, a folder or a file that
+                 is not there, an output in a folder that is not there, two outputs (-o,
+                 --process-tree-output, --hunt-output) that name one file
+       E-ARG-08  a file to write is already there and --overwrite was not given";
+
 /// Function to define CLI arguments
 pub fn build_cli() -> Command {
     Command::new("caarea")
         .version(env!("CARGO_PKG_VERSION"))
         .about("CAAREA - Chronological Artifacts & Activity Reconstruction Engine for Analysis.\nBuilds a unified execution timeline from Windows and Linux forensic evidence.")
+        .after_help(AFTER_HELP)
         .arg(
             Arg::new("directories")
                 .short('d')
@@ -32,6 +98,7 @@ pub fn build_cli() -> Command {
                 .long("modules")
                 .value_name("MODULES")
                 .help("Parsers to run: evtx, registry, windows (prefetch and other file artifacts), linux, all")
+                .value_parser(VALID_MODULES)
                 .default_value("all"),
         )
         .arg(
@@ -39,8 +106,7 @@ pub fn build_cli() -> Command {
                 .short('o')
                 .long("output")
                 .value_name("PATH")
-                .help("Destination CSV timeline path")
-                .required_unless_present_any(["ui", "to_agentc00pr", "state"]),
+                .help("Destination CSV timeline path. Needed by every run on evidence (E-ARG-07 without it); an existing file is replaced only with --overwrite (E-ARG-08)"),
         )
         .arg(
             Arg::new("progress_json")
@@ -60,7 +126,9 @@ pub fn build_cli() -> Command {
                 .short('w')
                 .long("toi-window")
                 .value_name("HOURS")
-                .help("Hours before/after the TOI to include")
+                // (a width below zero is refused by caarea with its own words, not taken as an option)
+                .allow_negative_numbers(true)
+                .help("With --toi: the hours before and after that moment to keep, a number from 0 on (6, 0.5). Not given: 24. Given without --toi, or not a number, the run stops (E-ARG-03)")
                 .default_value("24"),
         )
         .arg(
@@ -405,7 +473,7 @@ pub fn build_cli() -> Command {
                 .long("threads")
                 .value_name("N")
                 .value_parser(clap::value_parser!(usize))
-                .help("Worker threads for the parsers and the hunt (default: every core the process may use, or RAYON_NUM_THREADS; 1 runs serial); the CSV is the same whatever the count"),
+                .help("Worker threads for the parsers and the hunt, from 1 on; 1 runs serial. Not given: RAYON_NUM_THREADS when it is set, else decided from the machine (the cores but one, fewer while it is busy). 0 is refused (E-ARG-06): leave the option out to let caarea decide. The CSV is the same whatever the count"),
         )
         .arg(
             Arg::new("priority")
@@ -417,7 +485,55 @@ pub fn build_cli() -> Command {
         )
 }
 
-/// Validate input parameters
+/// The options given on the command line that have nothing to act on in the way caarea
+/// was asked to run: with `--state`, `--ui` or `--to-agentc00pr` no evidence is read by this
+/// command, so an option of a run (`-o`, `--hunt`, `--carve`, `--threads`, ...) would be
+/// dropped in silence. The first one found is refused by name.
+pub fn out_of_place(matches: &clap::ArgMatches) -> Result<(), ArgError> {
+    let given = |id: &str| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+    type Allowed = Box<dyn Fn(&str) -> bool>;
+    let (with, why, allowed): (&str, &str, Allowed) = if given("to_agentc00pr") {
+        ("--to-agentc00pr", "which only takes timelines written before (--ui-timeline) to a case of agentc00pr (--agentc00pr-name for a new one)", Box::new(|id| matches!(id, "to_agentc00pr" | "agentc00pr_name" | "ui_timeline")))
+    } else if given("state") {
+        let writes = given("state_output");
+        ("--state", "which reads no evidence and only says what is kept of a timeline (--state-part, --state-output, and --overwrite with --state-output)", Box::new(move |id| matches!(id, "state" | "state_add" | "state_part" | "state_output") || (id == "overwrite" && writes)))
+    } else if given("ui") {
+        ("--ui", "which opens the window: it takes evidence (-d, -f) and the --ui-... options, and the options of a run are set in the window", Box::new(|id| id == "ui" || id.starts_with("ui_") || matches!(id, "directories" | "files")))
+    } else {
+        if given("ui_timeline") {
+            return Err(refused(E_ARG_NO_EFFECT, "--ui-timeline names a timeline for the window (--ui) or for agentc00pr (--to-agentc00pr): give one of the two"));
+        }
+        // a run on evidence: the options of the other ways of running need the one they go with
+        let cmd = build_cli();
+        for arg in cmd.get_arguments() {
+            let id = arg.get_id().as_str();
+            let needs = if id.starts_with("state_") {
+                "--state"
+            } else if id.starts_with("ui_") {
+                "--ui"
+            } else if id == "agentc00pr_name" {
+                "--to-agentc00pr"
+            } else {
+                continue;
+            };
+            if given(id) {
+                return Err(refused(E_ARG_NO_EFFECT, format!("--{} has no effect without {}: it is an option of {}, and this command reads evidence into a timeline", arg.get_long().unwrap_or(id), needs, needs)));
+            }
+        }
+        return Ok(());
+    };
+    let cmd = build_cli();
+    for arg in cmd.get_arguments() {
+        let id = arg.get_id().as_str();
+        if given(id) && !allowed(id) {
+            let name = arg.get_long().map(|l| format!("--{}", l)).unwrap_or_else(|| id.to_string());
+            return Err(refused(E_ARG_NO_EFFECT, format!("{} has no effect with {}, {}. Leave it out, or run caarea on the evidence without {}", name, with, why, with)));
+        }
+    }
+    Ok(())
+}
+
+/// Validate input parameters. Nothing is printed until every check has passed.
 pub fn validate_input(
     directories: &Option<Vec<String>>,
     files: &Option<Vec<String>>,
@@ -427,30 +543,25 @@ pub fn validate_input(
     overwrite: bool,
 ) -> Result<(), String> {
     if !VALID_MODULES.contains(&modules) {
-        return Err(format!(
-            "❌ Error: Unknown module '{}'. Valid values: {}",
-            modules,
-            VALID_MODULES.join(", ")
-        ));
+        return Err(format!("[{}] Unknown module '{}'. Valid values: {}", E_ARG_SYNTAX, modules, VALID_MODULES.join(", ")));
     }
 
     if directories.as_ref().map(|d| d.is_empty()).unwrap_or(true) && files.as_ref().map(|f| f.is_empty()).unwrap_or(true) {
-        return Err("❌ Error: Provide at least one evidence source with -d/--directory or -f/--file.".to_string());
+        return Err(format!("[{}] Provide at least one evidence source with -d/--directory or -f/--file.", E_ARG_PLACE));
     }
 
     // Convert output path to absolute
     let output_path = normalize_path(output);
 
     // Validate directories
+    let mut reading = Vec::new();
     if let Some(dirs) = directories {
         for dir in dirs {
             let normalized = normalize_path(dir);
             if !Path::new(&normalized).is_dir() {
-                return Err(format!("❌ Error: Directory '{}' does not exist.", normalized));
+                return Err(format!("[{}] Directory '{}' does not exist.", E_ARG_PLACE, normalized));
             }
-            if !silent {
-                println!("📂 Processing directory: {}", normalized);
-            }
+            reading.push(normalized);
         }
     }
 
@@ -462,7 +573,7 @@ pub fn validate_input(
             }
             let normalized = normalize_path(file);
             if !Path::new(&normalized).is_file() {
-                return Err(format!("❌ Error: File '{}' does not exist.", normalized));
+                return Err(format!("[{}] File '{}' does not exist.", E_ARG_PLACE, normalized));
             }
         }
     }
@@ -475,22 +586,25 @@ pub fn validate_input(
         .unwrap_or_else(|| env::current_dir().unwrap_or_default());
 
     if !parent_dir.exists() {
-        return Err(format!("❌ Error: Output directory '{}' does not exist.", parent_dir.display()));
+        return Err(format!("[{}] Output directory '{}' does not exist.", E_ARG_PLACE, parent_dir.display()));
     }
 
     // Check if output file already exists and handle `overwrite`
     if Path::new(&output_path).exists() && !overwrite {
-        return Err(format!(
-            "❌ Error: Output file '{}' already exists. Use '--overwrite' to replace it.",
-            output_path
-        ));
+        return Err(format!("[{}] Output file '{}' already exists. Use '--overwrite' to replace it.", E_ARG_EXISTS, output_path));
+    }
+
+    if !silent {
+        for dir in reading {
+            println!("📂 Processing directory: {}", dir);
+        }
     }
 
     Ok(())
 }
 
 /// Normalize paths (convert to absolute)
-fn normalize_path(path: &str) -> String {
+pub fn normalize_path(path: &str) -> String {
     let abs_path = std::fs::canonicalize(path).unwrap_or_else(|_| env::current_dir().unwrap_or_default().join(path));
     abs_path.display().to_string()
 }

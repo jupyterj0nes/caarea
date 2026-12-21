@@ -2856,7 +2856,7 @@ pub fn shot_size(text: &str) -> Result<(f32, f32), String> {
     let parts: Vec<f32> = text.split(['x', 'X', '*']).filter_map(|p| p.trim().parse::<f32>().ok()).collect();
     match parts.as_slice() {
         [w, h] if (640.0..=7680.0).contains(w) && (480.0..=4320.0).contains(h) && text.split(['x', 'X', '*']).count() == 2 => Ok((*w, *h)),
-        _ => Err(format!("[{}] --ui-shot-size '{}' is not a size: WIDTHxHEIGHT in points, from 640x480 to 7680x4320 (1280x720)", E_DRAW_WINDOW, text)),
+        _ => Err(format!("--ui-shot-size '{}' is not a size: WIDTHxHEIGHT in points, from 640x480 to 7680x4320 (1280x720)", text)),
     }
 }
 
