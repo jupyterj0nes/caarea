@@ -30,6 +30,8 @@ pub fn create_timeline(mut events: Vec<Event>, mut registry: Vec<Event>) -> Vec<
 ///
 /// Nothing else is folded: not a name that is only there in full (no short form to take), not
 /// an IP address, not two names that only look alike, not an earlier name of the machine.
+/// And not a short name seen under two domains (`srv01.a.example` and `srv01.b.example` are
+/// two machines, and a bare `srv01` could be either): each of those names stays as written.
 /// Gives what was folded, in order: the full name, the short one, the rows changed.
 pub fn fold_host_names(events: &mut [Event]) -> Vec<(String, String, usize)> {
     use std::collections::BTreeMap;
@@ -45,18 +47,30 @@ pub fn fold_host_names(events: &mut [Event]) -> Vec<(String, String, usize)> {
             *best = (name, rows);
         }
     }
+    // the domains each first label is seen under (lower case, without a last dot). A label
+    // under two domains is two machines, and the short name could be either of them:
+    // nothing of that label is folded
+    let full = |name: &'_ str| -> Option<(String, String)> {
+        let (label, domain) = name.split_once('.')?;
+        (!label.is_empty() && name.parse::<std::net::IpAddr>().is_err()).then(|| (label.to_lowercase(), domain.trim_end_matches('.').to_lowercase()))
+    };
+    let mut domains_of: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for (label, domain) in rows_of.keys().filter_map(|n| full(n)) {
+        domains_of.entry(label).or_default().insert(domain);
+    }
+    let two_machines = |label: &str| domains_of.get(label).is_some_and(|d| d.len() > 1);
     let mut folded: Vec<(String, String, usize)> = Vec::new();
     for (&name, &rows) in rows_of.iter() {
-        let Some((label, _)) = name.split_once('.') else { continue };
-        if name.parse::<std::net::IpAddr>().is_ok() {
+        let Some((label, _)) = full(name) else { continue };
+        if two_machines(&label) {
             continue;
         }
-        if let Some((to, _)) = short.get(&label.to_lowercase()) {
+        if let Some((to, _)) = short.get(&label) {
             folded.push((name.to_string(), to.to_string(), rows));
         }
     }
     // the short name written with other capitals: a host name does not tell them apart
-    for (&name, &rows) in rows_of.iter().filter(|(n, _)| !n.is_empty() && !n.contains('.')) {
+    for (&name, &rows) in rows_of.iter().filter(|(n, _)| !n.is_empty() && !n.contains('.') && !two_machines(&n.to_lowercase())) {
         if let Some((to, _)) = short.get(&name.to_lowercase()).filter(|(to, _)| *to != name) {
             folded.push((name.to_string(), to.to_string(), rows));
         }
@@ -219,6 +233,22 @@ mod tests {
         let mut again = events.clone();
         assert!(fold_host_names(&mut again).is_empty());
         assert_eq!(again, events);
+    }
+
+    /// `srv01.a.example` and `srv01.b.example` are two machines of two domains. With a bare
+    /// `srv01` in the run nothing says which of the two it is: none of the three is folded.
+    #[test]
+    fn two_full_names_with_one_first_label_are_two_machines() {
+        let names = ["srv01", "srv01.a.example", "SRV01.A.EXAMPLE", "srv01.b.example", "WS01", "ws01.a.example"];
+        let mut events: Vec<Event> = names.into_iter().map(on).collect();
+        let folded = fold_host_names(&mut events);
+        // one full name in two casings is one machine, and with its short name it still folds
+        assert_eq!(folded, vec![("ws01.a.example".to_string(), "WS01".to_string(), 1)]);
+        assert_eq!(events.iter().map(|e| e.computer.as_str()).collect::<Vec<_>>(), ["srv01", "srv01.a.example", "SRV01.A.EXAMPLE", "srv01.b.example", "WS01", "WS01"]);
+        // the same domain written with and without its last dot is one name
+        let mut dotted: Vec<Event> = ["DC01", "dc01.corp.test", "DC01.corp.test."].into_iter().map(on).collect();
+        assert_eq!(fold_host_names(&mut dotted).len(), 2);
+        assert!(dotted.iter().all(|e| e.computer == "DC01"));
     }
 
     #[test]
