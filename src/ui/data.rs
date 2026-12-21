@@ -71,9 +71,7 @@ impl Row {
 
     /// File name of the process, as logged.
     pub fn name(&self) -> &str {
-        let p = self.process.trim().trim_matches('"');
-        let p = p.split(" (").next().unwrap_or(p);
-        p.rsplit(['\\', '/']).next().unwrap_or(p)
+        crate::hunt::tree::file_name(&self.process)
     }
 }
 

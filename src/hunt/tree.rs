@@ -65,11 +65,19 @@ pub fn minus_seconds(ts: &str, secs: i64) -> String {
 /// A path without the label a resolved parent carries at its end (` (PID: 12)`, ` (BITS)`).
 /// Only a label at the end goes: `C:\Program Files (x86)\...\WINWORD.EXE` has ` (` in the
 /// middle of its path and keeps all of it.
-fn without_label(p: &str) -> &str {
+pub fn without_label(p: &str) -> &str {
     match p.rfind(" (") {
         Some(at) if p.ends_with(')') && !p[at..].contains(['\\', '/']) => p[..at].trim(),
         _ => p,
     }
+}
+
+/// File name of a process path as written, without the label a resolved parent carries at its
+/// end: `C:\Program Files (x86)\Microsoft Office\WINWORD.EXE` is `WINWORD.EXE`, and
+/// `C:\Windows\explorer.exe (PID: 4120)` is `explorer.exe`. Quotes around it go.
+pub fn file_name(path: &str) -> &str {
+    let p = without_label(path.trim().trim_matches('"'));
+    p.rsplit(['\\', '/']).next().unwrap_or(p)
 }
 
 /// File name of a process path, lowercased: `C:\Windows\System32\cmd.exe` and
@@ -442,6 +450,19 @@ mod tests {
         assert_eq!(base_name("/usr/bin/bash (PID: 12)"), "bash");
         assert_eq!(base_name("svchost.exe (BITS)"), "svchost.exe");
         assert_eq!(base_name(r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE"), "winword.exe");
+        // the name as written, for the window: a label at the end goes, a ( in the path stays
+        for (path, name) in [
+            (r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE", "WINWORD.EXE"),
+            (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe (PID: 4012)", "msedge.exe"),
+            (r"C:\Windows\explorer.exe (PID: 4120)", "explorer.exe"),
+            ("svchost.exe (BITS)", "svchost.exe"),
+            (r#""C:\Program Files (x86)\Tools\a b.exe""#, "a b.exe"),
+            (r"C:\Users\bob\Downloads\setup (1).exe", "setup (1).exe"),
+            ("/usr/bin/bash (PID: 12)", "bash"),
+            ("/opt/app (x86)/bin/run", "run"),
+        ] {
+            assert_eq!(file_name(path), name, "{path}");
+        }
         assert_eq!(base_name(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe (PID: 4012)"), "msedge.exe");
         assert_eq!(base_name("PID: 2686"), "");
         assert_eq!(base_name("N/A"), "");

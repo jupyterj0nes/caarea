@@ -561,9 +561,7 @@ fn ready(rule: &Rule) -> Option<Ready> {
 
 /// The file name of a path as a row gives it (`C:\Windows\explorer.exe (PID: 4120)`).
 fn file_name(path: &str) -> &str {
-    let p = path.trim().trim_matches('"');
-    let p = p.split(" (").next().unwrap_or(p);
-    p.rsplit(['\\', '/']).next().unwrap_or(p)
+    crate::hunt::tree::file_name(path)
 }
 
 fn one(c: &ReadyCond, text: &str) -> bool {
@@ -633,6 +631,14 @@ mod tests {
 
     fn row(process: &str, parent: &str, cmd: &str, artifact: &str) -> Row {
         Row { process: process.into(), parent: parent.into(), cmd: cmd.into(), artifact: artifact.into(), host: "WS".into(), user: "LAB\\bob".into(), secs: 0.0, ..Row::default() }
+    }
+
+    #[test]
+    fn a_process_under_program_files_x86_is_judged_by_its_own_name() {
+        let r = row(r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe (PID: 4012)", "", "evtx:4688");
+        assert_eq!(r.name(), "WINWORD.EXE");
+        assert_eq!(file_name(&r.parent), "msedge.exe");
+        assert_eq!(crate::ui::timeline::data_name(&r.parent), "msedge.exe");
     }
 
     fn table(rows: Vec<Row>) -> Timeline {

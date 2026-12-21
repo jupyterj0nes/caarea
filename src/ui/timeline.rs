@@ -1111,9 +1111,7 @@ pub fn cell_text(p: &egui::Painter, at: egui::Pos2, room: f32, text: &str, color
 
 /// File name of a parent as the row gives it (`C:\Windows\explorer.exe (PID: 4120)`).
 pub fn data_name(parent: &str) -> &str {
-    let p = parent.trim();
-    let p = p.split(" (").next().unwrap_or(p);
-    p.rsplit(['\\', '/']).next().unwrap_or(p)
+    crate::hunt::tree::file_name(parent)
 }
 
 #[cfg(test)]
