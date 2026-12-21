@@ -59,7 +59,6 @@ Every `.evtx` in a folder is parsed and filtered by provider and event id, so re
 | Docker `config.v2.json`, containerd task `config.json`, podman `containers.json` | containers created, started and finished: image, command, user, PID |
 | `cloud-init.log`, `/var/mail/*` | user-data and `runcmd` scripts run at first boot; cron job output mails with the command in the subject |
 | `recently-used.xbel` | documents opened from the desktop |
-| web server access logs | requests to server-side scripts, POSTs, command-injection payloads in the query string |
 | UAC `ps -axo ... lstart`, `running_processes_full_paths.txt` | running processes, deleted binaries still in memory, executions from `/tmp` and `/dev/shm` |
 
 A rotated log compressed with gzip, xz or bzip2 (`auth.log.2.gz`, `audit.log.1.xz`, `syslog.3.bz2`) is inflated and read as the plain one, whatever the log: up to 1 GB inflated, the rest is cut. One that is damaged or cut short gives no rows.
@@ -83,6 +82,8 @@ caarea answers *what ran*. What a host is *configured* to run is persistence, an
 | systemd `.service` and `.timer` units | `linux:systemd:service`, `linux:systemd:timer` | units started (journal, syslog, auditd) and the last time a timer fired (stamp files) |
 
 An event log record that says a service was installed or a task registered stays: it is a dated action somebody took, with the account that took it, and it is how remote execution through a service or a task shows. The hunt says of such a row that the program *is set to run*, not that it ran.
+
+Web server access logs (`access.log`, `access_log`) are not read either: a line says what a client asked and what the server answered, not that anything ran on the host. A webshell that runs a command leaves its own process: the web server's process starting a shell in 4688, Sysmon 1 or auditd `execve`, which caarea reads and the hunt judges (`WEB-SERVER-SHELL`).
 
 ## Disk images and live volumes
 

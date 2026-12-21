@@ -38,4 +38,4 @@ The full list of sources, with event ids and keys, is in [sources.md](sources.md
 | systemd journal and text syslog: sudo, su, cron, units, core dumps | `linux:journal:*`, `linux:syslog:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-journald-syslog-execution/) |
 | Process accounting (`pacct`) | `linux:process:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-process-accounting-pacct/) |
 | The last time a systemd timer fired, the mail of a cron job (crontabs and units are persistence: faramir reads them) | `linux:systemd:timer_triggered`, `linux:cron:mail` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-cron-systemd-persistence/) |
-| Logins, package logs, web access logs, containers, cloud-init | `linux:utmp:*`, `linux:package:*`, `linux:web:*`, `linux:container:*`, `linux:cloud_init:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-logins-packages-web/) |
+| Logins, package logs, containers, cloud-init | `linux:utmp:*`, `linux:package:*`, `linux:container:*`, `linux:cloud_init:*` | [Read more →](https://weinvestigateanything.com/en/artifacts/linux-logins-packages-web/) |

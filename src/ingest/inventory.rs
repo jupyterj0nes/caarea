@@ -328,7 +328,7 @@ mod tests {
         std::fs::write(d.join("win/ConsoleHost_history.txt"), "whoami").unwrap();
         // a rotated log is a log, not the second segment of an image
         std::fs::create_dir_all(d.join("logs")).unwrap();
-        std::fs::write(d.join("logs/access.log.002"), "GET /").unwrap();
+        std::fs::write(d.join("logs/messages.002"), "Oct 28 20:19:53 web01 sshd[812]: Accepted").unwrap();
         // archives: one a run opens to find a disk image, one with nothing in it for a run,
         // one of a kind a run does not open
         let mut vhdx = vec![0u8; 4096];
@@ -338,7 +338,7 @@ mod tests {
         std::fs::write(d.join("case.7z"), b"7z").unwrap();
         let f = look(&d, &AtomicBool::new(false), &mut |_| {});
         assert_eq!(f.hives, 1, "{:?}", f);
-        assert_eq!(f.other_artifacts, 2, "the PowerShell history and the web log: {:?}", f);
+        assert_eq!(f.other_artifacts, 2, "the PowerShell history and the rotated syslog: {:?}", f);
         assert_eq!(f.count("disk image"), 0, "{:?}", f.pieces);
         let package = f.pieces.iter().find(|p| p.kind == "package").expect("the KAPE package");
         assert_eq!(package.detail, "KAPE · host WS07 · a disk image inside, read as an image");

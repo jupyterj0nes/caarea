@@ -55,7 +55,7 @@ fn is_numbered_ext(ext: &str) -> bool {
     ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// A numbered file the Linux parsers read (`access.log.002`, `messages.001`) is a log.
+/// A numbered file the Linux parsers read (`auth.log.002`, `messages.001`) is a log.
 fn is_numbered_log(path: &Path) -> bool {
     crate::parsers::linux::is_linux_artifact(path)
 }
@@ -110,7 +110,7 @@ fn is_supported_image_name(path: &Path) -> bool {
     if filename.ends_with(".dd") || filename.ends_with(".raw") || filename.ends_with(".img") {
         return true;
     }
-    // the first segment of a split raw image, unless it is a rotated log (`access.log.001`)
+    // the first segment of a split raw image, unless it is a rotated log (`messages.001`)
     if filename.ends_with(".001") {
         return !is_numbered_log(path);
     }
@@ -1257,13 +1257,13 @@ mod tests {
         let d = std::env::temp_dir().join(format!("caarea_image_names_{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        for name in ["access.log.001", "access.log.002", "disk.001", "disk.002", "lone.002", "set.E01", "set.E02"] {
+        for name in ["messages.001", "messages.002", "disk.001", "disk.002", "lone.002", "set.E01", "set.E02"] {
             fs::write(d.join(name), b"x").unwrap();
         }
         // a rotated log is a log, whatever its number
-        assert!(!is_image_file(&d.join("access.log.002")));
-        assert!(!is_image_file(&d.join("access.log.001")));
-        assert!(!is_supported_image(&d.join("access.log.001")));
+        assert!(!is_image_file(&d.join("messages.002")));
+        assert!(!is_image_file(&d.join("messages.001")));
+        assert!(!is_supported_image(&d.join("messages.001")));
         // a split raw image: the first segment opens it, the later ones belong to it
         assert!(is_supported_image(&d.join("disk.001")));
         assert!(is_image_file(&d.join("disk.002")) && !is_supported_image(&d.join("disk.002")));
@@ -1275,7 +1275,7 @@ mod tests {
         for kept in ["C/disk.vhdx", "x\\disk.E01", "x/disk.E02", "disk.002", "vm/disk-flat.vmdk", "a.qcow2", "b.dd", "c.raw"] {
             assert!(is_image_entry_name(kept), "{}", kept);
         }
-        for left in ["var/log/nginx/access.log.002", "notes.txt", "SYSTEM"] {
+        for left in ["var/log/messages.002", "notes.txt", "SYSTEM"] {
             assert!(!is_image_entry_name(left), "{}", left);
         }
         let _ = fs::remove_dir_all(&d);

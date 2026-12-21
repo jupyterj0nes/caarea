@@ -11,14 +11,12 @@
 //!   image, its PID and its creation time, and only a block that holds the three is kept.
 //! * Program Compatibility Assistant lines: `<path>|<time>` of `PcaAppLaunchDic.txt` and
 //!   `<time>|<type>|<path>|...` of `PcaGeneralDb*.txt`, in either encoding.
-//! * Web access log lines (Linux sources only): common or combined log format with a zone in
-//!   the time, `[23/Sep/2026:15:51:56 +0000]`; only the requests the parser makes a row of.
 //!
 //! Each candidate is found from a short fixed part (`memchr`/`memmem`), bounded in length,
 //! checked against its fixed shape and then given to the parser of the live file: what that
 //! parser would not turn into a row is not kept. What is kept is written under the carve
 //! output folder as the file the normal pipeline reads (`.../WER/ReportArchive/<x>/Report.wer`,
-//! `.../Support/MPLog-carved.log`, `Windows/appcompat/pca/Pca*.txt`, `var/log/.../access.log`),
+//! `.../Support/MPLog-carved.log`, `Windows/appcompat/pca/Pca*.txt`),
 //! so the rows are the parser's own and a carved copy of a live line folds into it.
 //!
 //! The same text is looked for inside the clusters NTFS wrote for a compressed file (`lznt1`):
@@ -41,8 +39,6 @@ use memchr::memmem::Finder;
 
 use super::lznt1;
 use crate::parsers::evtx::Event;
-use crate::parsers::linux::web::AccessLog;
-use crate::parsers::linux::HostTimezone;
 use crate::parsers::windows::{mplog, pca, wer};
 
 /// Bytes of each block kept for the next one: twice the longest line carved.
@@ -62,9 +58,6 @@ const BM_END: &str = "END BM telemetry";
 const PCA_PATH_MAX: usize = 520;
 /// Longest `PcaGeneralDb` line, in characters.
 const PCA_LINE_MAX: usize = 2048;
-/// Longest access log line, in bytes, and the longest part before the time (host, ident, user).
-const WEB_LINE_MAX: usize = 8192;
-const WEB_PREFIX_MAX: usize = 512;
 /// Bytes of lines a sink holds before it writes them out.
 const SINK_MEMORY: usize = 4 << 20;
 /// Content hashes a sink remembers. Past it a repeated line is written again: the rows of one
@@ -317,8 +310,6 @@ fn utf16_bytes(text: &str) -> Vec<u8> {
 
 /// The time of a PCA line: `2026-10-27 09:01:02.123`.
 const PCA_TIME: &[u8] = b"dddd-dd-dd dd:dd:dd.ddd";
-/// The time of an access log line, between the brackets: `23/Sep/2026:15:51:56 +0000`.
-const WEB_TIME: &[u8] = b"dd/aaa/dddd:dd:dd:dd sdddd";
 
 /// A character of an ISO time (`2026-10-27T09:01:02.123Z`).
 fn is_time_char(b: u8) -> bool {
@@ -423,15 +414,11 @@ impl Lines {
 /// closes the files and names the folders to parse.
 pub struct TextCarve {
     out_dir: PathBuf,
-    linux: bool,
     wer_start: Finder<'static>,
     bm_begin: Finder<'static>,
     bm_end: Finder<'static>,
     iso_end16: Finder<'static>,
     iso_end8: Finder<'static>,
-    web_time_end: Finder<'static>,
-    access: Option<AccessLog>,
-    utc: HostTimezone,
     wer_seen: HashSet<u64>,
     wer_first: Option<u64>,
     /// Reports written.
@@ -450,7 +437,6 @@ pub struct TextCarve {
     packed_until: u64,
     /// Where the units start that wait for the next block, to be read again before that.
     packed_waiting: Vec<u64>,
-    web: Sink,
     /// The end of the last block, to read in front of the next one.
     tail: Vec<u8>,
     tail_base: u64,
@@ -462,19 +448,14 @@ pub struct TextCarve {
 }
 
 impl TextCarve {
-    /// `linux`: also look for the structures of a Linux host (access logs).
-    pub fn new(out_dir: &Path, linux: bool) -> TextCarve {
+    pub fn new(out_dir: &Path) -> TextCarve {
         TextCarve {
             out_dir: out_dir.to_path_buf(),
-            linux,
             wer_start: Finder::new(&utf16_bytes("Version=1\r\nEventType=")).into_owned(),
             bm_begin: Finder::new(&utf16_bytes(BM_BEGIN)).into_owned(),
             bm_end: Finder::new(&utf16_bytes(BM_END)).into_owned(),
             iso_end16: Finder::new(&utf16_bytes("Z ")).into_owned(),
             iso_end8: Finder::new(b"Z ").into_owned(),
-            web_time_end: Finder::new(b"] \"").into_owned(),
-            access: AccessLog::new(),
-            utc: HostTimezone::utc(),
             wer_seen: HashSet::new(),
             wer_first: None,
             wer_reports: 0,
@@ -486,7 +467,6 @@ impl TextCarve {
             packed: None,
             packed_until: 0,
             packed_waiting: Vec::new(),
-            web: Sink::new(out_dir.join("web_carved"), &["var", "log", "carved", "access.log"]),
             tail: Vec::new(),
             tail_base: 0,
             tail_fresh: false,
@@ -507,10 +487,6 @@ impl TextCarve {
     /// Reports and lines, of the counts above, read from compressed clusters.
     pub fn packed_count(&self) -> usize {
         self.wer_packed + self.packed_lines.mplog.count + self.packed_lines.pca_launch.count + self.packed_lines.pca_general.count
-    }
-
-    pub fn web_lines(&self) -> usize {
-        self.web.count
     }
 
     /// Scans one block. Blocks that follow each other in the source are joined: a structure
@@ -587,10 +563,6 @@ impl TextCarve {
         }
         self.lines.finish(false, &mut out);
         self.packed_lines.finish(true, &mut out);
-        let n = self.web.finish();
-        if n > 0 {
-            out.push(CarvedText { dir: self.web.root.clone(), first_offset: self.web.first.unwrap_or(0), count: n, unit: "line(s)" });
-        }
         out
     }
 
@@ -599,9 +571,6 @@ impl TextCarve {
         self.scan_mplog(base, buf, ctx);
         self.scan_bm(base, buf, ctx);
         self.scan_pca(base, buf, ctx);
-        if self.linux {
-            self.scan_web(base, buf, ctx);
-        }
         self.scan_packed(base, buf, ctx);
     }
 
@@ -910,25 +879,6 @@ impl TextCarve {
             if launch { &mut lines.pca_launch } else { &mut lines.pca_general }.push(offset, line);
         }
     }
-
-    /// `] "` ends the time of an access log line and opens the request.
-    fn scan_web(&mut self, base: u64, buf: &[u8], ctx: Ctx) {
-        let hits: Vec<usize> = self.web_time_end.find_iter(buf).collect();
-        let t = WEB_TIME.len();
-        for p in hits {
-            if p < t + 1 || buf[p - t - 1] != b'[' || !shaped8(&buf[p - t..p], WEB_TIME) {
-                continue;
-            }
-            let bracket = p - t - 1;
-            let Some(s) = ctx.start(start8(buf, bracket, WEB_PREFIX_MAX)) else { continue };
-            let Some(end) = ctx.end(end8(buf, p + 3, WEB_LINE_MAX)) else { continue };
-            // (a line that is not UTF-8 is skipped by the parser of the live file too)
-            let Ok(line) = std::str::from_utf8(&buf[s..end]) else { continue };
-            if self.access.as_ref().is_some_and(|a| a.event(line, "", &self.utc).is_some()) {
-                self.web.push(base + s as u64, line);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -970,7 +920,7 @@ mod tests {
     fn a_report_is_carved_whole_and_gives_the_row_of_the_live_file() {
         let out = out_dir("wer");
         let disk = on_disk(&[&report_bytes()]);
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0x4000, &disk);
         // the same bytes met again (a second copy on the disk) add nothing
         t.scan_block(0x90000, &disk);
@@ -1002,7 +952,7 @@ mod tests {
         // the same words in UTF-8 are not a report
         let utf8 = REPORT.as_bytes().to_vec();
         let disk = on_disk(&[&no_time, &bad_time, &no_program, &utf8]);
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0, &disk);
         assert!(t.finish().is_empty());
         assert!(!out.join("wer_carved").exists());
@@ -1013,7 +963,7 @@ mod tests {
         let disk = on_disk(&[&report_bytes()]);
         let whole = {
             let out = out_dir("wer_whole");
-            let mut t = TextCarve::new(&out, false);
+            let mut t = TextCarve::new(&out);
             t.scan_block(0, &disk);
             let made = t.finish();
             let f = std::fs::read(made[0].dir.join("ProgramData/Microsoft/Windows/WER/ReportArchive").join(format!("carved_{:012x}", 514)).join("Report.wer")).unwrap();
@@ -1024,7 +974,7 @@ mod tests {
         // cut at every kind of place: in the fixed start, in the middle, one byte before the end
         for cut in [520, 530, 514 + 40, 700, 900, 514 + report_bytes().len() - 3, 514 + report_bytes().len() - 2] {
             let out = out_dir(&format!("wer_cut_{cut}"));
-            let mut t = TextCarve::new(&out, false);
+            let mut t = TextCarve::new(&out);
             t.scan_block(0, &disk[..cut]);
             t.scan_block(cut as u64, &disk[cut..]);
             let made = t.finish();
@@ -1047,7 +997,7 @@ mod tests {
             let out = out_dir(if utf16 { "mplog16" } else { "mplog8" });
             let bytes = if utf16 { [vec![0xFF, 0xFE], utf16_bytes(MPLOG)].concat() } else { MPLOG.as_bytes().to_vec() };
             let disk = on_disk(&[&bytes]);
-            let mut t = TextCarve::new(&out, false);
+            let mut t = TextCarve::new(&out);
             t.scan_block(0, &disk);
             t.scan_block(1 << 20, &disk);
             let made = t.finish();
@@ -1069,7 +1019,7 @@ mod tests {
         let disk = on_disk(&[&bytes]);
         for cut in (514..514 + bytes.len()).step_by(7) {
             let out = out_dir("mplog_cut");
-            let mut t = TextCarve::new(&out, false);
+            let mut t = TextCarve::new(&out);
             t.scan_block(0, &disk[..cut]);
             t.scan_block(cut as u64, &disk[cut..]);
             let made = t.finish();
@@ -1081,7 +1031,7 @@ mod tests {
         }
         // three blocks, the middle one a few bytes long
         let out = out_dir("mplog_cut3");
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0, &disk[..600]);
         t.scan_block(600, &disk[600..640]);
         t.scan_block(640, &disk[640..]);
@@ -1102,7 +1052,7 @@ mod tests {
             // a line of another log
             b"2026-10-27T09:01:02.123Z INFO server started\n",
         ];
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0, &on_disk(&parts));
         // longer than a line can be
         let mut long = b"\n2026-10-27T09:01:02.123Z ProcessImageName: ".to_vec();
@@ -1122,7 +1072,7 @@ mod tests {
             let out = out_dir(if utf16 { "pca16" } else { "pca8" });
             let enc = |s: &str| if utf16 { utf16_bytes(s) } else { s.as_bytes().to_vec() };
             let disk = on_disk(&[&enc(dic), &enc(general)]);
-            let mut t = TextCarve::new(&out, false);
+            let mut t = TextCarve::new(&out);
             t.scan_block(0x1000, &disk);
             let made = t.finish();
             assert_eq!(made.len(), 1);
@@ -1139,7 +1089,7 @@ mod tests {
         let disk = on_disk(&[dic.as_bytes(), &utf16_bytes(general)]);
         for cut in (500..disk.len() - 500).step_by(11) {
             let out = out_dir("pca_cut");
-            let mut t = TextCarve::new(&out, false);
+            let mut t = TextCarve::new(&out);
             t.scan_block(0, &disk[..cut]);
             t.scan_block(cut as u64, &disk[cut..]);
             assert_eq!(t.finish().iter().map(|m| m.count).sum::<usize>(), 4, "cut at {cut}");
@@ -1160,7 +1110,7 @@ mod tests {
             b"2026-10-27 09:05:00.000|22222|C:\\Temp\\x.exe\n",
             b"2026-10-27 09:05:00.000|2|not a path|x\n",
         ];
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0, &on_disk(&parts));
         assert!(t.finish().is_empty());
     }
@@ -1169,43 +1119,6 @@ mod tests {
 203.0.113.86 - - [23/Sep/2026:15:52:00 +0000] \"GET /index.html HTTP/1.1\" 200 120 \"-\" \"-\"\n\
 10.0.0.9 - bob [23/Sep/2026:15:54:00 +0200] \"GET /shell.php?cmd=whoami%3Bid HTTP/1.1\" 200 120\n\
 10.0.0.9 - - [23/Sep/2026:15:54:01] \"POST /no-zone.php HTTP/1.1\" 200 120\n";
-
-    #[test]
-    fn access_log_lines_are_carved_on_linux_sources_only() {
-        let disk = on_disk(&[ACCESS.as_bytes()]);
-        let out = out_dir("web_windows");
-        let mut t = TextCarve::new(&out, false);
-        t.scan_block(0, &disk);
-        assert!(t.finish().is_empty());
-
-        let out = out_dir("web");
-        let mut t = TextCarve::new(&out, true);
-        t.scan_block(0, &disk);
-        t.scan_block(1 << 20, &disk);
-        let made = t.finish();
-        assert_eq!(made.len(), 1);
-        // the script and the command; not the plain GET, not the line whose time has no zone
-        assert_eq!((made[0].count, t.web_lines()), (2, 2));
-        let file = made[0].dir.join("var").join("log").join("carved").join("access.log");
-        let carved = crate::parsers::linux::process_linux_file(&file, "WEB01");
-        let live_file = out.join("live_access.log");
-        std::fs::write(&live_file, ACCESS).unwrap();
-        // the live file read in a zone that is not UTC: the lines with a zone give the same rows
-        let madrid = HostTimezone::from_spec("Europe/Madrid").unwrap();
-        let live: Vec<Event> = crate::parsers::linux::web::parse_web_access_log(&live_file, "WEB01", &madrid).into_iter().filter(|e| e.processname != "/no-zone.php").collect();
-        assert_eq!(carved.iter().map(key).collect::<Vec<_>>(), live.iter().map(key).collect::<Vec<_>>());
-        assert_eq!(carved[1].artifact, "linux:web:command_injection");
-        let _ = std::fs::remove_dir_all(&out);
-
-        for cut in (500..disk.len() - 500).step_by(13) {
-            let out = out_dir("web_cut");
-            let mut t = TextCarve::new(&out, true);
-            t.scan_block(0, &disk[..cut]);
-            t.scan_block(cut as u64, &disk[cut..]);
-            assert_eq!(t.finish().iter().map(|m| m.count).sum::<usize>(), 2, "cut at {cut}");
-            let _ = std::fs::remove_dir_all(&out);
-        }
-    }
 
     #[test]
     fn lines_go_to_disk_as_they_pile_up_and_stay_in_order() {
@@ -1230,12 +1143,12 @@ mod tests {
         // the line ends with the block and nothing follows it there: the next block is elsewhere
         let out = out_dir("gap");
         let line = b"\nC:\\Tools\\a.exe|2026-10-27 09:01:02.123";
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0, line);
         t.scan_block(1 << 30, b"\0\0\0\0unrelated");
         assert_eq!(t.pca_lines(), 1);
         // ... and at the end of the source
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0, line);
         assert_eq!(t.pca_lines(), 0);
         assert_eq!(t.finish().iter().map(|m| m.count).sum::<usize>(), 1);
@@ -1295,7 +1208,7 @@ mod tests {
     fn a_report_in_compressed_clusters_is_carved_and_gives_the_row_of_the_live_file() {
         let out = out_dir("wer_packed");
         let disk = in_clusters(&[PACKED_REPORT]);
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0x10000, &disk);
         // the same report met again, not compressed: nothing more
         t.scan_block(0x90000, &on_disk(&[PACKED_REPORT_TEXT]));
@@ -1325,7 +1238,7 @@ mod tests {
         // before it, in its first bytes, in its text, in its chunks of zeros, after it
         for cut in [at - 1, at, at + 1, at + 5, at + 12, at + 600, at + 1180, at + PACKED_REPORT.len() - 3, at + PACKED_REPORT.len(), at + 4096] {
             let out = out_dir(&format!("wer_packed_cut_{cut}"));
-            let mut t = TextCarve::new(&out, false);
+            let mut t = TextCarve::new(&out);
             t.scan_block(0, &disk[..cut]);
             t.scan_block(cut as u64, &disk[cut..]);
             let made = t.finish();
@@ -1335,7 +1248,7 @@ mod tests {
         }
         // in three blocks, the source ending inside its last chunk of zeros
         let out = out_dir("wer_packed_cut3");
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0, &disk[..at + 100]);
         t.scan_block(at as u64 + 100, &disk[at + 100..at + 140]);
         t.scan_block(at as u64 + 140, &disk[at + 140..at + PACKED_REPORT.len() - 3]);
@@ -1350,7 +1263,7 @@ mod tests {
         assert!(report.len() > 2 * lznt1::UNIT && report.len() < 3 * lznt1::UNIT);
         let clusters = lznt1::ntfs_clusters(&report);
         let out = out_dir("wer_packed_long");
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0, &in_clusters(&[&clusters]));
         let made = t.finish();
         assert_eq!(made.iter().map(|m| (m.count, m.first_offset)).collect::<Vec<_>>(), vec![(1, 0x3000)]);
@@ -1370,7 +1283,7 @@ mod tests {
             from += len;
         }
         let out = out_dir("wer_packed_strides");
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0, &disk);
         let made = t.finish();
         assert_eq!(made.iter().map(|m| (m.count, m.first_offset)).collect::<Vec<_>>(), vec![(1, 0x1000)]);
@@ -1383,7 +1296,7 @@ mod tests {
         let first_unit = lznt1::read_unit(&clusters, 0).end.div_ceil(4096) * 4096;
         let disk = [noise(4096, 5), clusters[..first_unit].to_vec(), PACKED_REPORT.to_vec()].concat();
         let out = out_dir("wer_packed_split");
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0, &disk);
         let made = t.finish();
         assert_eq!(made.iter().map(|m| (m.count, m.first_offset)).collect::<Vec<_>>(), vec![(2, 0x1000)]);
@@ -1400,7 +1313,7 @@ mod tests {
         let log_first = lznt1::read_unit(&log_clusters, 0).end.div_ceil(4096) * 4096;
         let disk = [noise(4096, 5), clusters[..first_unit].to_vec(), log_clusters[log_first..].to_vec()].concat();
         let out = out_dir("wer_packed_other");
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0, &disk);
         let made = t.finish();
         assert_eq!(made.iter().map(|m| (m.dir.file_name().unwrap().to_str().unwrap(), m.count)).collect::<Vec<_>>(), vec![("wer_lznt1_carved", 1)]);
@@ -1418,7 +1331,7 @@ mod tests {
             let mut disk = in_clusters(&[&clusters[..4096]]);
             disk[0x4000..0x5000].copy_from_slice(&other);
             let out = out_dir("wer_packed_overwritten");
-            let mut t = TextCarve::new(&out, false);
+            let mut t = TextCarve::new(&out);
             t.scan_block(0, &disk);
             let made = t.finish();
             assert_eq!(made.iter().map(|m| (m.count, m.first_offset)).collect::<Vec<_>>(), vec![(1, 0x3000)]);
@@ -1435,7 +1348,7 @@ mod tests {
         let out = out_dir("wer_packed_strict");
         let binary = lznt1::ntfs_clusters(&[utf16_bytes("ab"), noise(9000, 3)].concat());
         let no_time = lznt1::ntfs_clusters(&[vec![0xFF, 0xFE], utf16_bytes("Version=1\r\nEventType=APPCRASH\r\nReportType=2\r\nAppPath=C:\\x.exe\r\n")].concat());
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0, &in_clusters(&[&binary, &no_time]));
         assert!(t.finish().is_empty());
         assert!(!out.join("wer_lznt1_carved").exists());
@@ -1449,7 +1362,7 @@ mod tests {
         let dic = "C:\\Tools\\procexp64.exe|2026-10-27 09:01:02.123\r\n%programfiles%\\x\\y.exe|2026-10-27 09:01:03.000\r\n";
         let pca = [vec![0xFF, 0xFE], utf16_bytes(dic)].concat();
         let out = out_dir("lines_packed");
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0, &in_clusters(&[&lznt1::ntfs_clusters(&log), &lznt1::ntfs_clusters(&pca)]));
         let made = t.finish();
         assert_eq!(made.iter().map(|m| (m.dir.file_name().unwrap().to_str().unwrap(), m.unit)).collect::<Vec<_>>(), vec![("mplog_lznt1_carved", "line(s) from compressed clusters"), ("pca_lznt1_carved", "line(s) from compressed clusters")]);
@@ -1513,7 +1426,7 @@ END BM telemetry\r\n\r\n\
         let out = out_dir("bm");
         let bytes = [vec![0xFF, 0xFE], utf16_bytes(BM_BLOCKS)].concat();
         let disk = on_disk(&[&bytes]);
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0x8000, &disk);
         t.scan_block(1 << 20, &disk);
         let made = t.finish();
@@ -1532,7 +1445,7 @@ END BM telemetry\r\n\r\n\
         // cut by the end of a block anywhere: the same two blocks, each once
         for cut in (514..514 + bytes.len()).step_by(7) {
             let out = out_dir("bm_cut");
-            let mut t = TextCarve::new(&out, false);
+            let mut t = TextCarve::new(&out);
             t.scan_block(0, &disk[..cut]);
             t.scan_block(cut as u64, &disk[cut..]);
             let made = t.finish();
@@ -1543,7 +1456,7 @@ END BM telemetry\r\n\r\n\
 
         // the same log in compressed clusters
         let out = out_dir("bm_packed");
-        let mut t = TextCarve::new(&out, false);
+        let mut t = TextCarve::new(&out);
         t.scan_block(0, &in_clusters(&[&lznt1::ntfs_clusters(&bytes)]));
         let made = t.finish();
         assert_eq!(made.iter().map(|m| (m.count, m.first_offset, m.unit)).collect::<Vec<_>>(), vec![(2, 0x3000, "line(s) from compressed clusters")]);
@@ -1559,7 +1472,7 @@ END BM telemetry\r\n\r\n\
             let out = out_dir(name);
             // the text stops where the cluster does: other bytes follow
             let disk = on_disk(&[&utf16_bytes(text)]);
-            let mut t = TextCarve::new(&out, false);
+            let mut t = TextCarve::new(&out);
             t.scan_block(0, &disk);
             let made = t.finish();
             let rows = made.first().map(|m| crate::parsers::windows::process_windows_target(&m.dir, true, Some("H"))).unwrap_or_default();

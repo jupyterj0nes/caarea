@@ -45,13 +45,9 @@ pub fn run(events: &[Event], tree: &ProcessTree) -> Vec<Finding> {
 
 /// A row whose `processname` is not a program that ran, so nothing is said of where it "ran
 /// from" or of how its name looks: the package of an installer event, the destination of a
-/// BITS download, the page of a web request the server refused (a 404 for a name a scanner
-/// made up is not a script on the host).
+/// BITS download.
 fn names_no_program(e: &Event) -> bool {
-    if e.artifact.starts_with("evtx:msi:") || e.artifact.starts_with("evtx:bits:") {
-        return true;
-    }
-    e.artifact.starts_with("linux:web:") && e.commandline.as_deref().is_some_and(|c| c.contains("(Status: 4") || c.contains("(Status: 5"))
+    e.artifact.starts_with("evtx:msi:") || e.artifact.starts_with("evtx:bits:")
 }
 
 /// What the row proves of the file it names, as the title of a finding says it. A finding
@@ -274,14 +270,9 @@ fn linux_rules(events: &[Event], tree: &ProcessTree, i: usize, out: &mut Vec<Fin
     if !raw.starts_with('/') && !is_process_record {
         return;
     }
-    // a request to a web server names a page by its address, not a file of the host by its
-    // path: `/tmp/x.php` asked of a server is not in `/tmp`. Its name is judged, its folder is not
-    let web = e.artifact.starts_with("linux:web:");
     // a bare name is a whole name even with a slash in it (`kworker/u8:2`); in a path a
     // bracketed name is one component (`/tmp/[kworker/0:1]`)
-    let (dir, name) = if web {
-        (String::new(), raw.rsplit('/').next().unwrap_or(&raw).to_string())
-    } else if !raw.starts_with('/') {
+    let (dir, name) = if !raw.starts_with('/') {
         (String::new(), raw.clone())
     } else if let Some(b) = raw.find('[') {
         (raw[..b].trim_end_matches('/').to_string(), raw[b..].to_string())
@@ -306,7 +297,7 @@ fn linux_rules(events: &[Event], tree: &ProcessTree, i: usize, out: &mut Vec<Fin
             "The name is displayed differently from how it is spelled. Nothing legitimate ships with one.".to_string(),
         );
     }
-    if !web && names::is_kernel_thread_name(&name) && (e.artifact.starts_with("linux:audit:execve") || raw.starts_with('/')) {
+    if names::is_kernel_thread_name(&name) && (e.artifact.starts_with("linux:audit:execve") || raw.starts_with('/')) {
         push(
             "NAM-FAKE-KERNEL",
             "",
@@ -447,12 +438,6 @@ mod tests {
         assert_eq!(title("ntfs:usn:file_create", exe, None), "upd.exe was written to Users\\Public");
         // the state of the evidence does not change what the row is
         assert_eq!(title("registry:amcache:file:vss [2026-09-04T08:12:53Z]", exe, None), "upd.exe was in Users\\Public");
-        // Linux: a request to a web server names a page, not a file of the host
-        let web = vec![Event { commandline: Some("GET /tmp/x.php?cmd=id (Status: 200, Client: 10.0.0.9)".to_string()), ..ev("linux:web:command_injection", "/tmp/x.php") }, ev("linux:audit:execve", "/tmp/x")];
-        let tree = ProcessTree::build(&web);
-        let found = run(&web, &tree);
-        assert!(found.iter().all(|f| f.row == 1), "{:?}", found.iter().map(|f| (&f.artifact, &f.title)).collect::<Vec<_>>());
-        assert!(found.iter().any(|f| f.title == "x ran from /tmp"), "{:?}", found.iter().map(|f| &f.title).collect::<Vec<_>>());
     }
 
     fn hits(events: &[Event]) -> Vec<(&'static str, u8)> {

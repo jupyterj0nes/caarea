@@ -121,7 +121,6 @@ const SOURCES: &[(&str, &str)] = &[
     ("linux:journal:process", "A process named in the journal."),
     ("linux:package", "A package installed, upgraded or removed."),
     ("linux:utmp", "The login records: a boot, a login or a logout."),
-    ("linux:web", "A request in a web server's log that ran, or tried to run, a command on the server."),
     ("linux:container", "A container was created or started."),
     ("linux:cloud_init", "A command cloud-init ran when the machine was first set up."),
     ("linux:crash", "A program crashed: it had run."),

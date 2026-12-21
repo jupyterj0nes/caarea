@@ -1,5 +1,5 @@
 //! Host time zone discovery for zone-less Linux timestamps (classic syslog, `dpkg.log`,
-//! `ps lstart`, access logs without offset).
+//! `ps lstart`).
 //!
 //! The zone is taken from the evidence itself, in this order of confidence:
 //! 1. `etc/timezone` (IANA name, Debian family)

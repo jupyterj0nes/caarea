@@ -159,7 +159,6 @@ pub fn is_relevant_artifact(entry_name: &str) -> bool {
         || file_name == "kern.log" || file_name.starts_with("kern.log.")
         || file_name == "dpkg.log" || file_name.starts_with("dpkg.log.")
         || file_name == "yum.log" || file_name.starts_with("yum.log.")
-        || file_name.ends_with("access_log") || file_name.ends_with("access.log") || file_name.contains("access.log.")
         || file_name == "dmesg.txt" || file_name == "dmesg" || file_name.starts_with("dmesg.")
     {
         return true;
@@ -183,7 +182,7 @@ pub fn is_relevant_artifact(entry_name: &str) -> bool {
         return true;
     }
 
-    // Linux process accounting, GUI recently used, web access logs, and crash logs
+    // Linux process accounting, GUI recently used, and crash logs
     if file_name.contains("pacct") || file_name.contains("psacct") || lower.contains("/account/acct")
         || file_name == "recently-used.xbel"
         || file_name.contains("segfault") || file_name.contains("coredump")
@@ -1035,7 +1034,6 @@ mod tests {
             "[root]/var/log/pacman.log",
             "[root]/var/log/dnf.rpm.log",
             "[root]/var/lib/systemd/timers/stamp-apt-daily.timer",
-            "[root]/var/log/httpd/ssl_access_log-20260101",
             "[root]/var/log/secure.1",
             "[root]/var/log/cron.2.gz",
             "[root]/var/log/apt/history.log.1.gz",
@@ -1060,6 +1058,10 @@ mod tests {
             "Tasks/updater.exe",
             "export/evil-task.xml",
             "C/Windows/System32/wbem/Repository/OBJECTS.DATA",
+            // a web server's access log says what was asked of it, not that anything ran
+            "[root]/var/log/httpd/ssl_access_log-20260101",
+            "[root]/var/log/nginx/access.log",
+            "[root]/var/log/apache2/access.log.1",
         ] {
             assert!(!is_relevant_artifact(left), "{}", left);
         }

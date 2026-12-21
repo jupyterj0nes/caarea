@@ -298,7 +298,7 @@ pub(crate) fn wanted(path: &str, name: &str) -> bool {
         return true;
     }
     if p.starts_with("/var/log/") {
-        // rotated and compressed variants included; journals; audit; web logs
+        // rotated and compressed variants included; journals; audit
         let stem = n.split('.').next().unwrap_or("");
         return matches!(
             stem,
@@ -306,8 +306,6 @@ pub(crate) fn wanted(path: &str, name: &str) -> bool {
                 | "wtmp" | "btmp" | "lastlog" | "sudo" | "pacct" | "acct" | "dmesg" | "boot" | "cloud-init" | "cloud-init-output"
         ) || n.ends_with(".journal")
             || n.ends_with(".journal~")
-            || n.contains("access.log")
-            || n.contains("access_log")
             || p.contains("/var/log/pods/");
     }
     if p.starts_with("/var/account") || p.starts_with("/var/log/account") {

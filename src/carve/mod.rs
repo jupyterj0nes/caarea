@@ -11,7 +11,7 @@
 //!
 //! Carving is opt-in (`--carve`). Whole hives and EVTX chunks are written to the staging
 //! folder and go through the normal parsers, and so do the text structures that carry their
-//! own time (`text`: error reports, Defender and PCA log lines, access log lines, also inside the
+//! own time (`text`: error reports, Defender and PCA log lines, also inside the
 //! clusters of a file NTFS kept compressed (`lznt1`); `linux`: audit lines, stamped history);
 //! small structures (MFT records, index entries, journal
 //! records, Prefetch files, orphan event records) become rows directly. Every row
@@ -115,8 +115,6 @@ pub struct CarveStats {
     pub mplog_lines: usize,
     /// Program Compatibility Assistant lines kept (`PcaAppLaunchDic`, `PcaGeneralDb`).
     pub pca_lines: usize,
-    /// Access log lines kept (requests the web parser makes a row of).
-    pub web_lines: usize,
     /// Reports, Defender lines and PCA lines, of the counts above, that were read from the
     /// clusters of a file NTFS kept compressed.
     pub text_compressed: usize,
@@ -145,7 +143,6 @@ impl CarveStats {
         self.wer_left += s.wer_left;
         self.mplog_lines += s.mplog_lines;
         self.pca_lines += s.pca_lines;
-        self.web_lines += s.web_lines;
         self.text_compressed += s.text_compressed;
     }
 }
@@ -198,9 +195,6 @@ impl CarveOutput {
                 s.pca_lines,
                 if s.text_compressed > 0 { format!(" ({} of them from compressed clusters)", s.text_compressed) } else { String::new() }
             ));
-        }
-        if s.web_lines > 0 {
-            parts.push(format!("{} web request(s)", s.web_lines));
         }
         if s.read_errors > 0 || s.stalls > 0 {
             parts.push(format!("{} read error(s), {} stall(s)", s.read_errors, s.stalls));
@@ -443,8 +437,8 @@ pub fn carve_source(
     let mut pacct_count = 0usize;
     let mut utmp_count = 0usize;
     let mut text = linux::TextCarve::default();
-    // text with a time of its own: Windows structures everywhere, access logs on Linux sources
-    let mut texts = text::TextCarve::new(out_dir, linux);
+    // text with a time of its own: the Windows structures, on every source
+    let mut texts = text::TextCarve::new(out_dir);
     let mut on_block = |base: u64, block: &[u8]| {
         let started = std::time::Instant::now();
         if linux {
@@ -568,7 +562,6 @@ pub fn carve_source(
     stats.wer_left = texts.wer_left;
     stats.mplog_lines = texts.mplog_lines();
     stats.pca_lines = texts.pca_lines();
-    stats.web_lines = texts.web_lines();
     stats.text_compressed = texts.packed_count();
     if std::env::var_os("CAAREA_TIMING").is_some() {
         let total = pass_started.elapsed();
@@ -739,18 +732,16 @@ mod tests {
         out.stats.wer_reports = 2;
         out.stats.mplog_lines = 31;
         out.stats.pca_lines = 4;
-        out.stats.web_lines = 7;
         let mut inside = CarveStats::default();
         inside.wer_reports = 1;
         inside.pca_lines = 1;
         out.stats.add(&inside);
         let s = out.summary();
-        assert!(s.contains("3 error report(s), 31 Defender log line(s), 5 PCA line(s);"), "{s}");
+        assert!(s.contains("3 error report(s), 31 Defender log line(s), 5 PCA line(s) ("), "{s}");
         inside.text_compressed = 2;
         out.stats.add(&inside);
         let s = out.summary();
         assert!(s.contains("4 error report(s), 31 Defender log line(s), 6 PCA line(s) (2 of them from compressed clusters)"), "{s}");
-        assert!(s.contains("7 web request(s)"), "{s}");
         assert!(CarveOutput::default().summary().starts_with("nothing recovered"));
     }
 
@@ -767,13 +758,13 @@ mod tests {
         put(0x30000, b"C:\\Tools\\procexp64.exe|2026-10-27 09:01:02.123\r\n");
         // a report as NTFS keeps it in a compressed folder: one unit, in one cluster
         put(0x50000, include_bytes!("testdata/report_unit.lznt1"));
-        // an access log line: a Linux structure, not looked for on this source
+        // an access log line: a request, not a run, so not carved on any source
         put(0x40000, b"10.0.0.9 - - [23/Sep/2026:15:54:00 +0200] \"POST /up.php HTTP/1.1\" 200 12\n");
         let out_dir = std::env::temp_dir().join(format!("caarea_carve_pass_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out_dir);
         let mut src = MemorySource::from_bytes(disk.clone(), "disk.img");
         let out = carve_source(&mut src, &out_dir, &HashSet::new(), &HashSet::new(), None, "WS01", false, true, true);
-        assert_eq!((out.stats.wer_reports, out.stats.mplog_lines, out.stats.pca_lines, out.stats.web_lines, out.stats.text_compressed), (2, 1, 1, 0, 1), "{}", out.summary());
+        assert_eq!((out.stats.wer_reports, out.stats.mplog_lines, out.stats.pca_lines, out.stats.text_compressed), (2, 1, 1, 1), "{}", out.summary());
         let tags: Vec<(String, String)> = out.dirs.iter().map(|(d, p)| (d.file_name().unwrap().to_string_lossy().to_string(), p.detail.clone())).collect();
         assert_eq!(
             tags,
@@ -802,15 +793,13 @@ mod tests {
             ]
         );
 
-        // the same bytes as a Linux source: the access log line is carved too
+        // the same bytes as a Linux source: the access log line is not carved there either
         let out_linux = std::env::temp_dir().join(format!("caarea_carve_pass_linux_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out_linux);
         let mut src = MemorySource::from_bytes(disk, "disk.img");
         let out = carve_source(&mut src, &out_linux, &HashSet::new(), &HashSet::new(), None, "web01", true, true, true);
-        assert_eq!(out.stats.web_lines, 1, "{}", out.summary());
-        let web = out.dirs.iter().find(|(d, _)| d.ends_with("web_carved")).expect("web_carved");
-        let rows = crate::parsers::linux::process_linux_target(&web.0, true).unwrap();
-        assert_eq!(rows.iter().map(|e| (e.artifact.as_str(), e.computer.as_str(), e.processname.as_str())).collect::<Vec<_>>(), vec![("linux:web:script_execution", "web01", "/up.php")]);
+        assert!(!out.summary().contains("web request"), "{}", out.summary());
+        assert!(out.dirs.iter().all(|(d, _)| !d.ends_with("web_carved")), "{:?}", out.dirs);
         let _ = std::fs::remove_dir_all(&out_dir);
         let _ = std::fs::remove_dir_all(&out_linux);
     }
@@ -858,8 +847,8 @@ mod tests {
         let mut disk = vec![0u8; 4 << 20];
         let mut put = |at: usize, bytes: &[u8]| disk[at..at + bytes.len()].copy_from_slice(bytes);
         put(0x10000, &first);
-        // inside the eight megabytes the first header speaks of: a line of an access log, a
-        // line of the program compatibility log, and a second journal
+        // inside the eight megabytes the first header speaks of: a line of an access log (not
+        // carved), a line of the program compatibility log, and a second journal
         put(0x80000, b"10.0.0.9 - - [23/Sep/2026:15:54:00 +0200] \"POST /up.php HTTP/1.1\" 200 12\n");
         put(0x90000, b"C:\\Tools\\procexp64.exe|2026-10-27 09:01:02.123\r\n");
         put(0x100000, &second);
@@ -873,7 +862,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out_dir);
         let mut src = MemorySource::from_bytes(disk.clone(), "disk.img");
         let out = carve_source(&mut src, &out_dir, &HashSet::new(), &HashSet::new(), None, "web01", true, true, true);
-        assert_eq!((out.stats.journals, out.stats.web_lines), (2, 2), "{}", out.summary());
+        assert_eq!(out.stats.journals, 2, "{}", out.summary());
         let journals: Vec<&(PathBuf, Provenance)> = out.dirs.iter().filter(|(d, _)| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("journal_"))).collect();
         assert_eq!(journals.iter().map(|(_, p)| p.detail.clone()).collect::<Vec<_>>(), [format!("@0x10000 journal {} bytes", first.len()), format!("@0x100000 journal {} bytes", second.len())], "the bytes of its objects, not the eight megabytes of its header");
         let mut commands = Vec::new();

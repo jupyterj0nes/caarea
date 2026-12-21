@@ -11,7 +11,6 @@ pub mod syslog;
 pub mod timer_stamp;
 pub mod timezone;
 pub mod utmp;
-pub mod web;
 pub mod xbel;
 
 pub use timezone::HostTimezone;
@@ -260,8 +259,6 @@ pub fn is_linux_artifact(path: &Path) -> bool {
         || f == "audit.log"
         || f.starts_with("audit.log.")
         || is_syslog_family(f)
-        || f.contains("access_log")
-        || f.contains("access.log")
         || f == "dmesg.txt"
         || f == "dmesg"
         || f.starts_with("dmesg.")
@@ -492,11 +489,6 @@ pub fn process_linux_file_tz(path: &Path, hostname: &str, tz: &HostTimezone) -> 
         let mut events = syslog::parse_syslog_file(path, hostname, tz);
         events.extend(crash::parse_segfault_log(path, hostname));
         return events;
-    }
-
-    // 7. Web server access logs (dynamic execution / webshells)
-    if filename.contains("access_log") || filename.contains("access.log") {
-        return if compressed { Vec::new() } else { web::parse_web_access_log(path, hostname, tz) };
     }
 
     // 8. Crash and segfault logs (dmesg)
