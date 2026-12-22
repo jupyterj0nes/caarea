@@ -502,6 +502,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         Some(spec) => Some(HostTimezone::from_spec(spec).ok_or_else(|| cli::refused(cli::E_ARG_ZONE, format!("cannot parse --tz value '{}' (use an IANA name such as Europe/Madrid, UTC, or ±HH:MM)", spec)))?),
         None => None,
     };
+    // the computer the analyst says the -f files are from: written only where a file does
+    // not say its own
+    let hostname: Option<String> = match matches.get_one::<String>("hostname") {
+        Some(_) if files.is_none() => return Err(cli::refused(cli::E_ARG_NO_EFFECT, "--hostname names the computer of the files given with -f, and no -f was given (a folder, an image or a package given with -d says its computer itself)").into()),
+        Some(name) => {
+            let name = name.trim();
+            let good = !name.is_empty() && name.len() <= 255 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            if !good || name.eq_ignore_ascii_case("Unknown") {
+                return Err(cli::refused(cli::E_ARG_VALUE, format!("--hostname '{}' is not a computer name: letters, digits, '-', '_' and '.', up to 255, and not Unknown", name)).into());
+            }
+            Some(name.to_string())
+        }
+        None => None,
+    };
     let mut limits: [Option<u64>; 2] = [None, None];
     for (n, (id, name)) in [("stage_limit", "--stage-limit"), ("sparse_limit", "--sparse-limit")].into_iter().enumerate() {
         if let Some(text) = matches.get_one::<String>(id) {
@@ -681,11 +695,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         all_events.extend(dir_events);
     }
 
-    // Process individual files. A hive without a computer name of its own (NTUSER.DAT,
-    // Amcache.hve, SOFTWARE) and a Windows artifact given alone take it from a SYSTEM hive
-    // given with -f in the same run: the one in the same folder, else the one name every
-    // SYSTEM given says. SYSTEM hives of two hosts and none next to it: `Unknown` stays.
-    let file_hosts = system_hosts_given(&workspace.files);
+    // Process individual files. The computer of a row is the one its file says; a file that
+    // does not say it (NTUSER.DAT, Amcache.hve, a Prefetch, a shell history) leaves `Unknown`,
+    // said with W-HOST-01, or takes --hostname: nothing else of the run is taken to say it.
     for file in &workspace.files {
         let path = Path::new(file);
         let rows_before = all_events.len();
@@ -708,9 +720,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             FileRoute::Ntfs => all_events.extend(parsers::ntfs::process_ntfs_file(path, &header[..bytes_read], silent).unwrap_or_default()),
             FileRoute::Linux => {
                 let parent = path.parent();
-                let hostname = parent
-                    .map(parsers::linux::detect_linux_hostname)
-                    .unwrap_or_else(|| "LinuxHost".to_string());
+                // (a line that names its host, as syslog does, keeps it; the others say none)
+                let hostname = "Unknown".to_string();
                 let tz = tz_override
                     .clone()
                     .or_else(|| parent.map(HostTimezone::detect))
@@ -725,12 +736,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             FileRoute::Skip(why) => log_message(silent, &why),
         }
         // each row says the file it came from, as a row of a folder does (a Linux file has
-        // said it already), and a row without its host takes the one of a SYSTEM given
+        // said it already); a row whose file does not say its computer is said, or named
         let rows = &mut all_events[rows_before..];
         utils::stamp_source_file(rows, &utils::source_file_name(path, path));
-        if let Some(host) = host_for_file(path, &file_hosts) {
-            for e in rows.iter_mut().filter(|e| e.computer == "Unknown") {
-                e.computer = host.clone();
+        let unknown = rows.iter().filter(|e| e.computer == "Unknown").count();
+        if unknown > 0 {
+            match &hostname {
+                Some(name) => {
+                    for e in rows.iter_mut().filter(|e| e.computer == "Unknown") {
+                        e.computer = name.clone();
+                    }
+                }
+                None => eprintln!("[{}] {}: the file does not say which computer it is from; its {} row(s) have computer Unknown. --hostname NAME names it", cli::W_HOST_UNKNOWN, path.display(), unknown),
             }
         }
         targets_done += 1;
@@ -888,48 +905,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-
-/// The computer name each SYSTEM hive given with -f says, with the folder it is in.
-fn system_hosts_given(files: &[String]) -> Vec<(std::path::PathBuf, String)> {
-    files
-        .iter()
-        .map(Path::new)
-        .filter(|p| registry::is_system_hive_name(p))
-        .filter_map(|p| registry::detect_computer_name(p).map(|c| (p.parent().map(Path::to_path_buf).unwrap_or_default(), c)))
-        .collect()
-}
-
-/// The host of a file given with -f that does not say its own: the SYSTEM hive in its folder,
-/// else the one name all the SYSTEM hives given agree on. None when none was given, or they
-/// name two hosts and none is next to the file.
-fn host_for_file(path: &Path, hosts: &[(std::path::PathBuf, String)]) -> Option<String> {
-    let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    if let Some((_, c)) = hosts.iter().find(|(f, _)| *f == folder) {
-        return Some(c.clone());
-    }
-    let first = hosts.first()?;
-    hosts.iter().all(|(_, c)| c.eq_ignore_ascii_case(&first.1)).then(|| first.1.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_file_given_alone_takes_the_host_of_the_system_hive_given_with_it() {
-        let h = |dir: &str, name: &str| (std::path::PathBuf::from(dir), name.to_string());
-        let amcache = Path::new("/ev/Windows/AppCompat/Programs/Amcache.hve");
-        // none given: nothing to take
-        assert_eq!(host_for_file(amcache, &[]), None);
-        // one given, in another folder: it is the only host there is
-        assert_eq!(host_for_file(amcache, &[h("/ev/Windows/System32/config", "WS01")]).as_deref(), Some("WS01"));
-        // two hosts: the one next to the file, else none
-        let two = [h("/a/config", "WS01"), h("/b/config", "SRV01")];
-        assert_eq!(host_for_file(Path::new("/b/config/SOFTWARE"), &two).as_deref(), Some("SRV01"));
-        assert_eq!(host_for_file(amcache, &two), None);
-        // one host written two ways is one host
-        assert_eq!(host_for_file(amcache, &[h("/a", "WS01"), h("/b", "ws01")]).as_deref(), Some("WS01"));
-    }
 
     fn ev(ts: &str, proc_name: &str, cmd: &str, pid: u32) -> Event {
         Event {

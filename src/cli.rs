@@ -25,6 +25,9 @@ pub const E_ARG_EXISTS: &str = "E-ARG-08";
 /// An output is one of the evidence files read, or a file already inside an evidence
 /// folder: never written, `--overwrite` or not.
 pub const E_ARG_EVIDENCE: &str = "E-ARG-09";
+/// A file given with -f that does not say which computer it is from: its rows have computer
+/// `Unknown` (unless --hostname names it). Said on the standard error; the run goes on.
+pub const W_HOST_UNKNOWN: &str = "W-HOST-01";
 
 /// An option that cannot be honoured. Its text starts with its code in brackets; the
 /// command ends with exit code 2 before anything is read or written.
@@ -60,7 +63,8 @@ const AFTER_HELP: &str = "Exit codes:
        E-ARG-02  a moment that is no date or date and time (--toi, --start-time, --end-time,
                  --hunt-from, --hunt-to), or a start that is after its end
        E-ARG-03  --toi-window that is not a number of hours from 0 on, or given without --toi
-       E-ARG-04  an option that would have no effect: --hunt-output without --hunt, --toi with
+       E-ARG-04  an option that would have no effect: --hunt-output without --hunt, --hostname
+                 without -f, --toi with
                  --start-time or --end-time, --ui-timeline without --ui or --to-agentc00pr, a
                  --ui-... option without --ui, --state-part without --state, an
                  option of a run (-o, --hunt, --carve, --threads, ...) given with --state, --ui
@@ -69,14 +73,20 @@ const AFTER_HELP: &str = "Exit codes:
        E-ARG-06  a value outside what the option takes: --threads 0, RAYON_NUM_THREADS that is no
                  number, --ui-shot-scale outside 1 to 3, --ui-shot-after below 0, --ui-shot-size
                  that is no WIDTHxHEIGHT, --stage-limit or --sparse-limit that is no size, a --ui-event, a line of --ui-events-file or a
-                 --ui-filter that cannot be read
+                 --ui-filter that cannot be read, a --hostname that is no computer name
        E-ARG-07  the evidence or the place of an output: no -d and no -f, no -o, a folder or a file that
                  is not there, an output in a folder that is not there, two outputs (-o,
                  --process-tree-output, --hunt-output) that name one file, however each is
                  written (a.csv and ./a.csv, a link and what it points at)
        E-ARG-08  a file to write is already there and --overwrite was not given
        E-ARG-09  an output is one of the evidence files read (-f), or a file already inside an
-                 evidence folder (-d): never written, with --overwrite or without it";
+                 evidence folder (-d): never written, with --overwrite or without it
+
+Warnings (standard error; the run goes on, exit code 0):
+       W-HOST-01  a file given with -f does not say which computer it is from (NTUSER.DAT,
+                  Amcache.hve, SOFTWARE, a Prefetch, an $MFT, a shell history): its rows have
+                  computer Unknown. Nothing else given in the run is taken to say it;
+                  --hostname NAME names it";
 
 /// Function to define CLI arguments
 pub fn build_cli() -> Command {
@@ -97,8 +107,14 @@ pub fn build_cli() -> Command {
                 .short('f')
                 .long("file")
                 .value_name("PATH")
-                .help("Single artifact, archive or disk image to process: EVTX, hive, E01/RAW/VMDK/VHD(X)/QCOW2 or any file whose content is a disk image (a cloud snapshot with no extension), ZIP/TAR, log (repeatable). Each row says the file it came from in source_file. A file that does not name its computer (NTUSER.DAT, Amcache.hve, SOFTWARE, a Prefetch) takes the ComputerName of a SYSTEM hive given with -f in the same run: the one in its folder, else the one name all of them say; SYSTEM hives of two computers and none next to it leave Unknown")
+                .help("Single artifact, archive or disk image to process: EVTX, hive, E01/RAW/VMDK/VHD(X)/QCOW2 or any file whose content is a disk image (a cloud snapshot with no extension), ZIP/TAR, log (repeatable). Each row says the file it came from in source_file. The computer of a row is the one the file itself says (the Computer of an event, the ComputerName of a SYSTEM hive, the host of a syslog line); a file that does not say it (NTUSER.DAT, Amcache.hve, SOFTWARE, a Prefetch, an $MFT, a shell history) gives its rows computer Unknown, and the run says so for that file with W-HOST-01: no other file of the run (a SYSTEM hive given with it, a hostname file in its folder, the name of the folder) is taken to say it. --hostname names it")
                 .action(ArgAction::Append),
+        )
+        .arg(
+            Arg::new("hostname")
+                .long("hostname")
+                .value_name("NAME")
+                .help("The computer the files given with -f are from, as the analyst knows it: written in the computer column of every row of a -f file that does not say its own (those that would be Unknown, W-HOST-01). A row whose file says its computer (an event, a SYSTEM hive, a syslog line) keeps what the file says. Every -f file of the run takes the same name: give the files of one computer in one run. Not for -d (a folder, an image or a package says its computer itself): --hostname without -f is refused (E-ARG-04). Letters, digits, '-', '_' and '.', up to 255 (E-ARG-06 otherwise). Example: caarea -f Amcache.hve -f NTUSER.DAT --hostname WS01 -o ws01.csv"),
         )
         .arg(
             Arg::new("modules")

@@ -503,3 +503,89 @@ fn a_time_zone_west_of_utc_is_taken_as_the_value_of_tz() {
     assert!(!said.contains("unexpected argument"), "{said}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A file given with -f says its computer or none: a shell history (no host in it) is
+/// `Unknown` and said with W-HOST-01, never the host of an etc/hostname beside it nor the name
+/// of its folder; a syslog line keeps the host it names. --hostname names the first only, and
+/// is refused without -f or with no computer name.
+#[test]
+fn a_file_given_alone_says_its_own_computer_or_none_and_hostname_names_the_rest() {
+    let d = std::env::temp_dir().join(format!("caarea_fhost_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let ev = d.join("FOLDERHOST");
+    std::fs::create_dir_all(ev.join("etc")).unwrap();
+    std::fs::write(ev.join("etc").join("hostname"), "FILEHOST\n").unwrap();
+    std::fs::write(ev.join(".bash_history"), "#1766224800\nwhoami\n#1766224860\nid\n").unwrap();
+    std::fs::write(ev.join("auth.log"), "Dec 20 10:00:00 web01 sudo:   alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/id\n").unwrap();
+    let hist = ev.join(".bash_history");
+    let auth = ev.join("auth.log");
+    let run = |extra: &[&str], out: &str| {
+        let mut args = vec!["-f", hist.to_str().unwrap(), "-f", auth.to_str().unwrap(), "-o", out, "--overwrite", "--silent"];
+        args.extend_from_slice(extra);
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea")).args(&args).output().unwrap();
+        (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stderr).to_string())
+    };
+    // the computer of each row by the file it came from
+    let hosts = |out: &Path| -> Vec<(String, String)> {
+        let text = std::fs::read_to_string(out).unwrap();
+        let rows = csv_rows(&text);
+        let at = |name: &str| rows[0].iter().position(|h| h == name).unwrap();
+        let (c, s) = (at("computer"), at("source_file"));
+        let mut v: Vec<(String, String)> = rows[1..].iter().map(|r| (r[s].clone(), r[c].clone())).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+
+    let out = d.join("plain.csv");
+    let (code, err) = run(&[], out.to_str().unwrap());
+    assert_eq!(code, 0, "{err}");
+    let said = hosts(&out);
+    assert!(said.contains(&(".bash_history".to_string(), "Unknown".to_string())), "{said:?}");
+    assert!(said.contains(&("auth.log".to_string(), "web01".to_string())), "{said:?}");
+    assert!(!said.iter().any(|(_, h)| h == "FILEHOST" || h == "FOLDERHOST"), "{said:?}");
+    let warned: Vec<&str> = err.lines().filter(|l| l.starts_with("[W-HOST-01]")).collect();
+    assert_eq!(warned.len(), 1, "{err}");
+    assert!(warned[0].contains(".bash_history") && warned[0].contains("2 row(s)") && warned[0].contains("--hostname"), "{err}");
+
+    let out = d.join("named.csv");
+    let (code, err) = run(&["--hostname", "SRV09"], out.to_str().unwrap());
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("W-HOST-01"), "{err}");
+    let said = hosts(&out);
+    assert!(said.contains(&(".bash_history".to_string(), "SRV09".to_string())), "{said:?}");
+    assert!(said.contains(&("auth.log".to_string(), "web01".to_string())), "{said:?}");
+    assert!(!said.iter().any(|(_, h)| h == "Unknown"), "{said:?}");
+
+    for (bad, code) in [("WS 01", "E-ARG-06"), ("Unknown", "E-ARG-06"), ("", "E-ARG-06")] {
+        let (rc, err) = run(&["--hostname", bad], d.join("bad.csv").to_str().unwrap());
+        assert_eq!(rc, 2, "{bad}: {err}");
+        assert!(err.contains(code), "{bad}: {err}");
+    }
+    assert!(!d.join("bad.csv").exists());
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea"))
+        .args(["-d", ev.to_str().unwrap(), "-o", d.join("dir.csv").to_str().unwrap(), "--hostname", "SRV09", "--silent"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("[E-ARG-04]"), "{}", String::from_utf8_lossy(&o.stderr));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The records of a CSV text, quotes and doubled quotes read, a newline inside quotes kept.
+fn csv_rows(text: &str) -> Vec<Vec<String>> {
+    let (mut rows, mut row, mut field, mut quoted) = (Vec::new(), Vec::new(), String::new(), false);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match (ch, quoted) {
+            ('"', true) if chars.peek() == Some(&'"') => { chars.next(); field.push('"'); }
+            ('"', _) => quoted = !quoted,
+            (',', false) => row.push(std::mem::take(&mut field)),
+            ('\r', false) => {}
+            ('\n', false) => { row.push(std::mem::take(&mut field)); rows.push(std::mem::take(&mut row)); }
+            (c, _) => field.push(c),
+        }
+    }
+    if !field.is_empty() || !row.is_empty() { row.push(field); rows.push(row); }
+    rows
+}
