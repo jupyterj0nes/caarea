@@ -5,6 +5,7 @@
 //! the time each one lived. The window does nothing the command line cannot.
 
 pub mod agentlink;
+pub mod selection;
 pub mod case;
 pub mod data;
 pub mod fx;
@@ -120,6 +121,8 @@ pub enum Action {
     View(View),
     Host(Option<usize>),
     Select(usize),
+    Pick(usize, egui::Modifiers),
+    ClearSelection,
     Focus(usize, usize),
     Verdict(usize, &'static str),
     Note(usize, String),
@@ -141,7 +144,7 @@ pub enum Action {
     CopyRow(usize),
     /// Goes to a row in the timeline, letting go of what hides it.
     ShowInTimeline(usize),
-    /// These rows in agentc00pr (none: the case as a whole).
+    AgentCase,
     Agent(Vec<usize>),
     Analyse,
     /// Run the hunt over the case (reads its evidence again, with the hunt on).
@@ -164,6 +167,12 @@ pub struct Queued {
     pub is_dir: bool,
 }
 
+struct AgentTransfer {
+    source_case: Option<PathBuf>,
+    folder: String,
+    events_file: Option<PathBuf>,
+}
+
 /// The dialog that takes the timeline to a case of agentc00pr.
 pub struct AgentDialog {
     exe: PathBuf,
@@ -173,7 +182,7 @@ pub struct AgentDialog {
     pick: Option<usize>,
     new_name: String,
     new_folder: String,
-    rows: Vec<String>,
+    rows: Vec<usize>,
     error: Option<String>,
 }
 
@@ -256,6 +265,7 @@ impl Drop for Scan {
 /// Timelines read away from the window.
 struct Loaded {
     t: Timeline,
+    visit: Option<data::Only>,
     errors: Vec<String>,
     /// The marks a run left to put back, when it left any: what became of them.
     carried: Option<data::Carried>,
@@ -325,6 +335,8 @@ pub struct App {
     /// Where the table of the timeline stands.
     pub table: timeline::Scroll,
     pub selected: Option<usize>,
+    pub picked: BTreeSet<usize>,
+    anchor: Option<usize>,
     pub scroll_to: Option<usize>,
     pub note: String,
     pub tracks: timeline::Tracks,
@@ -390,7 +402,7 @@ pub struct App {
     copying: Option<Receiver<Result<String, String>>>,
     agent: Option<AgentDialog>,
     #[allow(clippy::type_complexity)]
-    agent_job: Option<Receiver<Result<(String, Option<PathBuf>), String>>>,
+    agent_job: Option<Receiver<Result<AgentTransfer, String>>>,
     /// The files of rows written for agentc00pr, and when: removed once it has read them.
     events_files: Vec<(PathBuf, std::time::Instant)>,
     /// The window was closed: what waited was written.
@@ -459,6 +471,8 @@ impl App {
             open_lone_named: false,
             table: timeline::Scroll::default(),
             selected: None,
+            picked: BTreeSet::new(),
+            anchor: None,
             scroll_to: None,
             note: String::new(),
             tracks: timeline::Tracks::default(),
@@ -597,7 +611,7 @@ impl App {
         }
         if paths.iter().all(|p| p.is_file() && inventory::is_timeline(p)) {
             // the timeline of a case opens that case
-            if paths.len() == 1 && self.case.is_none() {
+            if paths.len() == 1 && self.case.is_none() && self.named.iter().all(|n| n.exact.is_none()) {
                 if let Some(file) = case::case_of_timeline(&paths[0]) {
                     self.open_case(&file);
                     return;
@@ -796,11 +810,12 @@ impl App {
         self.host = None;
         self.filter.cancel();
         self.find_due = None;
+        self.agent = None; // a dialog holds row indices into the old table
         self.shown = Vec::new();
         self.tracks = timeline::Tracks::default();
         self.story = story::Story::default();
         self.table = timeline::Scroll::default();
-        self.selected = None;
+        self.clear_selection();
         self.scroll_to = None;
         self.procs = procs::State::default();
         self.lab.forget();
@@ -835,11 +850,16 @@ impl App {
         // a run wrote the timeline again: what the analyst had written goes back on its rows
         let marks = if add { HashMap::new() } else { self.run_marks.clone() };
         let read = paths.clone();
+        let refs: Vec<_> = self.named.iter().filter_map(|n| n.exact).collect();
         // a thread that cannot start drops its end: seen as a reading that broke
         let _ = std::thread::Builder::new().name("caarea-load".into()).spawn(move || {
             let (t, errors) = Timeline::load(&read);
             let carried = (!marks.is_empty()).then(|| t.carry_marks(&marks));
-            let _ = tx.send(Loaded { t, errors, carried });
+            let visit = (!add && !refs.is_empty()).then(|| {
+                let rows = selection::resolve(&t, &refs);
+                data::Only { said: format!("agentc00pr · {} / {} events", rows.len(), refs.len()), rows: Arc::new(rows) }
+            });
+            let _ = tx.send(Loaded { t, errors, carried, visit });
             ctx.request_repaint();
         });
         self.loading = Some(Loading { rx, since: self.time, what: what.to_string(), paths, add, got: None });
@@ -870,7 +890,7 @@ impl App {
             self.ctx.request_repaint();
             return;
         }
-        let Some(Loaded { mut t, mut errors, carried }) = l.got.take() else { return };
+        let Some(Loaded { mut t, mut errors, carried, visit }) = l.got.take() else { return };
         let rows = t.rows.len();
         // what the reading says that is no error: a process table not used
         let mut notes = std::mem::take(&mut t.notes);
@@ -935,6 +955,22 @@ impl App {
             }
             // rows named from outside: one alone opens as the row it is, once it is found
             self.open_lone_named = !self.named.is_empty();
+            if let Some(visit) = visit {
+                if visit.rows.len() != self.named.len() {
+                    self.say(format!("{} matched. Check the source files and reload.", visit.said), true);
+                    said = true;
+                }
+                // A missing event must never focus an unrelated process.
+                if self.view == View::Processes && (visit.rows.len() != 1 || self.t.proc_of(visit.rows[0]).is_none()) {
+                    self.view = View::Timeline;
+                    if !visit.rows.is_empty() {
+                        self.say("No unique process start for this selection. Showing its timeline events.", true);
+                        said = true;
+                    }
+                }
+                self.named.clear();
+                self.only = Some(visit);
+            }
         }
         self.refilter();
         if let Some(time) = self.start.row.take() {
@@ -1156,7 +1192,9 @@ impl App {
     pub fn process_host(&self) -> Option<usize> {
         match self.host {
             Some(h) => Some(h),
-            None => self.t.hosts.iter().position(|h| !h.procs.is_empty()).or(if self.t.hosts.is_empty() { None } else { Some(0) }),
+            None => self.selected.and_then(|row| self.t.proc_of(row)).map(|(h, _)| h)
+                .or_else(|| self.t.hosts.iter().position(|h| !h.procs.is_empty()))
+                .or_else(|| (!self.t.hosts.is_empty()).then_some(0)),
         }
     }
 
@@ -1191,18 +1229,74 @@ impl App {
             work::Answer::None => {}
             work::Answer::Shown(shown) => {
                 self.shown = shown.rows;
+                if !self.picked.is_empty() {
+                    self.picked.retain(|row| self.shown.binary_search(row).is_ok());
+                    if self.selected.is_some_and(|row| !self.picked.contains(&row)) {
+                        self.selected = self.picked.first().copied();
+                        self.anchor = self.selected;
+                        if let Some(row) = self.selected { self.inspect(row); }
+                    }
+                }
                 self.tracks = shown.tracks;
                 self.story = shown.story;
                 if std::mem::take(&mut self.say_span) {
                     self.say(format!("{} rows in that span", rites::thousands(self.shown.len() as u64)), false);
                 }
-                if std::mem::take(&mut self.open_lone_named) && self.shown.len() == 1 {
-                    let row = self.shown[0];
-                    self.do_action(Action::Select(row), None);
+                if std::mem::take(&mut self.open_lone_named) {
+                    if self.shown.len() == 1 {
+                        self.do_action(Action::Select(self.shown[0]), None);
+                    } else if self.shown.len() > 1 {
+                        self.picked.extend(self.shown.iter().copied());
+                        self.anchor = self.shown.first().copied();
+                        self.inspect(self.shown[0]);
+                    }
                 }
             }
             work::Answer::Broken => self.say("the rows could not be narrowed: the thread that does it broke. Change what narrows them to try again", true),
         }
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.picked.clear();
+        self.anchor = None;
+    }
+
+    fn inspect(&mut self, row: usize) {
+        self.selected = Some(row);
+        self.note = self.t.mark(row).notes;
+        if let Some((h, p)) = self.t.proc_of(row) {
+            self.procs.set_focus(h, p, self.time);
+        }
+    }
+
+    fn pick(&mut self, row: usize, modifiers: egui::Modifiers) {
+        let toggle = modifiers.command || modifiers.ctrl;
+        if modifiers.shift {
+            let anchor = self.anchor.or(self.selected).unwrap_or(row);
+            if let (Ok(a), Ok(b)) = (self.shown.binary_search(&anchor), self.shown.binary_search(&row)) {
+                if !toggle { self.picked.clear(); }
+                self.picked.extend(&self.shown[a.min(b)..=a.max(b)]);
+                self.anchor = Some(anchor);
+                self.inspect(row);
+                return;
+            }
+        }
+        if toggle {
+            if self.picked.is_empty() {
+                self.picked.extend(self.selected.filter(|s| self.shown.binary_search(s).is_ok()));
+            }
+            if self.picked.remove(&row) {
+                self.anchor = self.picked.last().copied();
+                if let Some(other) = self.anchor { self.inspect(other); } else { self.clear_selection(); }
+                return;
+            }
+            self.picked.insert(row);
+        } else {
+            self.picked.clear();
+        }
+        self.anchor = Some(row);
+        self.inspect(row);
     }
 
     fn do_action(&mut self, a: Action, ctx: Option<&egui::Context>) {
@@ -1214,16 +1308,13 @@ impl App {
                 self.refilter();
             }
             // a click may be older than the table (another was opened in the same frame)
-            Action::Select(row) | Action::Verdict(row, _) | Action::Note(row, _) | Action::CopyRow(row) | Action::ShowInTimeline(row) if row >= self.t.rows.len() => {}
+            Action::Select(row) | Action::Pick(row, _) | Action::Verdict(row, _) | Action::Note(row, _) | Action::CopyRow(row) | Action::ShowInTimeline(row) if row >= self.t.rows.len() => {}
             Action::Focus(h, p) if self.t.hosts.get(h).is_none_or(|host| p >= host.procs.len()) => {}
-            Action::Select(row) => {
-                self.selected = Some(row);
-                self.note = self.t.mark(row).notes;
-                if let Some((h, p)) = self.t.proc_of(row) {
-                    self.procs.set_focus(h, p, self.time);
-                }
-            }
+            Action::Select(row) => self.pick(row, egui::Modifiers::default()),
+            Action::Pick(row, modifiers) => self.pick(row, modifiers),
+            Action::ClearSelection => self.clear_selection(),
             Action::Focus(h, p) => {
+                self.clear_selection();
                 self.procs.set_focus(h, p, self.time);
                 let row = self.t.hosts[h].procs[p].row;
                 self.selected = Some(row);
@@ -1400,6 +1491,8 @@ impl App {
                 }
                 self.scroll_to = Some(row);
             }
+            Action::AgentCase => self.send_to_agent(Vec::new()),
+            Action::Agent(rows) if rows.is_empty() => self.say("Select at least one event", true),
             Action::Agent(rows) => self.send_to_agent(rows),
             Action::Analyse => self.analyse(),
             Action::Hunt => {
@@ -1655,9 +1748,29 @@ impl App {
 
     // ---------------------------------------------------------------- agentc00pr
 
+    /// Only files supplied by the originating window can return to it implicitly.
+    /// A user may have opened another case or dropped unrelated CSVs since then.
+    fn returning_sources(&self, rows: &[usize]) -> bool {
+        self.t.files.iter().all(|f| {
+            let at = rows.partition_point(|&r| r < f.first);
+            let included = rows.is_empty() || rows.get(at).is_some_and(|&row| row < f.first + f.count);
+            !included || self.start.timelines.contains(&f.path)
+        })
+    }
+
     /// These rows in agentc00pr (none: the timeline as a whole), in the case this one is tied
     /// to; when it is tied to none, the dialog asks which.
-    fn send_to_agent(&mut self, rows: Vec<usize>) {
+    fn send_to_agent(&mut self, mut rows: Vec<usize>) {
+        if self.agent_job.is_some() {
+            self.say("A selection is already being sent to agentc00pr", true);
+            return;
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        if rows.last().is_some_and(|&row| row >= self.t.rows.len()) {
+            self.say("The timeline changed. Select the events again.", true);
+            return;
+        }
         if self.t.files.is_empty() {
             self.say("there is no timeline to take to agentc00pr yet", true);
             return;
@@ -1666,10 +1779,13 @@ impl App {
             self.say("agentc00pr was not found: it is looked for where it said it is, next to caarea and on the PATH", true);
             return;
         };
-        let events: Vec<String> = rows.iter().take(agentlink::MOST_ROWS).map(|&r| agentlink::event_of_row(&self.t.rows[r])).collect();
-        let tied = agentlink::opened_from().or_else(|| self.case.as_ref().and_then(|c| c.agent_case()).filter(|f| Path::new(f).join("case.json").is_file()));
+        let tied = match &self.case {
+            Some(case) => case.agent_case().filter(|folder| Path::new(folder).join("case.json").is_file()),
+            None if self.returning_sources(&rows) => agentlink::opened_from(),
+            None => None,
+        };
         match tied {
-            Some(folder) => self.agent_go(exe, folder, None, events),
+            Some(folder) => self.agent_go(exe, folder, None, rows),
             None => {
                 let (tx, rx) = channel();
                 let exe2 = exe.clone();
@@ -1680,20 +1796,25 @@ impl App {
                     wake();
                 });
                 let name = self.case.as_ref().map(|c| c.name.clone()).or_else(|| self.t.files.first().and_then(|f| f.path.file_stem().map(|s| s.to_string_lossy().to_string()))).unwrap_or_else(|| "case".to_string());
-                self.agent = Some(AgentDialog { exe, cases: Vec::new(), listing: Some(rx), pick: None, new_name: name, new_folder: String::new(), rows: events, error: None });
+                self.agent = Some(AgentDialog { exe, cases: Vec::new(), listing: Some(rx), pick: None, new_name: name, new_folder: String::new(), rows, error: None });
             }
         }
     }
 
     /// Takes the timelines into the case when they are not in it, then opens its window.
-    fn agent_go(&mut self, exe: PathBuf, folder: String, new_name: Option<String>, events: Vec<String>) {
-        let timelines: Vec<PathBuf> = self.t.files.iter().map(|f| f.path.clone()).collect();
+    fn agent_go(&mut self, exe: PathBuf, folder: String, new_name: Option<String>, rows: Vec<usize>) {
+        let timeline = self.t.clone();
+        let source_case = self.case.as_ref().map(|c| c.file.clone());
         let (tx, rx) = channel();
         let wake = self.wake();
         std::thread::spawn(move || {
-            let missing: Vec<PathBuf> = timelines.into_iter().filter(|t| !agentlink::in_case(&folder, t)).collect();
-            let added = if missing.is_empty() && new_name.is_none() { Ok(()) } else { agentlink::add(&exe, &folder, new_name.as_deref(), &missing) };
-            let result = added.and_then(|_| agentlink::open(&exe, &folder, &events)).map(|file| (folder, file));
+            let result = selection::selection(&timeline, &rows).and_then(|(timelines, mut events)| {
+                let missing = agentlink::route(&folder, timelines, &mut events)?;
+                if !missing.is_empty() || new_name.is_some() {
+                    agentlink::add(&exe, &folder, new_name.as_deref(), &missing)?;
+                }
+                agentlink::open(&exe, &folder, &events).map(|events_file| AgentTransfer { source_case, folder, events_file })
+            });
             let _ = tx.send(result);
             wake();
         });
@@ -1731,20 +1852,20 @@ impl App {
         };
         self.agent_job = None;
         match result {
-            Ok((folder, events_file)) => {
+            Ok(AgentTransfer { source_case, folder, events_file }) => {
                 if let Some(file) = events_file {
                     self.events_files.push((file, std::time::Instant::now()));
                 }
                 self.agent = None;
                 // the case remembers where it was taken, so the next row goes straight there
-                if let Some(c) = self.case.as_mut() {
+                if let Some(c) = self.case.as_mut().filter(|c| Some(&c.file) == source_case.as_ref()) {
                     let link = serde_json::json!({"case": folder});
                     if c.other.get("agentc00pr") != Some(&link) {
                         c.other.insert("agentc00pr".to_string(), link);
                         let _ = c.save_soon();
                     }
                 }
-                self.say("opened in agentc00pr", false);
+                self.say("Request sent to agentc00pr", false);
             }
             Err(e) => match self.agent.as_mut() {
                 Some(d) => d.error = Some(e),
@@ -1996,7 +2117,7 @@ impl App {
                 if self.setup_open {
                     actions.push(Action::Setup(false));
                 } else if self.selected.is_some() {
-                    self.selected = None;
+                    self.clear_selection();
                 } else {
                     actions.push(Action::ClearFilters);
                 }
@@ -2205,7 +2326,8 @@ impl App {
                     }
                     self.hunt_button(ui, actions);
                 }
-                if let Some(c) = self.case.as_ref().or(self.case_to_be.as_ref()) {
+                // Keep the right-hand controls from clipping a case label on laptops.
+                if let Some(c) = self.case.as_ref().or(self.case_to_be.as_ref()).filter(|_| ui.available_width() > if has_rows { 466. } else { 295. }) {
                     ui.add_space(8.0);
                     ui.spacing_mut().item_spacing.x = 5.0;
                     ui.label(caption("CASE"));
@@ -2218,8 +2340,29 @@ impl App {
                             actions.push(Action::Take(paths));
                         }
                     }
-                    if has_rows && ui.button("agentc00pr").on_hover_text("Take the timeline into a case of agentc00pr, the workbench of the family, and open it there").clicked() {
-                        actions.push(Action::Agent(Vec::new()));
+                    if has_rows {
+                        ui.menu_button("agentc00pr", |ui| {
+                            if let Some(row) = self.selected {
+                                if self.picked.len() > 1 && ui.button(format!("{} selected events", self.picked.len())).clicked() {
+                                    actions.push(Action::Agent(self.picked.iter().copied().collect()));
+                                    ui.close();
+                                }
+                                if ui.button("Focused event").clicked() {
+                                    actions.push(Action::Agent(vec![row]));
+                                    ui.close();
+                                }
+                            }
+                            if self.view == View::Timeline && !self.shown.is_empty() && ui.add_enabled(self.settled(), egui::Button::new(format!("All {} visible events", self.shown.len()))).clicked() {
+                                actions.push(Action::Agent(self.shown.clone()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Open case · all timelines").clicked() {
+                                actions.push(Action::AgentCase);
+                                ui.close();
+                            }
+                            ui.weak("Ctrl / Cmd + click to toggle · Shift + click for a range");
+                        });
                     }
                     if self.case.is_some() && !self.setup_open && ui.button("Evidence...").on_hover_text("The evidence of the case and how it is read: add more, carve, hunt, read it again").clicked() {
                         actions.push(Action::Setup(true));
@@ -2715,8 +2858,15 @@ impl App {
                 });
                 ui.add(egui::Label::new(egui::RichText::new(r.name()).font(theme::mono(18.0)).color(theme::WOOL)).wrap());
                 let pid = if r.pid > 0 { format!("  \u{b7}  PID {}", r.pid) } else { String::new() };
-                ui.label(egui::RichText::new(format!("{} UTC", r.ts.replace('T', " ").trim_end_matches('Z'))).font(theme::mono(12.0)).color(theme::WOOL));
+                let stamp = if r.ts.is_empty() { "No recorded time".into() } else { format!("{} UTC", r.ts.replace('T', " ").trim_end_matches('Z')) };
+                ui.label(egui::RichText::new(stamp).font(theme::mono(12.0)).color(theme::WOOL));
                 ui.colored_label(theme::DIM, format!("{}{}", r.host, pid));
+                if t.files.len() > 1 {
+                    let path = &t.files[r.file as usize].path;
+                    if let Some(name) = path.file_name() {
+                        ui.weak(format!("{} · record {}", name.to_string_lossy(), t.record_of(row_ix))).on_hover_text(path.display().to_string());
+                    }
+                }
                 // what the hunt said of it comes first: it is why the row is being read
                 if let Some(c) = theme::hunt_color(&r.hunt) {
                     ui.add_space(6.0);
@@ -2876,6 +3026,9 @@ impl App {
                     }
                 } else if self.view == View::Processes && ui.button("Show it in the timeline").on_hover_text("Goes to this row among all the rows; what narrows the rows and hides it is let go").clicked() {
                     actions.push(Action::ShowInTimeline(row_ix));
+                }
+                if self.picked.len() > 1 && ui.button(format!("{} selected → agentc00pr", self.picked.len())).clicked() {
+                    actions.push(Action::Agent(self.picked.iter().copied().collect()));
                 }
                 if ui.button("In agentc00pr").on_hover_text("This row in agentc00pr, next to what the other tools say of the same host").clicked() {
                     actions.push(Action::Agent(vec![row_ix]));
@@ -3478,6 +3631,45 @@ mod tests {
     }
 
     #[test]
+    fn selection_uses_visible_rows_and_reopens_only_the_selected_sources() {
+        let d = dir("agent_selection");
+        let files = vec![timeline(&d, "a.csv", 10, "\n"), timeline(&d, "b.csv", 10, "\n")];
+        let mut w = Win::open(StartOptions { timelines: files.clone(), ..Default::default() });
+        w.settle();
+        assert!(w.app.returning_sources(&[]));
+        w.app.start.timelines.pop();
+        assert!(w.app.returning_sources(&[0, 5, 9]));
+        assert!(!w.app.returning_sources(&[5, 10]));
+        assert!(!w.app.returning_sources(&[]));
+        w.app.do_action(Action::Host(Some(0)), None);
+        w.settle();
+        w.app.do_action(Action::Select(2), None);
+        w.app.do_action(Action::Pick(8, egui::Modifiers::SHIFT), None);
+        assert_eq!(w.app.picked, BTreeSet::from([2,4,6,8]));
+        w.app.do_action(Action::Pick(4, egui::Modifiers::CTRL), None);
+        w.app.do_action(Action::Pick(4, egui::Modifiers::COMMAND), None);
+        assert_eq!(w.app.picked, BTreeSet::from([2,4,6,8]));
+        let (paths, lines) = selection::selection(&w.app.t, &[2,4,6,8]).unwrap();
+        assert_eq!(paths, [files[0].clone()]);
+        w.app.do_action(Action::Host(Some(1)), None);
+        w.settle();
+        assert!(w.app.picked.is_empty());
+        w.app.do_action(Action::Agent(Vec::new()), None);
+        assert!(w.app.agent_job.is_none() && w.app.agent.is_none());
+        let named = lines.iter().map(|line| Named::parse(line).unwrap()).collect();
+        let mut other = Win::open(StartOptions { timelines: files.clone(), named, ..Default::default() });
+        other.settle();
+        assert_eq!(other.app.shown, [2,4,6,8]);
+        assert_eq!(other.app.picked, BTreeSet::from([2,4,6,8]));
+        let mut missing = Win::open(StartOptions { timelines: vec![files[1].clone()], named: vec![Named::parse(&lines[0]).unwrap()], view: Some("processes".into()), ..Default::default() });
+        missing.settle();
+        assert_eq!(missing.app.view, View::Timeline);
+        assert!(missing.app.shown.is_empty() && missing.app.selected.is_none());
+        drop((missing, other, w));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn a_mark_is_written_away_from_the_window_and_a_note_being_typed_when_it_closes() {
         let d = dir("marks");
         let file = timeline(&d, "t.csv", 40, "\r\n");
@@ -3781,6 +3973,27 @@ mod tests {
         // from a row, the session it ran in
         w.app.do_action(Action::Session(0, vec![1]), None);
         assert_eq!((w.app.view, w.app.procs.open_list.clone(), w.app.procs.focus), (View::Processes, vec![2], Some(2)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn processes_follows_the_selected_event_across_hosts_without_changing_the_global_scope() {
+        let d = dir("process_scope");
+        let file = d.join("t.csv");
+        let mut csv = format!("{HEADER}\n");
+        for (i, host) in ["A", "B"].iter().enumerate() {
+            csv.push_str(&format!("\"2026-11-03T09:00:0{i}.000000Z\",\"{host}\",\"evtx:4688\",4688,\"live\",\"\",\"\",\"services.exe\",\"wininit.exe\",\"u\",\"\",101,\"services.exe\",\"Security.evtx\",,,,,\n"));
+        }
+        std::fs::write(&file, csv).unwrap();
+        let mut w = Win::open_as(StartOptions { timelines: vec![file], ..Default::default() });
+        w.settle();
+        let second = w.app.t.hosts[1].procs[0].row;
+        w.app.do_action(Action::Select(second), None);
+        w.app.do_action(Action::View(View::Processes), None);
+        w.frame();
+        assert_eq!((w.app.host, w.app.process_host(), w.app.selected), (None, Some(1), Some(second)));
+        w.app.do_action(Action::Host(Some(0)), None);
+        assert_eq!(w.app.process_host(), Some(0));
         let _ = std::fs::remove_dir_all(&d);
     }
 

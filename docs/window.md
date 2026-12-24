@@ -254,9 +254,40 @@ Running these rules leaves the CSV and its `hunt`, `hunt_score` and `hunt_why` c
 
 caarea writes the same 19 columns as masstin and faramir, so its timeline goes into a case of [agentc00pr](https://github.com/jupyterj0nes/agentc00pr), the workbench of the family, next to theirs.
 
-**From here to there.** `agentc00pr` in the header takes the timeline into a case of agentc00pr (one it has, or a new one) and opens its window on it. `In agentc00pr` on a row, or `The N rows shown in agentc00pr` in the menu, opens it on those rows (2,000 at most). agentc00pr is found by `AGENTC00PR_EXE`, then next to caarea, then on the `PATH`. A window opened from a case of agentc00pr (`AGENTC00PR_CASE`) goes back to that case without asking.
+### Send events to AgentC00pr
 
-**From there to here.** In agentc00pr's Investigate, a right click on a caarea row has `Exactly this row in caarea's window` and `Its process tree in caarea`. agentc00pr names a row as `TIME,USER,ORIGIN,HOST,ARTIFACT,COMMAND`, the same way it names one to masstin and faramir. `--ui-event` (repeatable) and `--ui-events-file` (one row a line) open the window on those rows alone: an empty field is not asked about, the time counts to the precision given, the host by its short name, the origin against the process and against what started it (whole path or file name), and the command is everything after the fifth comma. One row alone opens selected. A visit to named rows does not change how the window of the case was left.
+Click a timeline row or an event marker. **Ctrl / Cmd + click** adds or removes an event. **Shift + click** selects a range in the filtered table. The focused row has a thicker line, and the inspector shows its CSV and record number when several files are open.
+
+| Starting point | What travels |
+|---|---|
+| **agentc00pr** in the header | The focused row, the selection, all visible rows, or the whole case |
+| Timeline selection button or right-click menu | Selected events, including rows from several CSVs |
+| Inspector | The focused event or the current selection |
+| Processes | The focused start, the tree drawn on screen, all descendants with their root, or the selected sessions |
+| Hunt | All findings, one rule’s matches, or a single match. Right-click a result to send it directly |
+
+Only the timelines behind the selection are offered for addition to the destination case. Multiple hits on one event count once. The transfer includes the entire selection, including selections larger than 2,000 rows. The window asks for a destination on the first visit unless a case is already linked. A window opened from AgentC00pr sends its original sources back to the same case. If that case is already open and a new CSV is missing, add it from the AgentC00pr window first.
+
+### Come back from Investigate
+
+Use **Open N in CAAREA** in the selection bar, the row menu or the **CAAREA** menu in the inspector. A mixed selection shows how many events can travel. For a notable, use **CAAREA ↗**. The source must be loaded and the notable must match a single row. For **Process tree**, focus one event. CAAREA falls back to the timeline when it cannot identify a process start.
+
+**Context ±5 min** in Investigate brings in nearby events from all loaded sources. The row menu also offers one minute and one hour. **Back to CAAREA events** restores the incoming selection. **Back to previous filters** restores the prior Investigate filters and leaves the visit. Check the shown count against the requested count if a file changed or only a time window is loaded.
+
+### Follow a finding across the two windows
+
+1. In CAAREA, send a rule’s matching events to AgentC00pr. Check the count above **Investigate**.
+2. Focus a timestamped event and choose **Context ±5 min** to compare it with nearby logons and persistence records from loaded sources.
+3. Choose **Back to CAAREA events**, then open the **Process tree** for one execution. CAAREA opens a separate window on that source.
+4. Send the branch back to AgentC00pr. Its open case window now shows the branch. **Back to previous filters** restores the view from before the first visit.
+
+Each visit sends the selection at that moment. Changes to the selection in one window do not update the other until you send it again.
+
+### Compatibility
+
+Update both programs together. The windows pass local `caarea-v1` references through `--events-file` and `--ui-events-file`. Each identifies a timeline, the UTC microsecond (or an untimed record), its zero-based position among equal times, and a check of the event fields. Hunt results, verdicts and notes can change without invalidating the reference. The check is for matching records, not for authenticating evidence. Temporary selections omit raw commands, user names and paths.
+
+CAAREA looks for `AGENTC00PR_EXE`, an adjacent executable, a sibling build in this workspace, then `PATH`. AgentC00pr passes its own executable and case through `AGENTC00PR_EXE` and `AGENTC00PR_CASE`. Direct CLI queries still accept `TIME,USER,ORIGIN,HOST,ARTIFACT,COMMAND`. Empty fields match broadly, and ORIGIN can match a process or its parent. A manual query can return several rows.
 
 ```
 caarea --ui --ui-timeline case.csv --ui-event "2026-10-28T20:19:57,,cmd.exe,SRV01,evtx:4688,"

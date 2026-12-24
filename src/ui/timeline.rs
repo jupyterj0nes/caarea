@@ -579,7 +579,7 @@ fn chronicle(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             // cut out of the dots under it, so it is read among them
             fx::diamond(&p, at, r + 2.0, theme::INK_DEEP);
             fx::diamond(&p, at, r, c);
-            if app.selected == Some(m.row) {
+            if app.selected == Some(m.row) || app.picked.contains(&m.row) {
                 p.circle_stroke(at, r + 4.0, Stroke::new(1.5, theme::TRAIL));
             }
             #[cfg(test)]
@@ -685,7 +685,7 @@ fn chronicle(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             let at = resp.interact_pointer_pos();
             let line = at.and_then(|q| lines.iter().find(|l| q.y >= rect.top() + l.top && q.y < rect.top() + l.top + l.height));
             if let Some((_, m, _)) = pointed {
-                actions.push(Action::Select(m.row));
+                actions.push(Action::Pick(m.row, ui.input(|i| i.modifiers)));
                 actions.push(Action::ScrollTo(m.row));
             } else if let (Some(l), true) = (line, at.is_some_and(|q| q.x < lanes.left())) {
                 match l.kind {
@@ -702,7 +702,7 @@ fn chronicle(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 // the earliest row from there on (two timelines open are not one order of time)
                 let first = |only: bool| app.shown.iter().filter(|&&r| app.t.rows[r].secs.is_finite() && (if only { slice_of(app.t.rows[r].secs, tr.from, width) == slice && of_line(&app.t.rows[r]) } else { slice_of(app.t.rows[r].secs, tr.from, width) >= slice })).min_by(|&&a, &&b| app.t.rows[a].secs.total_cmp(&app.t.rows[b].secs)).copied();
                 if let Some(row) = first(true).or_else(|| first(false)) {
-                    actions.push(Action::Select(row));
+                    actions.push(Action::Pick(row, ui.input(|i| i.modifiers)));
                     actions.push(Action::ScrollTo(row));
                 }
             }
@@ -750,7 +750,7 @@ const TABLE: [(&str, &str, f32); 9] = [
 
 /// What the table and the dates above it keep of the height of the view: the two dates,
 /// the header and five rows.
-const TABLE_KEEPS: f32 = 34.0 + 6.0 + 28.0 + 5.0 * ROW_H + 8.0;
+const TABLE_KEEPS: f32 = 34.0 + BAR + 6.0 + 28.0 + 5.0 * ROW_H + 8.0;
 
 /// The least the time column takes: the day and the clock to the millisecond are read
 /// whole (`2026-11-03 08:51:25.038`), whatever the width of the window.
@@ -800,6 +800,15 @@ fn text_in_column(ui: &mut egui::Ui, column: &str, id: egui::Id, actions: &mut V
 
 /// What the rows are narrowed by, each a chip that lets it go.
 fn chips(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    if app.picked.len() > 1 {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(format!("{} selected → agentc00pr", app.picked.len())).clicked() {
+                actions.push(Action::Agent(app.picked.iter().copied().collect()));
+            }
+            if ui.small_button("Clear selection").clicked() { actions.push(Action::ClearSelection); }
+            ui.weak("Ctrl / Cmd + click to toggle · Shift + click for a range");
+        });
+    }
     if app.clauses.is_empty() && app.named.is_empty() && app.window.is_none() && app.only.is_none() {
         return;
     }
@@ -810,7 +819,12 @@ fn chips(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             actions.push(Action::ForgetNamed);
         }
         if let Some(only) = &app.only {
-            if chip(ui, format!("{} \u{b7} {} rows", only.said, super::rites::thousands(only.rows.len() as u64)), theme::EMBER) {
+            let label = if only.said.starts_with("agentc00pr · ") {
+                only.said.clone()
+            } else {
+                format!("{} · {} {}", only.said, super::rites::thousands(only.rows.len() as u64), if only.rows.len()==1 {"row"} else {"rows"})
+            };
+            if chip(ui, label, theme::EMBER) {
                 actions.push(Action::Only(None));
             }
         }
@@ -936,12 +950,13 @@ fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         // a row half under the top edge is clicked only where it is seen
         let resp = ui.interact(rect.intersect(view), egui::Id::unique(("timeline_row", row_ix)), Sense::click());
         let p = &painter;
-        let on = selected == Some(row_ix);
+        let on = selected == Some(row_ix) || app.picked.contains(&row_ix);
         let hunt = theme::hunt_color(&r.hunt);
         let found = theme::origin_color(&r.state);
         if on {
-            p.rect_filled(rect, 0.0, theme::TRAIL_DEEP);
-            p.rect_filled(Rect::from_min_size(rect.left_top(), vec2(3.0, ROW_H)), 0.0, theme::TRAIL);
+            let focused = selected == Some(row_ix);
+            p.rect_filled(rect, 0.0, if focused { theme::TRAIL_DEEP } else { tint(theme::TRAIL, 0.09) });
+            p.rect_filled(Rect::from_min_size(rect.left_top(), vec2(if focused { 4.0 } else { 2.0 }, ROW_H)), 0.0, theme::TRAIL);
         } else {
             if let Some(c) = hunt {
                 // what the hunt flagged is seen down the table before it is read
@@ -1013,7 +1028,7 @@ fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             p.circle_filled(pos2(rect.right() - 10.0, rect.center().y), 3.5, theme::verdict_color(verdict));
         }
         if resp.clicked() {
-            actions.push(Action::Select(row_ix));
+            actions.push(Action::Pick(row_ix, ui.input(|i| i.modifiers)));
         }
         // a right click asks about the cell it fell on
         if resp.secondary_clicked() {
@@ -1079,7 +1094,11 @@ fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 actions.push(Action::Agent(vec![row_ix]));
                 ui.close();
             }
-            if shown.len() > 1 && shown.len() <= super::agentlink::MOST_ROWS && ui.button(format!("The {} rows shown in agentc00pr", shown.len())).clicked() {
+            if app.picked.len() > 1 && app.picked.contains(&row_ix) && ui.button(format!("{} selected events in agentc00pr", app.picked.len())).clicked() {
+                actions.push(Action::Agent(app.picked.iter().copied().collect()));
+                ui.close();
+            }
+            if shown.len() > 1 && app.settled() && ui.button(format!("All {} visible events in agentc00pr", shown.len())).clicked() {
                 actions.push(Action::Agent(shown.clone()));
                 ui.close();
             }

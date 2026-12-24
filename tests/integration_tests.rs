@@ -411,12 +411,15 @@ fn a_timeline_is_taken_to_agentc00pr_from_the_command_line() {
 /// added, and the window it opens holds the rows. agentc00pr's settings and cache go to a
 /// temporary folder, and its window is drawn to a picture (`--renderer picture --shot`):
 /// no window is opened and the settings of the person who runs this are not touched.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "ui"))]
 #[test]
-#[ignore = "needs agentc00pr built at ../agentc00pr/target/debug/agentc00pr"]
+#[ignore = "needs a companion AgentC00pr build (AGENTC00PR_EXE)"]
 fn a_timeline_is_taken_to_the_real_agentc00pr() {
     use std::os::unix::fs::PermissionsExt;
-    let real = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("agentc00pr").join("target").join("debug").join("agentc00pr");
+    let real = std::env::var_os("AGENTC00PR_EXE").map(std::path::PathBuf::from).unwrap_or_else(|| {
+        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../agentc00pr/target").join(profile).join("agentc00pr")
+    });
     assert!(real.is_file(), "{} is not there: build agentc00pr first", real.display());
     let d = std::env::temp_dir().join(format!("caarea_realagent_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -483,6 +486,34 @@ fn a_timeline_is_taken_to_the_real_agentc00pr() {
     assert!(exit == 0 && said.contains("1 timeline(s) added"), "{exit} {said}");
     assert_eq!(evidence().iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["WS01.csv", "SRV01.csv"]);
     picture(3);
+    // The picture can reach disk just before the renderer releases the case.
+    let marker = case.join("staging/jobs.json");
+    for _ in 0..100 {
+        if !marker.exists() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!marker.exists(), "the renderer must release the case on close");
+    // Both files contain the very same Linux execution. An exact visit to one
+    // must not match the other, in memory or in a mapped timeline.
+    let (t, errors) = caarea::ui::data::Timeline::load(&[csv.clone(), second.clone()]);
+    assert!(errors.is_empty());
+    assert_eq!(t.rows.len(), 2);
+    for picked in [vec![1usize], vec![0, 1]] {
+        let (_, events) = caarea::ui::selection::selection(&t, &picked).unwrap();
+        let selection = d.join("visit.txt");
+        std::fs::write(&selection, events.join("\n")).unwrap();
+        for mapped in [false, true] {
+            let output = d.join(format!("rows-{}-{mapped}.csv", picked.len()));
+            let mut query = std::process::Command::new(&real);
+            query.env("AGENTC00PR_CONFIG_DIR", d.join("cfg")).env("AGENTC00PR_CACHE_DIR", d.join("cache"))
+                .arg("--case").arg(&case).arg("--rows").arg(&output).arg("--events-file").arg(&selection);
+            if mapped { query.arg("--timeline-on-disk"); }
+            let answer = query.output().unwrap();
+            assert!(answer.status.success(), "{}", String::from_utf8_lossy(&answer.stderr));
+            let out = std::fs::read_to_string(&output).unwrap();
+            assert_eq!(out.lines().count(), 1 + picked.len(), "{out}");
+        }
+    }
     let asked = std::fs::read_to_string(&calls).unwrap();
     let adds: Vec<&str> = asked.lines().filter(|l| l.contains("--add")).collect();
     assert!(adds[0].contains("--new-case acme") && adds[0].contains("WS01.csv"), "{asked}");

@@ -942,6 +942,16 @@ fn editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
     }
 }
 
+fn agent_menu(response: &egui::Response, rows: &[usize], actions: &mut Vec<Action>) {
+    if rows.is_empty() { return; }
+    response.context_menu(|ui| {
+        if ui.button(format!("{} event(s) → agentc00pr", rows.len())).clicked() {
+            actions.push(Action::Agent(rows.to_vec()));
+            ui.close();
+        }
+    });
+}
+
 /// What fired, as rows: all of it, or what the rule chosen caught.
 fn results(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     const LINE: f32 = 26.0;
@@ -982,6 +992,9 @@ fn results(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.label(caption(&title));
         ui.colored_label(theme::DIM, format!("{} row{}", super::rites::thousands(lines.len() as u64), if lines.len() == 1 { "" } else { "s" }));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !lines.is_empty() && ui.button("agentc00pr").on_hover_text("Open the distinct events matched by these rules").clicked() {
+                actions.push(Action::Agent(lines.iter().map(|line| line.0).collect()));
+            }
             if !lines.is_empty() && ui.button("These rows in the timeline").on_hover_text("The timeline, narrowed to these rows").clicked() {
                 let mut rows: Vec<usize> = lines.iter().map(|l| l.0).collect();
                 rows.sort_unstable();
@@ -1046,6 +1059,7 @@ fn results(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             }
             #[cfg(test)]
             drawn.push((rect.center(), *row_ix));
+            agent_menu(&resp, &[*row_ix], actions);
             if resp.double_clicked() {
                 actions.push(Action::ShowInTimeline(*row_ix));
             } else if resp.clicked() {

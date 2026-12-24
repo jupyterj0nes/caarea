@@ -1,20 +1,16 @@
-//! Both ways with agentc00pr, the case workbench of the family. A row is named the same way
-//! in both directions, as masstin and faramir name theirs:
-//! `TIME,USER,ORIGIN,HOST,ARTIFACT,COMMAND`. For an execution the origin is the process
-//! (or its parent): the columns a connection has its source in. An empty field is not asked
-//! about; the command is everything after the fifth comma. All of it is command lines.
+//! CAAREA and agentc00pr use scoped EventRef selections for window-to-window
+//! visits. The original comma-separated form is still a manual query syntax.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::data::Row;
-
-/// The most rows handed to agentc00pr at once.
-pub const MOST_ROWS: usize = 2000;
+use super::selection::{file_id, EventRef};
 
 /// A row named from outside (`--ui-event`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Named {
+    pub exact: Option<EventRef>,
     /// The time as given, `YYYY-MM-DD HH:MM:SS[.fff]`: a whole second is that second, a
     /// fraction that instant.
     pub time: String,
@@ -46,13 +42,17 @@ impl Named {
         if text.is_empty() || text.starts_with('#') {
             return None;
         }
+        if text.starts_with("caarea-") {
+            return Some(Named { exact: Some(EventRef::parse(text)?), ..Default::default() });
+        }
         let mut it = text.splitn(6, ',');
         let mut next = || it.next().unwrap_or("").trim().to_string();
-        let n = Named { time: plain_time(&next()), user: next(), origin: next(), host: next(), artifact: next(), command: next() };
+        let n = Named { exact: None, time: plain_time(&next()), user: next(), origin: next(), host: next(), artifact: next(), command: next() };
         (n != Named::default()).then_some(n)
     }
 
     pub fn matches(&self, r: &Row) -> bool {
+        if self.exact.is_some() { return false; } // resolved against the CSV on load
         if !self.time.is_empty() {
             let row_time = r.ts.trim().trim_end_matches('Z');
             let whole_second = !self.time.contains('.');
@@ -101,32 +101,87 @@ pub fn named_in_file(path: &Path) -> Result<Vec<Named>, String> {
         }
         named.push(Named::parse(line).ok_or_else(|| format!("{}: line {} names no row ('{}'): TIME,USER,ORIGIN,HOST,ARTIFACT,COMMAND with at least one of them given", path.display(), n + 1, plain))?);
     }
+    if named.is_empty() { return Err("The event file is empty".into()); }
     Ok(named)
 }
 
-/// A path as two ways of writing it compare: absolute, `/` between its parts, no case.
-fn norm(path: &str) -> String {
-    let p = Path::new(path);
-    let whole = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf()) };
-    whole.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_lowercase()
-}
-
-/// Whether the case of agentc00pr in this folder already has this timeline: it lies under
-/// the folder of the case (what agentc00pr's own runs wrote, which `case.json` names by a
-/// relative path), or the case names it among its evidence.
-pub fn in_case(folder: &str, timeline: &Path) -> bool {
-    let want = norm(&timeline.to_string_lossy());
-    if want.starts_with(&format!("{}/", norm(folder))) {
-        return true;
+/// Compare real files by their canonical path, including case on case-sensitive
+/// volumes. Retain the old spelling fallback for a currently offline path.
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.to_string_lossy().replace('\\', "/").eq_ignore_ascii_case(&b.to_string_lossy().replace('\\', "/")),
     }
-    let Ok(text) = std::fs::read_to_string(Path::new(folder).join("case.json")) else { return false };
-    let Ok(case) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
-    case.get("evidence").and_then(|e| e.as_array()).is_some_and(|evidence| {
-        evidence.iter().any(|e| ["original_path", "hunted_copy"].iter().any(|key| e.get(*key).and_then(|p| p.as_str()).is_some_and(|p| !p.is_empty() && norm(p) == want)))
-    })
 }
 
-/// A row as agentc00pr is told of it.
+/// A case can display an imported copy. Translate only explicit origin → stored
+/// mappings. The record's rank and checksum are still checked against the copy.
+fn case_path(root: &Path, case: &serde_json::Value, timeline: &Path) -> Option<PathBuf> {
+    let names = |p: &str| !p.is_empty() && same_path(&root.join(p), timeline);
+    let runs = |record: &serde_json::Value| record["runs"].as_array().is_some_and(|runs| {
+        runs.iter().any(|r| r["output"].as_str().is_some_and(names))
+    });
+    let mut matched = runs(case);
+    for e in case["evidence"].as_array().into_iter().flatten() {
+        let import = &e["imported"];
+        if import["origin"].as_str().is_some_and(names) {
+            if let Some(copy) = import["stored"].as_str().filter(|s| !s.is_empty()) {
+                return Some(root.join(copy));
+            }
+        }
+        matched |= runs(e) || ["original_path", "hunted_copy"].iter().any(|key| e[*key].as_str().is_some_and(names));
+    }
+    matched.then(|| timeline.to_owned())
+}
+
+fn case_data(folder: &str) -> Option<serde_json::Value> {
+    serde_json::from_slice(&std::fs::read(Path::new(folder).join("case.json")).ok()?).ok()
+}
+
+pub fn in_case(folder: &str, timeline: &Path) -> bool {
+    case_data(folder).and_then(|case| case_path(Path::new(folder), &case, timeline)).is_some()
+}
+
+pub fn route(folder: &str, timelines: Vec<PathBuf>, events: &mut [String]) -> Result<Vec<PathBuf>, String> {
+    let Some(case) = case_data(folder) else { return Ok(timelines) };
+    // A timeline temporarily open in the originating window is already loaded.
+    // Avoid trying to edit its case from a second process.
+    let original = opened_from().is_some_and(|root| same_path(Path::new(&root), Path::new(folder)));
+    let live = original && std::fs::read(Path::new(folder).join("staging/jobs.json")).ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .filter(|s| s["program"] == "window")
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s["written_at"].as_str()?).ok())
+        .is_some_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds().abs() <= 6);
+    let loaded = std::env::var("AGENTC00PR_OPEN_SOURCES").unwrap_or_default();
+    let loaded: std::collections::HashSet<_> = loaded.split(',').filter_map(|s| u64::from_str_radix(s, 16).ok()).collect();
+    let mut missing = Vec::new();
+    let mut copies = std::collections::HashMap::new();
+    for path in timelines {
+        if live && loaded.contains(&file_id(&path)) {
+            continue;
+        }
+        match case_path(Path::new(folder), &case, &path) {
+            None => missing.push(path),
+            Some(dest) if dest != path => {
+                if !dest.is_file() { return Err(format!("Missing case copy: {}", dest.display())); }
+                copies.insert(file_id(&path), file_id(&dest));
+            }
+            _ => {}
+        }
+    }
+    if !copies.is_empty() {
+        for line in events {
+            let mut e = EventRef::parse(line).ok_or("Malformed selection")?;
+            if let Some(&file) = copies.get(&e.file) {
+                e.file = file;
+                *line = e.encode();
+            }
+        }
+    }
+    Ok(missing)
+}
+
+/// Legacy six-field CLI query. Window transfers use selection::selection.
 pub fn event_of_row(r: &Row) -> String {
     // a field with a comma would shift the ones after it, and `-` means nothing
     let clean = |s: &str| if s.contains(',') || s.contains('\n') || s.trim() == "-" { String::new() } else { s.trim().to_string() };
@@ -146,12 +201,24 @@ fn exe_name() -> &'static str {
     }
 }
 
-/// agentc00pr: where it said it is when it opened this window, then next to caarea, then on the PATH.
+/// A developer build in caarea/target/{release,debug} and its sibling project.
+fn sibling(dir: &Path) -> Option<PathBuf> {
+    let target = dir.parent().filter(|p| p.ends_with("target"))?;
+    let repo = target.parent().filter(|p| p.ends_with("caarea"))?;
+    let base = repo.parent()?.join("agentc00pr/target");
+    [dir.file_name()?, std::ffi::OsStr::new("release")].into_iter()
+        .map(|profile| base.join(profile).join(exe_name())).find(|p| p.is_file())
+}
+
+/// Explicit path, beside caarea, a sibling build, then PATH.
 pub fn find_exe() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("AGENTC00PR_EXE").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(p);
     }
     if let Some(p) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(exe_name()))).filter(|p| p.is_file()) {
+        return Some(p);
+    }
+    if let Some(p) = std::env::current_exe().ok().and_then(|e| e.parent().and_then(sibling)) {
         return Some(p);
     }
     std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(exe_name())).find(|p| p.is_file()))
@@ -262,13 +329,28 @@ pub fn open(exe: &Path, folder: &str, events: &[String]) -> Result<Option<PathBu
     cmd.args(["--case", folder, "--panel", "investigate", "--load-all"]);
     let mut file = None;
     if !events.is_empty() {
-        let f = std::env::temp_dir().join(format!("{}{}-{}.txt", EVENTS_FILE, std::process::id(), chrono::Utc::now().timestamp_millis()));
-        std::fs::write(&f, events.join("\n")).map_err(|e| format!("{}: {}", f.display(), e))?;
+        let f = super::selection::write_selection(events).map_err(|e| format!("Cannot write selection: {e}"))?;
         cmd.arg("--events-file").arg(&f);
         file = Some(f);
     }
     match cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-        Ok(_) => Ok(file),
+        Ok(mut child) => {
+            if file.is_some() {
+                // Older versions reject versioned references at argument parsing.
+                // This runs on the transfer worker, never on a frame.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if let Ok(Some(status)) = child.try_wait() {
+                    if let Some(path) = &file { let _ = std::fs::remove_file(path); }
+                    if !status.success() {
+                        return Err(format!("agentc00pr could not open this selection ({status}). Check the case and update both tools together."));
+                    }
+                    return Ok(None);
+                }
+            }
+            // Reap a long-lived window when it closes, also on Unix.
+            let _ = std::thread::Builder::new().name("agentc00pr-window".into()).spawn(move || { let _ = child.wait(); });
+            Ok(file)
+        }
         Err(e) => {
             // nobody will read it
             if let Some(f) = file {
@@ -282,8 +364,7 @@ pub fn open(exe: &Path, folder: &str, events: &[String]) -> Result<Option<PathBu
 /// How long a file of rows is left for agentc00pr to read as it starts.
 pub const EVENTS_KEPT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Removes the files of rows in `dir` that were written longer ago than `kept`: they hold
-/// command lines, and agentc00pr read them when it started. Says how many were removed.
+/// Removes expired selection files, including those from previous versions.
 /// Files of any window: one that was ended before it could clean leaves its own behind.
 pub fn remove_events(dir: &Path, kept: std::time::Duration) -> usize {
     let mut removed = 0;
@@ -331,8 +412,26 @@ mod tests {
         assert!(in_case(&folder, &d.join("case/processed/ws/caarea.csv")));
         assert!(in_case(&folder, &elsewhere), "named among the evidence, whatever the case of its letters");
         assert!(!in_case(&folder, &d.join("other.csv")));
+        assert!(!in_case(&folder, &d.join("case/never-added.csv")));
         assert!(!in_case(&d.join("nothing").to_string_lossy(), &d.join("other.csv")));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn selections_follow_an_imported_copy_but_never_an_unrelated_file() {
+        let root = std::env::temp_dir().join(format!("caarea-import-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("processed")).unwrap();
+        let original = root.join("from.csv");
+        let copy = root.join("processed/copy.csv");
+        for p in [&original, &copy] { std::fs::write(p, "").unwrap(); }
+        let case = serde_json::json!({"evidence":[{"original_path": original, "imported": {"origin":original, "stored":"processed/copy.csv"}, "runs":[{"output":"processed/copy.csv"}]}]});
+        std::fs::write(root.join("case.json"), case.to_string()).unwrap();
+        let event = EventRef { file: file_id(&original), time: 23, rank: 7, host: 8, check: 30 };
+        let mut lines = vec![event.encode()];
+        let extra = root.join("another.csv");
+        assert_eq!(route(root.to_str().unwrap(), vec![original, extra.clone()], &mut lines).unwrap(), [extra]);
+        assert_eq!(EventRef::parse(&lines[0]).unwrap(), EventRef { file: file_id(&copy), ..event });
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

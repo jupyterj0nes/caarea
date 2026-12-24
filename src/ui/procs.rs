@@ -392,6 +392,29 @@ fn starts_panel(app: &mut App, ui: &mut egui::Ui, host_ix: usize, actions: &mut 
         let t = app.t.clone();
         let host = &t.hosts[host_ix];
         let rows = &t.rows;
+        if let Some(focus) = app.procs.focus.filter(|&p| p < host.procs.len()) {
+            ui.menu_button("Open in agentc00pr", |ui| {
+                let row = host.procs[focus].row;
+                if ui.button("Focused process start").clicked() {
+                    actions.push(Action::Agent(vec![row]));
+                    ui.close();
+                }
+                let visible: Vec<_> = app.procs.vis.iter().filter_map(|v| v.proc_ix).map(|p| host.procs[p].row).collect();
+                if visible.len() > 1 && ui.button(format!("Visible tree · {} starts", visible.len())).clicked() {
+                    actions.push(Action::Agent(visible));
+                    ui.close();
+                }
+                if !host.procs[focus].children.is_empty() && ui.button("Process and all descendants").clicked() {
+                    let mut todo = vec![focus];
+                    let mut seen = std::collections::BTreeSet::new();
+                    while let Some(p) = todo.pop() {
+                        if seen.insert(host.procs[p].row) { todo.extend(&host.procs[p].children); }
+                    }
+                    actions.push(Action::Agent(seen.into_iter().collect()));
+                    ui.close();
+                }
+            });
+        }
         if host.guessed {
             // why, and the commands that give the table: it cannot be worked out from the CSV
             let said = ui.colored_label(theme::BROOM, format!("[{}] Tree guessed from names: no process table is kept for this timeline, and the CSV cannot give one (it has no creator PID and no logon session). Point here for the commands that do.", crate::state::W_NO_TABLE));
@@ -546,6 +569,9 @@ fn starts_panel(app: &mut App, ui: &mut egui::Ui, host_ix: usize, actions: &mut 
         ui.add_space(2.0);
         ui.add(egui::Label::new(egui::RichText::new("In the tree its processes carry an amber dot; the rest fade.").font(theme::sans(11.5)).color(theme::FAINT)).wrap());
         ui.add_space(4.0);
+        if procs > 0 && ui.button("Session starts → agentc00pr").clicked() {
+            actions.push(Action::Agent(t.session_rows(host_ix, &open)));
+        }
         if ui.button("Its rows in the timeline").on_hover_text("The timeline, narrowed to the rows that start the processes of this session").clicked() {
             actions.push(Action::Only(Some(data::Only { said: format!("{} of {}", if open.len() == 1 { format!("session {}", first.id) } else { format!("{} sessions", open.len()) }, user), rows: std::sync::Arc::new(t.session_rows(host_ix, &open)) })));
             actions.push(Action::Host(Some(host_ix)));

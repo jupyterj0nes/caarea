@@ -379,7 +379,7 @@ pub fn build_cli() -> Command {
                 .value_name("ROW")
                 .requires("ui")
                 .help_heading("Window")
-                .help("Open on this row alone (repeatable): TIME,USER,ORIGIN,HOST,ARTIFACT,COMMAND, as agentc00pr names a row. An empty field is not asked about; the origin is the process or its parent; the command is everything after the fifth comma")
+                .help("Open on this row alone (repeatable): TIME,USER,ORIGIN,HOST,ARTIFACT,COMMAND, for a manual query. An empty field is not asked about; the origin is the process or its parent; the command is everything after the fifth comma")
                 .action(ArgAction::Append),
         )
         .arg(
@@ -388,7 +388,7 @@ pub fn build_cli() -> Command {
                 .value_name("FILE")
                 .requires("ui")
                 .help_heading("Window")
-                .help("The rows to open on, one --ui-event a line"),
+                .help("One --ui-event per line, or a CAAREA selection file from agentc00pr"),
         )
         .arg(
             Arg::new("ui_filter")
@@ -423,7 +423,7 @@ pub fn build_cli() -> Command {
                 .requires("ui_timeline")
                 .conflicts_with("ui")
                 .help_heading("Window")
-                .help("Take the timelines given with --ui-timeline to agentc00pr and open its window on them, as \"agentc00pr\" in the window does, with no window of caarea: FOLDER is the folder of a case of agentc00pr (a timeline it does not have yet is added to it) or a folder that is not a case yet (the case is made there, see --agentc00pr-name). agentc00pr is the one AGENTC00PR_EXE names, the one next to caarea, or the one on the PATH. No evidence is read. A timeline that is not there is refused before agentc00pr is asked anything (E-ARG-07, exit code 2). Exit code 1, with the reason, when agentc00pr is not found or does not take a timeline (a case open in a window of agentc00pr is saved by that window: add the timeline from there, or close it)"),
+                .help("Take the timelines given with --ui-timeline to agentc00pr and open its window on them, as \"agentc00pr\" in the window does, with no window of caarea: FOLDER is the folder of a case of agentc00pr (a timeline it does not have yet is added to it) or a folder that is not a case yet (the case is made there, see --agentc00pr-name). agentc00pr is the one AGENTC00PR_EXE names, a binary next to caarea, a sibling project build, or the one on the PATH. No evidence is read. A timeline that is not there is refused before agentc00pr is asked anything (E-ARG-07, exit code 2). Exit code 1, with the reason, when agentc00pr is not found or does not take a timeline (a case open in a window of agentc00pr is saved by that window: add the timeline from there, or close it)"),
         )
         .arg(
             Arg::new("agentc00pr_name")

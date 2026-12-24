@@ -414,6 +414,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             if let Some(file) = matches.get_one::<String>("ui_events_file") {
                 named.extend(ui::agentlink::named_in_file(Path::new(file)).map_err(|e| cli::refused(cli::E_ARG_VALUE, format!("--ui-events-file {}", e)))?);
             }
+            if named.iter().any(|n| n.exact.is_some()) && named.iter().any(|n| n.exact.is_none()) {
+                return Err(cli::refused(cli::E_ARG_VALUE, "Use either CAAREA references or named events in one selection").into());
+            }
             let mut filters = Vec::new();
             for f in matches.get_many::<String>("ui_filter").into_iter().flatten() {
                 filters.push(ui::data::Clause::parse(f).map_err(|e| cli::refused(cli::E_ARG_VALUE, format!("--ui-filter '{}': {}", f, e)))?);
