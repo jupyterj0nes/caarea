@@ -1,5 +1,7 @@
 # The window
 
+> **Version note** · This guide includes the development preview shown in the [walkthrough](../README.md). The public source supports timeline review, process trees and custom rules. The updated source chart, rule editor, startup guides, statistical hunts and process tree exports are in development.
+
 A double click on `caarea` opens its window. So does `caarea --ui` from a shell. Evidence goes in by dropping it, a case keeps what was given and how it was read, and the timeline that comes out is read in the same window: rows, tracks over time, the process tree of each host.
 
 ```
@@ -36,8 +38,8 @@ The same run is shown as a command line, to copy. `Create the case and read N pi
 
 caarea reads the case in a process of its own (the same binary, with `--progress-json`), so the window never waits on it and `Stop` ends it at once: the timeline stays as it was and what the run unpacked is removed. The window draws what that process says:
 
-- **Reading the evidence.** The pieces as they are opened, a tile per parser family with the rows it has given, the target being read.
-- **Carving.** The image as a grid that fills as the raw bytes are read, with the real figure: `41 % · 52.3 GB of 127.0 GB · about 6 min left`.
+- **Reading the evidence.** The top row separates Windows event logs, registry, file artifacts and NTFS. The second row separates Linux logs, user activity, jobs and services, and package history. Counts accumulate across targets. Only groups that contributed rows to the current target send pulses. Older progress logs with a single Linux count show **Linux total**.
+- **Carving.** The grid tracks scan progress. Green marks validated registry hives, lavender marks Prefetch, gold marks orphan EVTX records and pink marks freed MFT entries. Marks use real byte offsets and reset on each volume. When marks share a cell, freed MFT takes priority over orphan records, then Prefetch, then registry. For each type, progress reports at most one representative location per 1/1024 of the volume. The rows retain individual offsets. A recovered signature alone cannot establish deletion or execution.
 - **On the scent.** The hunt: the hound over its trails, a scent running every one of them, and what stands out bursting as the front of light passes. The hunt itself takes a moment; its picture is held a few seconds.
 - **What the hunt found.** Significant and candidate rows and the rules that fired. Then the timeline opens.
 
@@ -55,15 +57,21 @@ A JSON file next to the timeline it names (`<name>.csv`): the one file caarea ke
 
 ![The timeline, a row the hunt flagged selected](../resources/window_timeline.png)
 
+Choose **Table only** to give the event rows more space. Compare **Process** with **Started by** on each row. **Show sources** brings back the source chart. Both views keep the same filters and time range.
+
 **Hosts.** One card per computer, with what the hunt flagged on it and a small line of when it was busy over the time of the whole timeline. A click keeps the rows of that host.
 
 **The story.** Over the tracks, the rows the hunt flagged as chapters: flagged rows of one host less than ten minutes apart are one chapter, a burst of activity to read whole. Each card has its number, what ran the most in it, when it began and how long it went on, how many rows it gathers and the rule that spoke the most; between two cards, the time that went by. A click keeps the span of time of the chapter and opens its first row; `C` goes to the next one, `The whole story` back to the whole timeline. The chapters are of the host chosen (or of every host), not of what else narrows the rows, and each is a band under its number in the tracks. A click on the title folds the strip.
+
+**Sources only** gives the chart its own view. Use **Unfold all** and scroll to inspect individual source rows. **Back to timeline** restores the table with the same scope and open groups. **Table only** maximizes room for event columns.
 
 **Tracks.** What ran over time, by source. Closed, one line a group: process starts, commands and scripts, traces of a run (Prefetch, Amcache, ShimCache, BAM, UserAssist, SRUM, crash reports), services, tasks and autoruns, security products, installs, files on disk, sessions and the rest. Each group has its colour, the one every row of the table that came from it carries beside its artifact; a group nothing came from is named in one line under the others, not drawn empty. `Unfold all N sources` opens them: under each group, one line for every artifact it gathers among the rows shown (`evtx:4688`, `registry:bam`, `linux:audit:execve`...), the busiest first, each with its number of rows; `Fold into N groups` closes them. A click on the name of a group opens or closes that group alone, and a click on the name of a source keeps its rows. A dot is the rows of a moment (the more rows, the taller the column of dots, or the larger the dot); the pointer over a line says the moment and how many rows of that line are there, and a click goes to the first of them. The moments named under the tracks are whole ones (hours, minutes, days), with the day said where it turns. A diamond is a row the hunt flagged, on the line of its source: the pointer over it says the process, its score, the time, the command line and why it was flagged, and a click opens that row. A drag keeps that span of time. The selected row is a thin line across the tracks.
 
 **Dates.** Under the tracks, `FROM` and `TO` take a date or a date and time (UTC); `Keep this span` keeps the rows between them, an empty box being the start or the end. `Reset the view` goes back to the whole timeline. With a row selected, `±10 min`, `±1 h` and `±1 day` keep that much around it.
 
-**The hunt.** `Hunt` in the header says how many rows the hunt flagged and opens its menu: only what it flagged, the worst row, that row in the process tree, the rules that fired (a click on one keeps its rows), and `Run the hunt...`. Running it asks first **from when the attacker could have been in** (and, if wanted, up to when): the hunt reports what happened from that moment on, every row stays in the timeline and what ran before still builds the process tree. Empty hunts everything. It reads the evidence of the case again; a timeline with no case cannot be hunted from the window.
+**Built-in detections.** Open `Engine` in the header to see how many events the engine flagged, filter the timeline by its findings or inspect the highest-scoring row. With the original case available, `Run the hunt...` reads the evidence again. Choose a start and end time to limit reporting, or leave both empty. Earlier events still contribute to the process tree and all rows remain in the timeline. If you have only a CSV, use [Hunting](#hunting) to test your own rules.
+
+**Reading long commands.** Time stays pinned to the left when the table is wider than the view. Scroll sideways with a trackpad, Shift + wheel or the bottom scrollbar. **Cmd →** jumps to command lines and **← Back** returns to the first columns. **Fit** fits the columns to the view. Choose **Wide** to restore the wider layout. Process commands have a coloured background. The process viewer, the command and the severity badge identify the strongest matching rule from the last completed hunt. Hover over a truncated command or click its row to inspect the details.
 
 **Rows.** `Find in the rows` looks in every column; `Only flagged` keeps what the hunt marked; `N` goes to the next flagged row and `Shift+N` to the one before; the arrows, or `J` and `K`, go to the row below and above the one selected. The side panel shows, under a command line that carries `-EncodedCommand`, the script decoded. Filtering uses every core, and only the rows in sight are drawn, so a timeline of millions of rows scrolls like one of a thousand.
 
@@ -77,18 +85,166 @@ A JSON file next to the timeline it names (`<name>.csv`): the one file caarea ke
 
 **Logon sessions.** Beside the tree, `Sessions` lists the accounts of the host, each with its logon sessions: the id the log gives (the logon ID of Security 4688 and Sysmon 1, the `ses` of auditd), when it began and ended, how many processes it started and how many of them the hunt flagged. A click on a session opens it: everything it ran, in the order it ran, to walk with a click; in the tree its processes carry a dot and the others fade, and the lines of time under the tree are those of the session. A click on an account does the same with all its sessions together. `Its rows in the timeline` goes to the timeline with those rows alone. The panel of a row names its session, with `Everything this session ran`. A boot hands the ids out again, so the same id after a boot is another session. `0x3e7`, `0x3e4` and `0x3e5` are the system's own (SYSTEM, network service, local service) and say so. A timeline whose process table was written before sessions were kept has none: reading the evidence again gives them.
 
-## The hunt of your own
+### Export a process tree for a client
 
-![Rules of your own, fired](../resources/window_hunt.png)
+Select a process start in **Timeline** and open **Processes**. In the all-host view, the tree follows the selected event even if another host appears first in the list. Select the process at the centre of your explanation and click **Export GIF / MP4**.
 
-**Hunt** (key `3`). The rules the engine runs while it reads the evidence are compiled in. This view holds rules of another kind, the analyst's: each is a sentence (`it fires on a row when its creator is winword.exe, excel.exe... and its process is cmd.exe, powershell.exe...`), and each can be read, changed, switched off, copied or written from nothing.
+![An anonymized process tree in the client presentation preview](../resources/window_presentation.png)
 
-- **The rules**, at the left, each with its switch, the colour of its level and what it caught in the last fire. The window comes with twenty-eight, in two families. **Parent → child**, who started what: a shell under an Office program, a browser, a web or database server, the service manager, WMI, the spooler or the logon screen; anything under PsExec; what `lsass.exe` starts; on Linux, a shell under a server and a cron job run from `/tmp`. They are what the genealogy of the engine looks for, here to read and to change, and the editor draws each as the creator, an arrow and the process it starts. **Commands, paths and the rest**: encoded PowerShell, download cradles, cleared logs, deleted shadow copies, a program run from a folder anyone can write to. A file of rules kept by an earlier caarea is offered the new ones once; one that was deleted does not come back. Below them, the rules of the engine that flagged rows of this timeline, to read (a click lists their rows).
-- **A rule.** An id, a level, the ATT&CK technique, a title, and conditions that must all hold. A condition is a field of the row (`process`, `path`, `creator`, `an ancestor`, `command`, `user`, `artifact`, `host`), a way to compare (`is`, `contains`, `starts with`, `ends with`, `matches` a regular expression, `is not`, `does not contain`) and a list of texts, separated by commas, any of which will do. Case does not matter. `an ancestor` looks up the process tree, as far as the table of processes goes. Under the conditions, what the rule is written to find and what else it may be; and, as it is typed, how many rows of this timeline it would catch.
-- **The table of Windows.** `WINDOWS-FAMILY-TREE` is one rule that holds everything the engine's genealogy knows about who starts what in Windows (the SANS *Hunt Evil* poster and Elastic's unusual parent-child rule), as a table to read and to change, a line a fact: `svchost.exe < services.exe, msmpeng.exe` (only these start it), `lsass.exe > werfault.exe` (it starts only these), `winword.exe, excel.exe ! cmd.exe, powershell.exe` (it never starts these); a line that begins with `#` is a note. A row fires when its process and its creator break a line, and says which. Only the rows of a process start are asked (Security 4688, Sysmon 1, auditd, process accounting); a row that names no creator breaks nothing, and neither does a process started by one of its own name. A rule of your own can hold a table too: the field `family table`.
-- **Fire** (the button, or `F`). Every rule that is on is held against every row, of the host chosen or of all. What fired is ranked by rule and listed by row; a click on a row reads it in the panel, a double click goes to it in the timeline, `These rows in the timeline` keeps them there alone. The panel of a row says which of the rules caught it.
+The studio opens paused. Choose **Play**, **Replay** or drag the playhead to check the timing. In **Steps**, use **Emphasize in amber** to draw attention to a process or **Alert** to add a pink alert label. This label is an editorial choice and leaves the event verdict untouched. With a single branch, the optional offsets and evidence clock also show the time of each start under its node.
 
-A fire writes nothing into the CSV: `hunt`, `hunt_score` and `hunt_why` stay the engine's. The rules are kept in `rules.json` under the settings of the account (`%APPDATA%\caarea` on Windows, `~/.config/caarea` elsewhere) and come back with every case. They see what the timeline holds, so they cannot ask what only the engine knows while it reads (the integrity level of a process, a parent that had exited).
+#### Design and privacy
+
+- **Design** changes the title, subtitle, footer, accent colour and optional two-second opening card. Toggle the CAAREA mark, glowing traces and path emphasis independently.
+- **Add logo** accepts a local PNG, JPEG, BMP or GIF up to 12 MiB and 4096 × 4096 pixels. A transparent PNG works well on the dark background. GIF logos use their first frame. Choose the header, footer or a subdued central watermark. Adjust size and opacity in the preview.
+- **Keep style** stores the logo and visual settings in this window. **Apply style** reuses them on another tree. **Clear style** forgets this template. Text, process labels, UTC time and step overrides stay with the current presentation. Closing the studio discards these edits.
+- The studio starts with generic process labels and elapsed time. Only enable **Show executable names** and **UTC date & time** after reviewing the data. The renderer excludes hostnames, accounts, paths, command lines and PIDs. Check any text and graphics you add yourself.
+
+#### Evidence time and playback
+
+The tree contains up to three ancestors, the selection and three generations of descendants. It retains up to four children per process, eight leaf positions and fifteen nodes. The footer counts immediate links left out at the boundary. All shown processes remain visible at the end.
+
+**Timing** offers three ways to animate the tree.
+
+| Mode | Behaviour |
+| --- | --- |
+| Fit | Targets a duration in tenths of a second while spreading out bursts. A minimum reading interval, custom holds and step overrides can extend the target. An opening card adds two seconds. |
+| Fixed speed | Advances the clock by the selected number of evidence seconds per video second between events. Very close events can share a frame. |
+| Per step | Gives each transition the same screen time. |
+
+When the process table provides consistent start times, nodes appear chronologically. Simultaneous events retain parent-before-child order. The clock moves linearly from one start to the next. The speed badge divides the evidence gap by that transition’s playback duration. For example, 10 seconds of evidence in 2 seconds of video reads **5×**. **HOLD** marks still intervals and equal timestamps. **END** marks the final review. Node offsets refer to the first process shown. Inferred links or missing or contradictory timestamps switch to a sequence without a clock, offsets or time multiplier.
+
+**Steps** lets you select an arrival, write a caption, emphasize that node, change the incoming transition time or pause after it. An empty caption uses the process labels. The speed indicator reflects each override.
+
+#### Output
+
+**Output** controls frame size and quality. Both exports are silent. GIF loops with a shared colour palette. MP4 uses H.264.
+
+| Format | Full size | Compact | High | Balanced |
+| --- | --- | --- | --- | --- |
+| MP4 | 1920 × 1080 | 1280 × 720 | 30 fps | 24 fps |
+| GIF | 1280 × 720 | 960 × 540 | 25 fps | 20 fps |
+
+Exports run locally in the background with FFmpeg. Use a new filename and keep CAAREA open until the progress indicator finishes. The limit is 180 seconds. To shorten a long sequence choose **Fit** or increase the speed. On macOS, CAAREA also checks the standard Homebrew locations for FFmpeg.
+
+## Hunting
+
+Open **Hunting** with `3`. Pick a host or **Every host**. You can build and run rules directly on a timeline, even without the original disk or logs.
+
+### Process rules
+
+Open **Process rules** and select **Windows** or **Linux · systemd**. Each platform has three editable presets. The parent is always on the left and the child on the right. Change either field or choose another example from the menu. Switching platforms or questions preserves each draft while the window stays open. Creating a rule adds a source condition for the selected platform.
+
+| Choice | What triggers a finding |
+|---|---|
+| **Allowed parents** | A selected child was started by a parent outside the list. |
+| **Allowed children** | A selected parent started a child outside the list. |
+| **Forbidden pair** | A selected parent directly started one of the listed children. |
+
+![Setting up a forbidden pair for the IIS worker on simulated data](../resources/window_process_rules.png)
+
+Try **Forbidden pair** on Windows to review shells launched by the IIS worker. Switch to Linux to review direct shell launches by nginx or Apache. Both examples are editable policies. Hosting hooks and local launchers may justify exceptions. You can also type executable names separated by commas. Check the sentence below the fields. **Create rule & preview** adds a separate rule and shows its matches. Set the severity and choose **Run hunt** to check all enabled rules. Use **Open in timeline** to inspect just the selected rule’s results.
+
+Family rules require a process start with a named parent. The check skips identical names and unresolved parent IDs. A bare PID cannot identify an executable. Review the event details and related logs before attributing a launch to a particular web request.
+
+### Startup guide for Windows and Linux
+
+![Windows process guide checking explorer.exe as the parent of svchost.exe on simulated data](../resources/window_hunt.png)
+
+Open **Startup guide** or **Explore startup paths**. Select **Windows** for common startup and sign-in paths. Select **Linux · systemd** for an example system manager, services and login paths. For the actual chain recorded on a machine, open **Processes** and select that host.
+
+1. Follow `System → smss.exe → smss.exe (session 0) → wininit.exe → services.exe → svchost.exe`. Select a node to highlight its path and read its role. Search for processes outside the diagram by name.
+2. Select **Defaults** for the supplied reference or **My table** for the current platform’s family rule. **Hunt this table** enables or disables the saved policy. Browsing the map leaves the policy unchanged. The supplied entry for `svchost.exe` allows `services.exe` and `msmpeng.exe`. Use **Check a parent** to try `explorer.exe`. The answer applies to the selected table. An unknown pair needs independent review.
+3. Choose **Flag other parents** to copy just the selected child's expected parents into an independent rule. Change either field, set severity and inspect the preview. **+ Track this pair** instead creates an exact creator and process comparison.
+4. To change the local reference, choose **My table → Edit parents**, enter comma-separated names and choose **Save to my table**. Use **Edit full rule** for grouped or repeated entries and other kinds of restrictions. A separate rule you created earlier keeps its own list.
+
+#### Windows sessions
+
+The [Microsoft Press startup walkthrough](https://www.microsoftpressstore.com/articles/article.aspx?p=2201310) describes the initial Session Manager, boot-time checks such as [Autochk](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/autochk), and a temporary Session Manager for each session. The repeated names represent separate processes. A short-lived parent may be gone by acquisition time.
+
+- Session 0 starts its own CSRSS and Wininit. Wininit starts the Service Control Manager and LSASS. A service host can contain one or more services depending on [service grouping](https://learn.microsoft.com/en-us/windows/application-management/svchost-service-refactoring). The print spooler is an example of a service that might be disabled.
+- Interactive sessions have their own CSRSS and Winlogon. LogonUI handles the credential interface when needed. Userinit starts the configured shell, commonly Explorer. Check the [Winlogon configuration](https://learn.microsoft.com/en-us/troubleshoot/windows-server/user-profiles-and-logon/cannot-log-on-windows) on the host.
+
+Use [Security 4688](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4688) and [Sysmon event 1](https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon) to check a recorded chain. Verify the event version, creator, path, session, timing and available process identifiers. Account for PID reuse. The diagram is an example and selecting a node leaves detection policy unchanged.
+
+#### Linux with systemd
+
+The [kernel documentation on initramfs](https://docs.kernel.org/filesystems/ramfs-rootfs-initramfs.html) explains how early userspace can hand control to the real root filesystem. The map starts with the system manager as PID 1. The [systemd boot sequence](https://www.freedesktop.org/software/systemd/man/latest/bootup.html) describes unit dependencies and parallel activation. Ordering alone cannot establish which process started another. Verify the unit, its overrides, the parent recorded at execution and any intervening wrappers.
+
+- The system manager can launch journald, udevd, logind and a [per-user manager](https://www.freedesktop.org/software/systemd/man/latest/user@.service.html). A user session may use [dbus-broker-launch](https://manpages.debian.org/bookworm/dbus-broker/dbus-broker-launch.1.en.html) to start its message bus. Both managers can be named `systemd`. Check the PID and user to distinguish them.
+- [OpenSSH release notes](https://www.openssh.com/releasenotes.html) document the split into listener and `sshd-session` in 9.8 and the separate `sshd-auth` in 10.0. The map illustrates one path. Packaging, privilege separation, socket activation and the login shell can change the observed chain.
+- Check [cron's SHELL setting](https://manpages.debian.org/bookworm/cron/crontab.5), mailers, PAM and job wrappers before restricting direct children. A [web server launching a shell](https://www.elastic.co/docs/reference/security/prebuilt-rules/rules/linux/persistence_webserver_unusual_command_execution) merits inspection of related requests and deployment scripts.
+
+The supplied `LINUX-FAMILY-TREE` is off by default. Review local exceptions in **My table** before enabling it. Check the actual init system first, especially in containers or on hosts using another service manager. Linux family rules use named parents in audit EXECVE or process accounting starts.
+
+### Build a rule
+
+1. Choose **Parent → child** for a pair such as `spoolsv.exe → cmd.exe`. You can also start with **Process name**, **Command line**, **+ New rule** or **+ Use pair**. The suggested pairs come from a sample of up to 4,096 process starts in scope among the first 16,384 rows.
+2. Enter a unique rule ID and a title. Set the severity and optionally add an ATT&CK technique. Use **Duplicate** to try a variation.
+3. Add `, powershell.exe` to the process value. Commas separate alternatives within one condition. For a regular expression use a single pattern. Matching ignores case.
+4. Choose **+ User** and type the account name. All populated conditions must hold on the same row. The editor skips empty conditions and warns about incomplete rules. A rule with no populated conditions matches nothing.
+5. Check **Live preview** as you edit. The preview tests just this rule, even if disabled. On timelines above 400,000 rows, enable the rule and use **Run hunt** to check the full timeline.
+
+Each condition compares a process name, path, creator, ancestor, command, user, artifact or host. The ancestor field follows the available process tree. The sentence below the editor describes the rule. Expand **Investigation notes & possible false positives** to record how to interpret it.
+
+### Run and inspect
+
+Choose **Set up hunt** (`F`) to review the hosts, UTC cutoff, optional end, enabled rules and statistical tests. The host selector defaults to the current host selection. For incident review, set **Case start / cutoff** to the start of the case. Leave **Optional end** blank to include all available events from the cutoff. Supply an upper bound only when the investigation requires one.
+
+A blank date range includes every row for a rules-only run. A date without a time includes the whole final day. Both boundaries are inclusive. With date limits, rows without a valid timestamp cannot match. A previous parent outside the period can still explain an in-scope event. Timeline display filters do not constrain the hunt.
+
+Use **All**, **None** or individual switches. The search box filters the list only. **Run hunt** applies the switches and starts analysis. **Cancel** discards the draft. The last dates and test choices stay in memory for this timeline. The noninteractive `--ui-fire` shortcut continues to run the enabled rules without the setup dialog.
+
+#### Statistical hunting
+
+Enable **Process frequency**, **Parent → child frequency** or both, and supply a cutoff. These tests can run with all rules disabled. Open **Statistics** in the results. Use **Compare** to see a pattern’s share of starts before and after the cutoff. Each block represents one eligible start, with matching starts in color. Larger samples use percentage bars. The panel groups the blocks by match. Click the pattern name to open the corresponding events in the timeline.
+
+The **Significant increases** filter opens first if any test passes. **All patterns** includes every pattern present in the case. **Column guide** explains the fields. A rule label means that at least one of the selected events also matched a rule. The comparison initially favors the earliest event with the highest rule severity among the significant results when available.
+
+| Field | Interpretation |
+|---|---|
+| Process / parent → child | A process name or a direct launch. A process and a pair may describe the same events. |
+| Starts before | Matches out of eligible process starts before the UTC cutoff, on the same host and from the same artifact type. |
+| Starts in case | The same count from the cutoff onward. Pair comparisons require two names in both periods. |
+| Share change | The second fraction minus the first, in percentage points. A rise from 10% to 15% adds 5 points. |
+| Significant? | **Yes** means an increase with adjusted q ≤ 0.05. **Untested** indicates missing history for that comparison. |
+| Host and detail | **Host** names the computer. Choose **Compare** to update the chart or select the pattern to open the corresponding events. |
+
+A process seen in 0 of 39 earlier starts and 2 of 13 in the case is new to that sample. Its share rose by 15.4 percentage points. With q = 0.8000 it would appear under **All patterns** only.
+
+Hover over a row for the one-sided Fisher exact test and its adjusted q. Benjamini–Hochberg correction covers the comparable patterns across both tests, including names seen only before the cutoff. Counts combine files for the same host and artifact type. Repeated launches can be correlated. Gaps in logging, a short baseline or a previously compromised system can distort the comparison. Review the underlying events before drawing a conclusion.
+
+These results are independent of rule severity. They do not update the CSV score or change a verdict. The interactive tests are separate from the ingestion engine's `--hunt` rules.
+
+The animated surface replays selected rule matches after the hunt finishes. Each peak identifies a real matching event from the review groups, with up to six examples. Peaks are ordered by event row. Their height is decorative. The header counts all matching events. Click a mark in the time strip to inspect its event, or choose **Open in timeline** to review all matches together.
+
+Press `Esc` or choose **Close inspector** to return to the editor. On narrow windows this also brings the library back. If you change rules or hosts, the overview labels the previous hunt until you run it again. Turn off **Motion** or start with `--ui-still` to skip the animation. Use `--ui-motion` to enable it with the software renderer.
+
+### Review a hunt
+
+**Overview** ranks rules by review groups. Repeated matches are grouped by rule, input file, host, artifact type and parent/child basenames. Individual recovery offsets stay in the underlying rows. The list shows higher severities first and smaller groups first within a severity. A group can contain several executions or different command lines. **CMDS** counts distinct nonempty command fields, including record descriptions supplied by artifact parsers.
+
+Select a group to open its events in the timeline, or choose **All matches** to review each rule hit. A single event can match multiple rules. The header counts distinct matching events. Click a rule bar to open its matching events directly in the timeline. A single match opens with the event selected. Choose the rule in the library to review or edit its conditions. A rule hit calls for review and does not establish compromise.
+
+### Rule library
+
+From **Overview**, select **Review rules** to page through the full list and see which rules are enabled. Use the switch on a card to enable or disable that rule. Select the card body to open its editor. **Run hunt** includes enabled rules from every page. The Windows guide can be consulted without editing any rule.
+
+Search by ID, title or technique. Each editable rule has a switch, severity colour and count from the last hunt. The 29 starter rules cover parent-child relationships and single events on Windows and Linux. **Restore starter rules** asks before replacing local changes to those rules. The read-only **Built-in detections** section lists rules recorded when the evidence was processed.
+
+**Windows family table** uses one restriction per line. A line beginning with `#` is a comment.
+
+| Example | What the rule checks |
+|---|---|
+| `svchost.exe < services.exe, msmpeng.exe` | Flag a different creator for this child. |
+| `lsass.exe > werfault.exe` | Flag another child of this creator. |
+| `spoolsv.exe ! cmd.exe, powershell.exe` | Flag either of these children of this creator. |
+
+Family rules check process starts such as Security 4688 and Sysmon 1. They skip missing creators and same-name pairs. See [process hunting](hunting.md#rules-of-your-own-in-the-window) for the distinction between analysis during acquisition and local analyst rules.
+
+Running these rules leaves the CSV and its `hunt`, `hunt_score` and `hunt_why` columns unchanged. Rules are saved per account in `%APPDATA%\caarea\rules.json` on Windows or `$XDG_CONFIG_HOME/caarea/rules.json` (by default `~/.config/caarea/rules.json`) elsewhere. They can test only the data available in the timeline and its process table.
+
+## Reading an event
 
 **What a source proves.** The pointer on the name of a group or of a source in the tracks says what it is and what a row of it is worth (Prefetch proves a run; ShimCache, from Windows 10, only that the file was seen), and the panel of a row says the same of its artifact.
 
@@ -108,7 +264,7 @@ caarea --ui --ui-timeline case.csv --ui-event "2026-10-28T20:19:57,,cmd.exe,SRV0
 
 ## The process tree needs the process table
 
-The CSV names the parent of a process but not its PID, so it cannot say which of ten `svchost.exe` started a row. `--process-tree` keeps, in the one file next to the timeline (part `procs`; `--process-tree-output` also writes it as a CSV): for each row that starts a process, the row of its parent as the hunt's tree resolved it, whether that parent had already exited, the parent PID, the exit time when the logs give one, and the logon session the process ran in (`session`: the logon ID of Windows, the `ses` of auditd). A run from the window always writes it. Without it the tree is guessed from names and the window says so: the Processes view carries a line that starts with `[W-STATE-16]`, and pointing at it shows the command that makes the table (caarea run again on the evidence with `--process-tree`, writing this timeline; `Fire` in the window does the same and keeps the verdicts and notes). caarea does not compute the table when the timeline is opened: the creator PID, the process GUIDs and the logon sessions it is resolved from are not columns of the CSV (see "A table that is not kept cannot be made from the CSV" in [cli.md](cli.md)).
+The CSV names the parent of a process but not its PID, so it cannot say which of ten `svchost.exe` started a row. `--process-tree` keeps, in the one file next to the timeline (part `procs`; `--process-tree-output` also writes it as a CSV): for each row that starts a process, the row of its parent as the hunt's tree resolved it, whether that parent had already exited, the parent PID, the exit time when the logs give one, and the logon session the process ran in (`session`: the logon ID of Windows, the `ses` of auditd). A run from the window always writes it. Without it the tree is guessed from names and the window says so: the Processes view carries a line that starts with `[W-STATE-16]`, and pointing at it shows the command that makes the table (caarea run again on the evidence with `--process-tree`, writing this timeline; with a case open, choose `Engine` and then `Run the hunt...` to rebuild it and keep verdicts and notes). caarea does not compute the table when the timeline is opened: the creator PID, the process GUIDs and the logon sessions it is resolved from are not columns of the CSV (see "A table that is not kept cannot be made from the CSV" in [cli.md](cli.md)).
 
 ## Options
 
@@ -130,8 +286,8 @@ The CSV names the parent of a process but not its PID, so it cannot say which of
 | `--ui-demo read\|carve\|hunt\|found` | A picture of a run, with no run. |
 | `--ui-row TIME` | The row selected when the timeline opens: the first whose time starts with `TIME`. |
 | `--ui-session ID` | Open the processes on that logon session (`0x6847b7`), on the host of `--ui-host` or the first that has it. |
-| `--ui-rule ID` | Open the hunt on that rule of yours. |
-| `--ui-fire` | Fire your rules once the timeline has opened. |
+| `--ui-rule ID` | Open Hunting with this rule selected. |
+| `--ui-fire` | Run all enabled rules when the timeline opens. |
 | `--ui-sources` | The tracks of the timeline opened into every source of execution. |
 | `--ui-still` | No motion: the same picture, nothing moves, and the window draws a frame only when something changes. Also the `Motion` box. It is how the window opens when the CPU draws it. |
 | `--ui-motion` | Keep motion on where the window turns it off by itself: drawn by the CPU, and after frames that were slow for a while (`W-DRAW-03`). |
@@ -141,7 +297,7 @@ The CSV names the parent of a process but not its PID, so it cannot say which of
 
 ## `--progress-json`
 
-What the window reads is there for any other program: with `--progress-json` a run prints one JSON object a line on standard output and nothing else (`start`, `inventory`, `image_start`, `image_done`, `carve_start`, `carve_progress`, `target_start`, `family`, `target_done`, `reading_done`, `hunting`, `hunt`, `writing`, `end`, `error`), each with `t`, the seconds since the start.
+What the window reads is there for any other program: with `--progress-json` a run prints one JSON object a line on standard output and nothing else (`start`, `inventory`, `image_start`, `image_done`, `carve_start`, `carve_progress`, `carve_hit`, `carve_done`, `target_start`, `family`, `target_done`, `reading_done`, `hunting`, `hunt`, `writing`, `end`, `error`), each with `t`, the seconds since the start.
 
 ## How it is drawn
 

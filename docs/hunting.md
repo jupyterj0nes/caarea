@@ -94,9 +94,21 @@ The tree also completes the timeline where the parser could only give a number: 
 
 ## Rules of your own, in the window
 
-The rules above are compiled in and run while the evidence is read. The window has a second kind, the analyst's, in its `Hunt` view: twenty-eight to start from, each a sentence over the columns of the timeline, to read, change, switch off and fire over the open table. The parent and child ones are this page's genealogy, written so they can be edited; `WINDOWS-FAMILY-TREE` holds the whole table of who starts what (`EXPECTED_PARENTS`, `ALLOWED_CHILDREN` and the programs that never start a shell) as lines to read and change. A fire writes nothing into the CSV: `hunt`, `hunt_score` and `hunt_why` stay the engine's. They see only what the timeline holds, so the integrity level of a process or a parent that had exited stay out of their reach. [The hunt of your own](window.md#the-hunt-of-your-own).
+> **Development preview** · The current public GUI has 28 starter rules. The preview below adds a Linux family table, a new process rule editor, startup guides and statistical hunting.
+
+Use [Process rules](window.md#process-rules) to define allowed parents, allowed children or a forbidden pair. For example, selecting the IIS worker and two forbidden children creates the family expression `w3wp.exe ! cmd.exe, powershell.exe`. Either direct launch triggers the rule. The supplied family table stays unchanged.
+
+With `--hunt`, CAAREA runs its built-in rules over the parsed timeline. In [Hunting](window.md#hunting), edit the 29 starter rules or build one from a template or an observed pair. Preview the rule across the timeline or on a selected host, then choose **Run hunt** to check all enabled rules. Results leave the engine’s `hunt`, `hunt_score` and `hunt_why` columns unchanged.
+
+Use the [Windows and Linux startup guides](window.md#startup-guide-for-windows-and-linux) to check a proposed pair or create an independent rule for a single child. `WINDOWS-FAMILY-TREE` and `LINUX-FAMILY-TREE` hold the editable policies. The Linux policy is opt-in. The guide checks the relationship alone. The hunt also evaluates any other conditions on the rule.
+
+A [Windows service program](https://learn.microsoft.com/windows/win32/services/service-programs) can host several services. When investigating an unexpected creator, inspect the executable path, account, command line and process tree on that machine.
 
 The window also gathers what the engine flagged into chapters, the flagged rows of a host less than ten minutes apart, so a burst of activity is read whole and in order. [The timeline](window.md#the-timeline).
+
+### Interactive statistical hunting
+
+The [Hunting window](window.md#statistical-hunting) compares process and parent–child frequencies across a UTC cutoff. These interactive results are separate from the ingestion engine and the CSV analysis columns described here.
 
 ## How `hunt_score` is measured
 
