@@ -130,10 +130,12 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Removes exact duplicates (same artifact seen twice, e.g. from a live file and a copy in a
-/// triage package, or from the live volume and a shadow copy). Two events are duplicates only
-/// when *every* column is identical (ignoring the provenance), so distinct executions that
-/// share a timestamp are preserved. When twins collide the one with the best provenance is
+fn event_view(event: &Event) -> &str {
+    evidencefs::provenance::view_key(&event.source_file)
+}
+
+/// Remove duplicate executions within each tagged filesystem view. Untagged
+/// inputs keep the original preference for the best available provenance. When twins collide the one with the best provenance is
 /// kept, in this order: live, shadow copy, recovered structure, transaction log, carved,
 /// carved and recovered. Among shadow copies the oldest snapshot wins; among carved rows the
 /// lowest offset.
@@ -153,6 +155,7 @@ pub fn dedup_events(events: &mut Vec<Event>) -> usize {
             .then_with(|| a.processname.cmp(&b.processname))
             .then_with(|| a.commandline.cmp(&b.commandline))
             .then_with(|| a.parentprocessname.cmp(&b.parentprocessname))
+            .then_with(|| event_view(a).cmp(event_view(b)))
             .then_with(|| prov_a.precedence().cmp(&prov_b.precedence()))
     });
     events.dedup_by(|later, first| {
@@ -166,12 +169,13 @@ pub fn dedup_events(events: &mut Vec<Event>) -> usize {
             && later.processname == first.processname
             && later.commandline == first.commandline
             && later.parentprocessname == first.parentprocessname
+            && event_view(later) == event_view(first)
     });
     // A carved copy has no path, and with it no user where the user is read from the path
     // (an error report under a profile). It is the twin of the row that names the user.
     let twin_key = |e: &Event| {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (&e.timestamp, &e.computer, artifact_base(&e.artifact), e.event_id, e.pid, &e.target_username, &e.processname, &e.commandline, &e.parentprocessname).hash(&mut h);
+        (event_view(e), &e.timestamp, &e.computer, artifact_base(&e.artifact), e.event_id, e.pid, &e.target_username, &e.processname, &e.commandline, &e.parentprocessname).hash(&mut h);
         h.finish()
     };
     let carved = |e: &Event| matches!(provenance::split(&e.artifact).1.origin, provenance::Origin::Carved | provenance::Origin::CarvedDeleted);
@@ -184,8 +188,8 @@ pub fn dedup_events(events: &mut Vec<Event>) -> usize {
     // same time, each part of what it says among the parts of the other. It is its copy.
     let bm = |e: &Event| artifact_base(&e.artifact) == "defender:mplog:bm";
     if events.iter().any(|e| carved(e) && bm(e)) {
-        let process = |e: &Event| (e.timestamp.clone(), e.computer.clone(), e.pid, e.processname.clone());
-        let mut said: std::collections::HashMap<(String, String, u32, String), Vec<String>> = std::collections::HashMap::new();
+        let process = |e: &Event| (event_view(e).to_owned(), e.timestamp.clone(), e.computer.clone(), e.pid, e.processname.clone());
+        let mut said: std::collections::HashMap<_, Vec<String>> = std::collections::HashMap::new();
         for e in events.iter().filter(|e| bm(e)) {
             said.entry(process(e)).or_default().push(e.commandline.clone().unwrap_or_default());
         }
@@ -760,7 +764,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         if let Some(label) = workspace.container_label(dir) {
             for e in dir_events.iter_mut() {
-                e.source_file = format!("{}:{}", label, e.source_file);
+                let native = format!("{}:{}", label, e.source_file);
+                e.source_file = if evidencefs::provenance::acquisition().is_some() {
+                    let staged = Path::new(dir).join(e.source_file.trim_start_matches(['/', '\\']));
+                    match evidencefs::provenance::lookup(&staged) {
+                        Some(loc) => loc.tag(&native),
+                        None => native,
+                    }
+                } else {
+                    native
+                };
             }
         }
         all_events.extend(dir_events);
@@ -985,6 +998,23 @@ mod tests {
             parentprocessname: "bash".to_string(),
             meta: None,
         }
+    }
+
+    #[test]
+    fn test_dedup_preserves_identical_events_in_distinct_views() {
+        let make = |source: &str| {
+            let mut row = ev("2026-10-28T13:31:52.000000Z", "ls", "ls", 0);
+            row.source_file = source.into();
+            row
+        };
+        let mut rows = vec![
+            make("efs1|a|LVM-g|members|vg/lv|live|history"),
+            make("efs1|a|disk|0x0|partition@0x0|live|history"),
+            make("efs1|a|LVM-g|members|vg/lv|vg/snap|history"),
+            make("efs1|a|LVM-g|members|vg/lv|live|copy"),
+        ];
+        assert_eq!(dedup_events(&mut rows), 1);
+        assert_eq!(rows.len(), 3);
     }
 
     #[test]

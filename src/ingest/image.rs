@@ -1073,12 +1073,13 @@ pub fn unpack_disk_image_as(
 
     let (mut reader, total_size, said) = open_image_reader(image_path)?;
     log_message(silent, &format!("  ├─ {}", said));
-    process_seekable_image(&mut reader, total_size, &live_dir, &vss_root, share, silent)
+    process_seekable_image(image_path, &mut reader, total_size, &live_dir, &vss_root, share, silent)
 }
 
 /// Processes a seekable disk image: locates partitions, extracts artifacts from the live volume
 /// and from every Volume Shadow Copy store. Returns the shadow copy directories with their tags.
 fn process_seekable_image(
+    image_path: &Path,
     reader: &mut SharedReader,
     image_size: u64,
     live_dir: &Path,
@@ -1117,7 +1118,7 @@ fn process_seekable_image(
     collect(reader, &linux.lvm);
     let staged = if share.with.is_empty() {
         let mapped = evidencefs::VolumeGroup::assemble(pvs);
-        crate::ingest::linux_image::extract_linux_volumes_of(reader, &linux, live_dir, &[], Some(&mapped))
+        crate::ingest::linux_image::extract_linux_volumes_of(reader, &linux, live_dir, &[], Some(&mapped), Some(image_path))
     } else {
         let mut disks = Joined::new(Box::new(&mut *reader), image_size);
         let mut others: Vec<(u64, String)> = Vec::new();
@@ -1134,7 +1135,7 @@ fn process_seekable_image(
             }
         }
         let mapped = evidencefs::VolumeGroup::assemble(pvs);
-        crate::ingest::linux_image::extract_linux_volumes_of(&mut disks, &linux, live_dir, &others, Some(&mapped))
+        crate::ingest::linux_image::extract_linux_volumes_of(&mut disks, &linux, live_dir, &others, Some(&mapped), Some(image_path))
     };
     for line in &staged.lines {
         log_message(silent, line);
@@ -1161,6 +1162,7 @@ fn process_seekable_image(
             continue;
         }
 
+        evidencefs::provenance::bind(&live_dir.join(format!("partition_{idx}")), evidencefs::provenance::Location::partition(image_path, part_offset, None));
         match extract_artifacts_from_ntfs(reader, part_offset, live_dir, idx) {
             Ok(st) => {
                 total_extracted += st.count;
@@ -1208,6 +1210,7 @@ fn process_seekable_image(
                 .unwrap_or_else(|| format!("store{}", s));
             let compact: String = created_iso.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
             let store_dir = vss_root.join(format!("partition_{}", idx)).join(format!("vss{:02}_{}", s, compact));
+            evidencefs::provenance::bind(&store_dir, evidencefs::provenance::Location::partition(image_path, part_offset, Some(s)));
 
             match vss.store_reader(&mut part_reader, s) {
                 Ok(mut store_reader) => match extract_artifacts_from_volume(&mut store_reader, &store_dir) {

@@ -800,6 +800,9 @@ impl Plan {
 #[derive(Debug, Default)]
 pub(crate) struct Tally {
     pub files: usize,
+    // Attribute only successful copies. A mounted volume can hide a file
+    // left by an earlier extraction, or fail before it stages any file.
+    location: Option<evidencefs::provenance::Location>,
     /// Files that could not be read or written whole; nothing of them is staged.
     pub failed: Vec<String>,
     /// Files over [`MAX_FILE_BYTES`].
@@ -835,8 +838,14 @@ impl Walker<'_> {
         if !self.seen.insert(full.to_string()) {
             return;
         }
-        match self.fs.copy(&inside, &dest_for(self.out, full), max_bytes) {
-            Copied::Done => self.tally.files += 1,
+        let dest = dest_for(self.out, full);
+        match self.fs.copy(&inside, &dest, max_bytes) {
+            Copied::Done => {
+                self.tally.files += 1;
+                if let Some(loc) = &self.tally.location {
+                    evidencefs::provenance::bind(&dest, loc.clone());
+                }
+            }
             Copied::Absent => {}
             // a big file in a scratch folder is left by design; anywhere else it is said
             Copied::TooBig if max_bytes >= MAX_FILE_BYTES => self.tally.too_big.push(full.to_string()),
@@ -1489,6 +1498,7 @@ struct Volume {
     dir: PathBuf,
     facts: VolumeFacts,
     source: Source,
+    location: Option<evidencefs::provenance::Location>,
 }
 
 /// Opens a volume with the driver of its file system and hands it to `f`.
@@ -1526,12 +1536,12 @@ pub struct LinuxExtraction {
 /// folder it always had (`linux_partition_<n>`, `lvm_<n>/lv_<name>`); the volumes of the
 /// same host join its tree.
 pub fn extract_linux_volumes<R: Read + Seek>(reader: &mut R, parts: &LinuxPartitions, live_dir: &Path) -> LinuxExtraction {
-    extract_linux_volumes_of(reader, parts, live_dir, &[], None)
+    extract_linux_volumes_of(reader, parts, live_dir, &[], None, None)
 }
 
 /// [`extract_linux_volumes`] on several disks read as one ([`Joined`]): `others` says
 /// where each disk after the first starts and how it is named, for the console.
-pub(crate) fn extract_linux_volumes_of(reader: &mut dyn ReadSeek, parts: &LinuxPartitions, live_dir: &Path, others: &[(u64, String)], mapped: Option<&[evidencefs::VolumeGroup]>) -> LinuxExtraction {
+pub(crate) fn extract_linux_volumes_of(reader: &mut dyn ReadSeek, parts: &LinuxPartitions, live_dir: &Path, others: &[(u64, String)], mapped: Option<&[evidencefs::VolumeGroup]>, image_path: Option<&Path>) -> LinuxExtraction {
     let mut lines: Vec<String> = Vec::new();
     let mut vols: Vec<Volume> = Vec::new();
     let shown = |offset: u64| match others.iter().rev().find(|(base, _)| offset >= *base) {
@@ -1549,6 +1559,7 @@ pub(crate) fn extract_linux_volumes_of(reader: &mut dyn ReadSeek, parts: &LinuxP
             dir: live_dir.join(format!("linux_partition_{}", i)),
             facts: VolumeFacts { uuid, label, part_number: row.map(|r| r.1), part_uuid: row.map(|r| r.2.clone()), lvm: None },
             source: Source::Partition(offset),
+            location: image_path.map(|image| evidencefs::provenance::Location::partition(image, offset, None)),
         });
     }
     let mut missing_pvs = Vec::new();
@@ -1589,6 +1600,7 @@ pub(crate) fn extract_linux_volumes_of(reader: &mut dyn ReadSeek, parts: &LinuxP
                     dir: live_dir.join(format!("lvm_{k}")).join(format!("lv_{name}")),
                     facts: VolumeFacts { uuid, label, part_number: None, part_uuid: None, lvm: Some((vg.clone(), lv.name.clone())) },
                     source: Source::Mapped(view),
+                    location: Some(evidencefs::provenance::Location::logical(lv)),
                 });
             }
             // Only legacy mirrors still require CAAREA's own run mapper.
@@ -1623,6 +1635,7 @@ pub(crate) fn extract_linux_volumes_of(reader: &mut dyn ReadSeek, parts: &LinuxP
                 dir: live_dir.join(format!("lvm_{}", k)).join(format!("lv_{}", name)),
                 facts: VolumeFacts { uuid, label, part_number: None, part_uuid: None, lvm: Some((vg.clone(), lv.name.clone())) },
                 source: Source::Logical { runs: lv.runs, size: lv.size },
+                location: None,
             });
         }
     }
@@ -1654,6 +1667,9 @@ pub(crate) fn extract_linux_volumes_of(reader: &mut dyn ReadSeek, parts: &LinuxP
         let out = &vols[root].dir;
         let plan = Plan::new(probes[root].passwd.as_deref());
         let mut tally = Tally::default();
+        if evidencefs::provenance::acquisition().is_some() {
+            tally.location.clone_from(&vol.location);
+        }
         if let Err(e) = with_volume(reader, vol, &mut |fs| extract_volume(fs, &place.mount, out, &plan, &mut tally)) {
             lines.push(format!("  ⚠️ {}: {}", vol.what, e));
             continue;
