@@ -158,6 +158,12 @@ pub fn carved_candidate(chunk: &[u8]) -> Option<AcctRecord> {
     if flag & !(AFORK | ASU | ACORE | AXSIG | 0x04 | ACCT_BYTEORDER) != 0 || version != 3 {
         return None;
     }
+    // Linux zeroes struct acct_v3 before filling it. ac_io, ac_rw and ac_swaps
+    // are unused (acct(5)). Text in these slots can otherwise look like a
+    // plausible command in the following 16 bytes, e.g. part of a kernel log.
+    if chunk[38..42] != [0; 4] || chunk[46..48] != [0; 2] {
+        return None;
+    }
     let rec = parse_acct_record(chunk)?;
     if !(946_684_800..2_208_988_800).contains(&rec.btime) {
         return None;
@@ -191,6 +197,21 @@ mod tests {
         let c = comm.as_bytes();
         r[48..48 + c.len()].copy_from_slice(c);
         r
+    }
+
+    #[test]
+    fn carving_checks_the_unused_v3_counters_before_accepting_a_command() {
+        let valid = v3_record("report", 0, 1000, 4242, 1, 1710766331);
+        assert_eq!(carved_candidate(&valid).unwrap().pid, 4242);
+        for pos in [38, 39, 40, 41, 46, 47] {
+            let mut stray = valid.clone();
+            stray[pos] = 0x41;
+            assert!(carved_candidate(&stray).is_none(), "nonzero byte at {pos}");
+            assert!(parse_acct_record(&stray).is_some(), "normal files keep their permissive reader");
+        }
+        let mut text = valid;
+        text[32..57].copy_from_slice(b"ACPI: Interpreter enabled");
+        assert!(carved_candidate(&text).is_none());
     }
 
     #[test]

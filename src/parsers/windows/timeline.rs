@@ -97,6 +97,10 @@ fn read_rows(db: &Path) -> Result<Vec<Row>, String> {
 }
 
 pub fn parse_file(path: &Path, computer: &str) -> Result<Vec<Event>, String> {
+    parse_file_in(path, path, computer)
+}
+
+pub(super) fn parse_file_in(path: &Path, evidence_path: &Path, computer: &str) -> Result<Vec<Event>, String> {
     let db = copy_db(path).ok_or_else(|| "cannot copy the database to a scratch folder".to_string())?;
     let result = read_rows(&db);
     if let Some(dir) = db.parent() {
@@ -116,7 +120,7 @@ pub fn parse_file(path: &Path, computer: &str) -> Result<Vec<Event>, String> {
             eprintln!("timeline type {} rows {} sample {}", t, n, sample.chars().take(300).collect::<String>());
         }
     }
-    let user = user_from_path(path);
+    let user = user_from_path(evidence_path);
     let account = path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let mut seen: HashSet<(Vec<u8>, i64, i64)> = HashSet::new();
     let mut events = Vec::new();

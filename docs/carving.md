@@ -14,8 +14,8 @@
 | USN journal records | coherent length, version 2 or 3, plausible time, printable name | the same rows as the live journal: Prefetch runs, drops, renames, deletions, log truncation |
 | Prefetch (`MAM`, `SCCA`) | the file decompresses and parses | one row per run |
 | systemd journal files (`LPKSHHRH`) | header, then at least one object that follows it (a type journald writes, reserved bytes at zero, a length that fits) | the header and the objects that follow it one after the other, read by the journal parser (Linux images and blobs). The length the header gives is not used as a measure: journald asks for the file megabytes ahead of what it has written, and a file in several runs has another file's clusters after its first one. The scan goes on right after the last object, so what lies inside the length the header speaks of is still carved |
-| `pacct` records | version 3, printable command, start time between 2000 and 2040, small ids | one row per process, same columns as the live parser |
-| utmp records | session type, printable user and line, plausible time, zero padding | logins, logouts, boots |
+| `pacct` records | version 3, printable command, start time between 2000 and 2040, small ids, zeroes in the three unused counters described in [acct(5)](https://man7.org/linux/man-pages/man5/acct.5.html) | one row per process, same columns as the live parser |
+| utmp records | session type, printable user and line, plausible time with valid microseconds, zeroed reserved tail, at most one of line, user and host with stray bytes after a NUL | logins, logouts, boots |
 | auditd lines | `type=... msg=audit(<10-digit epoch>...)` at the start of a text run | assembled like `audit.log`: `execve` with argv and cwd, `USER_CMD` |
 | shell history with stamps | `#<epoch>` line followed by a command | the command at that time |
 | Windows Error Reporting reports (`Report.wer`) | UTF-16 text that starts `Version=1`, `EventType=`, holds an `EventTime` between 2000 and 2040 and names a program; taken whole, up to 1 MB | the report, read by the WER parser: the program that crashed or hung, when, with its signature |
@@ -25,6 +25,8 @@
 | The same Windows text in the clusters of a file NTFS keeps compressed (the `WER` folder of `ProgramData` on a server) | a sector starts with the header of a compressed LZNT1 chunk and the first literal bytes of UTF-16 text; each chunk read gives exactly 4096 bytes; the text that comes out passes the tests of its own row above | the same reports, Defender lines and blocks, and PCA lines, marked `from compressed clusters` |
 
 Inside a folder given with `-d`, the files that hold memory are carved too: `pagefile.sys`, `swapfile.sys`, `hiberfil.sys` and the dumps named `.dmp`, `.mem`, `.vmem`, `.lime`. Prefetch is found compressed (`MAM`) and plain in every version, 17 to 31. When the file-system pass could not read a volume, its allocated `$MFT` records are carved as well.
+
+An NTFS entry recovered without its parent can appear as `[CARVED]\name.exe`. The USN reader displays `C:\[UNKNOWN]\name.exe` and reports `folder unknown` when it cannot resolve the parent. Filename checks still run on these rows. The hunt rules require an observed directory before they can report a misplaced system executable.
 
 ## What is not carved, and why
 
@@ -41,6 +43,8 @@ A carved row must carry its own time and prove itself with no file system around
 | container configurations (`config.v2.json`, containerd `config.json`, podman `containers.json`) | JSON with its times inside: these could be carved and are not yet. The containers' own output (`<id>-json.log`) has no parser: it is what a program printed, not what ran |
 
 Linux structures are looked for in images with ext4 or LVM partitions and in blobs; Windows structures everywhere. The journal of a running system also receives kernel audit records when no `auditd` is installed; those are assembled into `execve` rows like an `audit.log`.
+
+The module filter also applies to individual records recovered from raw bytes. With `-f`, `--hostname` supplies the computer name for recovered records that lack one. CAAREA stages same-named captures separately. Among otherwise identical carved rows of the same origin, the lowest numeric byte offset wins.
 
 Rows from carving carry the `carved` origin with the byte offset, and the container when it is not the disk itself: `evtx:4688:carved [@0x1c3f80000]`, `prefetch:carved [pagefile @0x4f000]`. A carved row identical to a live one is dropped by the usual deduplication. Carving only recovers structures that carry their own time; it never guesses a timestamp.
 

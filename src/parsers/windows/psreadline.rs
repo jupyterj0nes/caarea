@@ -14,6 +14,10 @@ pub fn is_history_file(name: &str) -> bool {
 }
 
 pub fn parse_file(path: &Path, computer: &str) -> Vec<Event> {
+    parse_file_in(path, path, computer)
+}
+
+pub(super) fn parse_file_in(path: &Path, evidence_path: &Path, computer: &str) -> Vec<Event> {
     let Ok(raw) = std::fs::read(path) else { return Vec::new() };
     let text = decode_text(&raw);
     let lines: Vec<&str> = text.lines().map(|l| l.trim_end()).filter(|l| !l.trim().is_empty()).collect();
@@ -24,7 +28,7 @@ pub fn parse_file(path: &Path, computer: &str) -> Vec<Event> {
     if mtime.is_empty() {
         return Vec::new();
     }
-    let user = user_from_path(path);
+    let user = user_from_path(evidence_path);
     let n = lines.len() as i64;
     lines
         .iter()

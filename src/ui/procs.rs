@@ -388,7 +388,16 @@ fn session_span(first: f64, last: f64) -> String {
 
 fn starts_panel(app: &mut App, ui: &mut egui::Ui, host_ix: usize, actions: &mut Vec<Action>) {
     egui::Panel::left("proc_starts").exact_size(286.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin { left: 14, right: 8, top: 12, bottom: 8 })).show(ui, |ui| {
-        ui.label(super::caption("WHERE TO START"));
+        ui.horizontal(|ui| {
+            ui.label(super::caption("WHERE TO START"));
+            let focus = app.procs.focus.filter(|_| !app.t.hosts[host_ix].procs.is_empty());
+            if ui.add_enabled(focus.is_some(), egui::Button::new(egui::RichText::new("Export GIF / MP4").color(theme::TRAIL)))
+                .on_hover_text("Preview the selected process with its ancestors and direct children").clicked() {
+                if let Some(scene) = focus.and_then(|i| super::presentation::Scene::from_focus(&app.t.hosts[host_ix], &app.t.rows, i)) {
+                    app.presentation = Some(super::presentation::Preview::new(scene, app.time));
+                }
+            }
+        });
         let t = app.t.clone();
         let host = &t.hosts[host_ix];
         let rows = &t.rows;
@@ -594,11 +603,6 @@ fn starts_panel(app: &mut App, ui: &mut egui::Ui, host_ix: usize, actions: &mut 
     });
 }
 
-/// Where a box stands on screen.
-fn box_rect(origin: Pos2, v: &Vis) -> Rect {
-    Rect::from_min_size(origin + vec2(v.depth as f32 * COL, v.y * SLOT), NODE)
-}
-
 fn tree(app: &mut App, ui: &mut egui::Ui, rect: Rect, host_ix: usize, actions: &mut Vec<Action>) {
     let Some(focus) = app.procs.focus else { return };
     let t: &Timeline = &app.t;
@@ -614,7 +618,27 @@ fn tree(app: &mut App, ui: &mut egui::Ui, rect: Rect, host_ix: usize, actions: &
     let at = vis[focus_vis].y;
     let mid = if app.procs.wide { at } else { ((top + bottom) * 0.5).clamp(at - 2.5, at + 2.5) };
     let focus_at = vec2(vis[focus_vis].depth as f32 * COL, mid * SLOT) + NODE * 0.5;
-    let target = vec2(rect.width() * 0.5, rect.height() * 0.46) - focus_at + app.procs.pan;
+    // A compact tree rooted at the selected process can use the space on
+    // both sides. Fit the branches between the breadcrumb and the narrative
+    // without reducing the type size. Larger trees keep their original pan.
+    let max_depth = vis.iter().map(|v| v.depth).max().unwrap_or(0) as f32;
+    let last_y = vis.iter().map(|v| v.y).fold(0., f32::max);
+    let leaf = vis[focus_vis].depth as f32==max_depth && max_depth>0.;
+    let node_w=if leaf {((rect.width()-26.-max_depth*22.)/(max_depth+1.)).clamp(116.,NODE.x)}else{NODE.x};
+    let gap = ((rect.width() - node_w - 26.) / max_depth.max(1.)).clamp(node_w + 22., COL);
+    let extent = max_depth * gap + node_w;
+    let pitch = ((rect.height() - 101.) / (last_y + 1.)).min(SLOT);
+    let fit = (vis[focus_vis].depth == 0 || leaf) && !app.procs.wide && extent + 24. <= rect.width() && pitch >= 28.;
+    let compact = fit && pitch < 51.;
+    let size = if fit { vec2(node_w, if compact {25.}else{NODE.y}) } else { NODE };
+    let slot = if fit { pitch } else { SLOT };
+    let column = if fit { gap } else { COL };
+    let box_rect = |origin: Pos2, v: &Vis| Rect::from_min_size(origin + vec2(v.depth as f32 * column, v.y * slot), size);
+    let target = if fit {
+        vec2((rect.width() - extent) * 0.5, (rect.height() - last_y * slot - size.y) * 0.5 - 4.)
+    } else {
+        vec2(rect.width() * 0.5, rect.height() * 0.46) - focus_at
+    } + app.procs.pan;
     let dt = ui.input(|i| i.stable_dt).min(0.1);
     if app.motion && app.time - app.procs.since > 0.02 {
         let k = (dt * 9.0).min(1.0);
@@ -724,25 +748,39 @@ fn tree(app: &mut App, ui: &mut egui::Ui, rect: Rect, host_ix: usize, actions: &
             hovered = Some(i);
         }
         let r = if hot { r.translate(vec2(0.0, -2.0)) } else { r };
-        let edge = state_color(row);
+        let rule=app.lab.strongest(host.procs[p_ix].row);
+        let highlight=rule.map(|v|super::lab::level_color(v.level));
+        let focus_color=highlight.unwrap_or(theme::TRAIL);
+        let edge = highlight.unwrap_or_else(||state_color(row));
         // with a session open, what it ran is told apart from the rest
         let of_session = app.procs.in_open.contains(&p_ix);
         let apart = !app.procs.in_open.is_empty() && !of_session && !is_focus;
         let alpha = if v.beside { 0.55 } else { 1.0 } * grown.max(0.15) * if apart { 0.38 } else { 1.0 };
         if is_focus {
-            fx::halo(&p, r, theme::TRAIL, if app.motion { 0.75 + 0.25 * fx::pulse(app.time, 2.2) } else { 0.85 });
+            fx::halo(&p, r, focus_color, if app.motion { 0.75 + 0.25 * fx::pulse(app.time, 2.2) } else { 0.85 });
         } else if &*row.hunt == "significant" {
             fx::halo(&p, r, theme::HEATHER, if app.motion { 0.25 + 0.6 * fx::pulse(app.time + i as f64 * 0.3, 1.8) } else { 0.5 });
         }
         p.rect_filled(r, 5.0, tint(if is_focus { theme::TRAIL_DEEP } else { theme::PANEL }, 0.94 * alpha));
-        p.rect_stroke(r, 5.0, Stroke::new(if is_focus { 2.0 } else { 1.0 }, tint(if is_focus { theme::TRAIL } else { edge }, alpha)), egui::StrokeKind::Inside);
+        p.rect_stroke(r, 5.0, Stroke::new(if is_focus { 2.0 } else { 1.0 }, tint(if is_focus { focus_color } else { edge }, alpha)), egui::StrokeKind::Inside);
         let clip = p.with_clip_rect(r.shrink2(vec2(8.0, 0.0)).intersect(rect));
-        clip.text(r.left_top() + vec2(10.0, 13.0), Align2::LEFT_CENTER, short(row.name(), 22), theme::mono(12.5), tint(theme::hunt_color(&row.hunt).unwrap_or(theme::WOOL), alpha));
-        let sub = if row.pid > 0 { format!("PID {} · {}", row.pid, data::clock(row.secs, false)) } else { data::clock(row.secs, false) };
-        clip.text(r.left_top() + vec2(10.0, 31.0), Align2::LEFT_CENTER, sub, theme::sans(11.0), tint(theme::DIM, alpha));
-        if let (Some(c), Some(score)) = (theme::hunt_color(&row.hunt), row.score) {
-            let g = clip.text(r.right_top() + vec2(-10.0, 31.0), Align2::RIGHT_CENTER, score.to_string(), theme::sans(11.0), c);
-            fx::diamond(&clip, pos2(g.left() - 7.0, r.top() + 31.0), 3.5, c);
+        if compact {
+            let label = if row.pid > 0 { format!("{} · {}",short(row.name(),13),row.pid) } else { short(row.name(),20) };
+            clip.text(r.left_center()+vec2(10.,0.),Align2::LEFT_CENTER,label,theme::mono(12.5),tint(theme::WOOL,alpha));
+        } else {
+            clip.text(r.left_top() + vec2(10.0, 13.0), Align2::LEFT_CENTER, short(row.name(), 22), theme::mono(12.5), tint(highlight.or_else(||theme::hunt_color(&row.hunt)).unwrap_or(theme::WOOL), alpha));
+            let sub = if row.pid > 0 { format!("PID {} · {}", row.pid, data::clock(row.secs, false)) } else { data::clock(row.secs, false) };
+            clip.text(r.left_top() + vec2(10.0, 31.0), Align2::LEFT_CENTER, sub, theme::sans(11.0), tint(theme::DIM, alpha));
+            if let (Some(c), Some(score)) = (theme::hunt_color(&row.hunt), row.score) {
+                let g = clip.text(r.right_top() + vec2(-10.0, 31.0), Align2::RIGHT_CENTER, score.to_string(), theme::sans(11.0), c);
+                fx::diamond(&clip, pos2(g.left() - 7.0, r.top() + 31.0), 3.5, c);
+            }
+        }
+        if let Some(rule)=rule.filter(|_|is_focus && last_y==0. && r.top()-rect.top()>70.) {
+            let mid=r.center_top()-vec2(0.,15.);
+            let badge=Rect::from_center_size(mid,vec2(r.width(),21.));
+            p.rect_filled(badge,4.,focus_color);
+            p.text(mid,Align2::CENTER_CENTER,short(&rule.id,(badge.width()/7.5) as usize),theme::mono(11.5),theme::INK_DEEP);
         }
         if of_session {
             p.circle_filled(r.right_top() + vec2(-10.0, 10.0), 3.2, theme::EMBER);
@@ -775,10 +813,14 @@ fn tree(app: &mut App, ui: &mut egui::Ui, rect: Rect, host_ix: usize, actions: &
     p.text(rect.left_top() + vec2(16.0, 16.0), Align2::LEFT_CENTER, "THE TRAIL", theme::strong(10.0), theme::DIM);
     p.text(rect.left_top() + vec2(16.0, 34.0), Align2::LEFT_CENTER, chain.join("  >  "), theme::mono(13.0), theme::TRAIL);
     // and the process stood on, as a sentence: what the boxes and the lines say, read aloud
-    let said = p.layout(in_words(t, host_ix, focus), theme::sans(12.5), theme::WOOL, (rect.width() - 44.0).clamp(120.0, 760.0));
+    let hit=app.lab.strongest(host.procs[focus].row);
+    let summary=if let Some(rule)=hit {
+        format!("{}   /   {}   ·   {}",rule.level.word().to_uppercase(),short(&rule.id,34),short(&rule.title,100))
+    }else{in_words(t, host_ix, focus)};
+    let said = p.layout(summary, theme::sans(12.5), theme::WOOL, (rect.width() - 44.0).clamp(120.0, 760.0));
     let place = Rect::from_min_size(pos2(rect.left() + 24.0, rect.bottom() - said.size().y - 14.0), said.size());
     p.rect_filled(place.expand2(vec2(8.0, 5.0)), 6.0, tint(theme::INK_DEEP, 0.78));
-    p.rect_filled(Rect::from_min_max(place.left_top() + vec2(-8.0, -5.0), place.left_bottom() + vec2(-5.5, 5.0)), 1.0, theme::TRAIL);
+    p.rect_filled(Rect::from_min_max(place.left_top() + vec2(-8.0, -5.0), place.left_bottom() + vec2(-5.5, 5.0)), 1.0, hit.map_or(theme::TRAIL,|r|super::lab::level_color(r.level)));
     p.galley(place.min, said, theme::WOOL);
     if more_hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

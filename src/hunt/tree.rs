@@ -31,6 +31,13 @@ pub fn host_key(e: &Event) -> String {
     e.computer.to_ascii_lowercase()
 }
 
+/// A PID can fill a gap in one channel only when the two records do not name
+/// different Sysmon processes. Security events do not carry a process GUID.
+fn compatible_guid(start: &Event, guid: &str) -> bool {
+    let seen = start.meta.as_ref().map_or("", |m| m.guid.as_str());
+    guid.is_empty() || seen.is_empty() || seen.eq_ignore_ascii_case(guid)
+}
+
 /// Seconds a process may precede its boot marker and still belong to that boot.
 pub const BOOT_GRACE_SECONDS: i64 = 120;
 
@@ -69,6 +76,16 @@ pub fn without_label(p: &str) -> &str {
     match p.rfind(" (") {
         Some(at) if p.ends_with(')') && !p[at..].contains(['\\', '/']) => p[..at].trim(),
         _ => p,
+    }
+}
+
+/// Keep unresolved audit and accounting PPIDs out of named parent comparisons.
+pub fn parent_name(path: &str) -> &str {
+    let path = path.trim();
+    if path.eq_ignore_ascii_case("N/A") || path.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("PID:")) || path.bytes().all(|c| c.is_ascii_digit()) {
+        ""
+    } else {
+        file_name(path)
     }
 }
 
@@ -142,13 +159,13 @@ impl ProcessTree {
                         .push(Start { ts: e.timestamp.clone(), idx: i, end: None });
                 }
                 if let Some(guid) = e.meta.as_ref().map(|m| m.guid.as_str()).filter(|g| !g.is_empty()) {
-                    tree.by_guid.insert((host, guid.to_string()), i);
+                    tree.by_guid.insert((host, guid.to_ascii_lowercase()), i);
                 }
             } else if is_process_exit(&e.artifact) {
                 let host = host_key(e);
                 let guid = e.meta.as_ref().map(|m| m.guid.as_str()).unwrap_or("");
                 let target = if !guid.is_empty() {
-                    tree.by_guid.get(&(host.clone(), guid.to_string())).copied()
+                    tree.by_guid.get(&(host.clone(), guid.to_ascii_lowercase())).copied()
                 } else {
                     None
                 };
@@ -162,7 +179,8 @@ impl ProcessTree {
                 } else if e.pid > 0 {
                     if let Some(starts) = tree.by_pid.get_mut(&(host, e.pid)) {
                         // Latest start at or before the exit that is still open.
-                        if let Some(s) = starts.iter_mut().rev().find(|s| s.ts <= e.timestamp && s.end.is_none()) {
+                        if let Some(s) = starts.iter_mut().rev().find(|s| s.ts <= e.timestamp && s.end.is_none())
+                            .filter(|s| compatible_guid(&events[s.idx], guid)) {
                             s.end = Some(e.timestamp.clone());
                         }
                     }
@@ -191,23 +209,28 @@ impl ProcessTree {
             return ParentLookup::Unknown;
         };
         let host = host_key(e);
-        if !meta.parent_guid.is_empty() {
-            if let Some(&p) = self.by_guid.get(&(host.clone(), meta.parent_guid.clone())) {
-                if p != idx {
-                    return ParentLookup::Found(p);
-                }
-            }
-        }
-        if meta.ppid == 0 || meta.ppid == e.pid {
+        // A GUID disambiguates PID reuse. Its start must still be in the child's
+        // past and in the same boot, and an observed exit still matters.
+        let exact = if meta.parent_guid.is_empty() {
+            None
+        } else {
+            self.by_guid.get(&(host.clone(), meta.parent_guid.to_ascii_lowercase())).copied()
+        };
+        let pid = exact.map_or(meta.ppid, |p| events[p].pid);
+        if pid == 0 || pid == e.pid {
             return ParentLookup::Unknown;
         }
-        let Some(starts) = self.by_pid.get(&(host, meta.ppid)) else {
+        let Some(starts) = self.by_pid.get(&(host, pid)) else {
             return ParentLookup::Unknown;
         };
         // Latest start of the parent PID at or before the child (a parent can create a child
         // in the same microsecond, and Sysmon/4688 twins share the instant).
         let pos = starts.partition_point(|s| s.ts <= e.timestamp);
-        let Some(cand) = starts[..pos].iter().rev().find(|s| s.idx != idx) else {
+        let candidate = match exact {
+            Some(p) => starts[..pos].iter().rev().find(|s| s.idx == p),
+            None => starts[..pos].last().filter(|s| compatible_guid(&events[s.idx], &meta.parent_guid)),
+        };
+        let Some(cand) = candidate else {
             return ParentLookup::Unknown;
         };
         // A boot between the candidate and the child means the PID was handed out again and
@@ -501,6 +524,51 @@ mod tests {
             tree.parent(5),
             ParentLookup::Exited { parent: 2, exit_ts: "2026-01-01T00:00:12.000000Z".to_string() }
         );
+    }
+
+    fn sysmon(ts: &str, pid: u32, ppid: u32, name: &str, guid: &str, parent_guid: &str) -> Event {
+        let mut e = start(ts, "PC", pid, ppid, name, "");
+        e.artifact = "evtx:sysmon:1".into();
+        e.event_id = 1;
+        e.meta = Some(Box::new(ProcMeta { ppid, guid: guid.into(), parent_guid: parent_guid.into(), ..Default::default() }));
+        e
+    }
+
+    #[test]
+    fn a_sysmon_parent_must_have_started_by_the_time_of_the_child() {
+        let child = sysmon("2026-01-01T00:00:01.000000Z", 200, 100, "child.exe", "", "{A}");
+        let later = sysmon("2026-01-01T00:00:02.000000Z", 100, 1, "later.exe", "{A}", "");
+        let tree = ProcessTree::build(&[child, later]);
+        assert_eq!(tree.parent(0), ParentLookup::Unknown);
+    }
+
+    #[test]
+    fn a_sysmon_guid_does_not_override_an_observed_exit() {
+        let parent = sysmon("2026-01-01T00:00:00.000000Z", 100, 1, "p.exe", "{ABC}", "");
+        let mut ended = exit("2026-01-01T00:00:01.000000Z", "PC", 100, "p.exe");
+        ended.artifact = "evtx:sysmon:5".into();
+        ended.event_id = 5;
+        ended.meta = Some(Box::new(ProcMeta { guid: "{ABC}".into(), ..Default::default() }));
+        let child = sysmon("2026-01-01T00:00:02.000000Z", 200, 100, "c.exe", "", "{ABC}");
+        let events = [parent, ended, child];
+        let tree = ProcessTree::build(&events);
+        assert_eq!(tree.parent(2), ParentLookup::Exited { parent: 0, exit_ts: events[1].timestamp.clone() });
+        assert!(tree.children(0).is_empty());
+    }
+
+    #[test]
+    fn a_missing_sysmon_start_cannot_close_or_claim_another_guid_with_that_pid() {
+        let parent = sysmon("2026-01-01T00:00:00.000000Z", 100, 1, "p.exe", "{AAA}", "");
+        let mut ended = exit("2026-01-01T00:00:01.000000Z", "PC", 100, "other.exe");
+        ended.artifact = "evtx:sysmon:5".into();
+        ended.event_id = 5;
+        ended.meta = Some(Box::new(ProcMeta { guid: "{BBB}".into(), ..Default::default() }));
+        let unknown = sysmon("2026-01-01T00:00:02.000000Z", 200, 100, "c.exe", "", "{BBB}");
+        let known = sysmon("2026-01-01T00:00:03.000000Z", 201, 0, "d.exe", "", "{aaa}");
+        let events = [parent, ended, unknown, known];
+        let tree = ProcessTree::build(&events);
+        assert_eq!(tree.parent(2), ParentLookup::Unknown);
+        assert_eq!(tree.parent(3), ParentLookup::Found(0));
     }
 
     #[test]

@@ -88,9 +88,19 @@ fn windows_rules(events: &[Event], tree: &ProcessTree, i: usize, out: &mut Vec<F
     let e = &events[i];
     let raw = raw_name(e);
     let expanded = names::expand_windows_path(&e.processname);
-    let (dir, name) = names::split_path(Os::Windows, &expanded);
+    let (mut dir, name) = names::split_path(Os::Windows, &expanded);
     if !names::is_windows_executable_name(&name) {
         return;
+    }
+    // NTFS recovery can yield a filename without its parent. Keep the name rules
+    // and the original evidence, but don't treat a display marker as a location.
+    if dir == "[carved]" && e.artifact.starts_with("ntfs:") {
+        use crate::provenance::{split, Origin};
+        if matches!(split(&e.artifact).1.origin, Origin::Carved | Origin::CarvedDeleted) {
+            dir.clear();
+        }
+    } else if dir == r"c:\[unknown]" && crate::parsers::ntfs::usn::unresolved_folder(e) {
+        dir.clear();
     }
     let fam = if dir.is_empty() { DirFamily::Bare } else { names::windows_family(&format!("{}\\", dir)) };
     let shown_dir = if dir.is_empty() { String::new() } else { e.processname.trim().trim_matches('"').rsplit_once(['\\', '/']).map(|(d, _)| d.to_string()).unwrap_or_default() };
@@ -467,6 +477,17 @@ mod tests {
             ev("evtx:4689", r"C:\Users\Public\ignored-on-exit.exe"),
         ];
         assert!(hits(&events).is_empty(), "{:?}", hits(&events));
+    }
+
+    #[test]
+    fn carved_ntfs_names_have_no_observed_directory() {
+        for artifact in ["ntfs:i30:deleted:carved [@0xff]", "ntfs:mft:created:carved [@0x100]", "ntfs:usn:file_create:carved [@0x200]"] {
+            let h = hits(&[ev(artifact, r"[CARVED]\forfiles.exe"), ev(artifact, r"[CARVED]\invoice.pdf.exe")]);
+            assert!(!h.iter().any(|(rule, _)| *rule == "NAM-SYSTEM-PATH"), "{artifact}: {h:?}");
+            assert!(h.contains(&("NAM-DOUBLE-EXT", 85)));
+            assert!(hits(&[ev(artifact, r"C:\[CARVED]\forfiles.exe")]).contains(&("NAM-SYSTEM-PATH", 90)));
+        }
+        assert!(hits(&[ev("evtx:4688", r"[CARVED]\forfiles.exe")]).contains(&("NAM-SYSTEM-PATH", 90)));
     }
 
     #[test]

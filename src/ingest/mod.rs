@@ -137,6 +137,8 @@ static EVIDENCE_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 pub const E_STAGE_FILE: &str = "E-STAGE-01";
 /// The hole at the start of a sparse stream is longer than `--sparse-limit` allows.
 pub const E_STAGE_HOLE: &str = "E-STAGE-02";
+/// The selected LVM disks do not provide a complete source for analysis.
+pub const E_STAGE_PV: &str = "E-STAGE-03";
 /// `--stage-limit` when it is not given: 64 GiB a file.
 pub const STAGE_LIMIT: u64 = 64 << 30;
 /// `--sparse-limit` when it is not given: 4 TiB of hole.
@@ -445,6 +447,10 @@ pub struct EvidenceWorkspace {
     pub origins: HashMap<String, Provenance>,
     /// Rows produced during ingestion itself (carved structures that are not files)
     pub events: Vec<crate::parsers::evtx::Event>,
+    /// Keep a loose capture (-f) separate from images and pagefiles found under -d.
+    /// It can produce both direct records and staged files for the regular parsers.
+    pub(crate) file_blob_rows: Vec<(PathBuf, std::ops::Range<usize>)>,
+    pub(crate) file_blob_dirs: HashMap<String, PathBuf>,
     temp_dir: Option<PathBuf>,
     /// Where archives and images were unpacked (the temporary folder or `--stage-dir`), when any were.
     staging_root: Option<PathBuf>,
@@ -503,6 +509,7 @@ impl Drop for EvidenceWorkspace {
 const IMAGE_MARK: &str = ".caarea-image";
 
 struct ImageStager<'a> {
+    missing_pvs: &'a mut Vec<String>,
     silent: bool,
     carve: bool,
     directories: &'a mut Vec<String>,
@@ -571,6 +578,7 @@ impl ImageStager<'_> {
         let folder = self.folder_for(img, dest);
         match unpack_disk_image_as(img, dest, &folder, share, silent) {
             Ok(extraction) => {
+                self.missing_pvs.extend(extraction.missing_pvs);
                 extracted_root = extraction.live_dir.parent().map(|p| p.to_path_buf());
                 computer = crate::parsers::windows::detect_hostname(&extraction.live_dir, host);
                 // an image nothing was taken from is no target to parse: one whose volume
@@ -650,7 +658,10 @@ pub fn prepare_evidence(
     let mut events: Vec<crate::parsers::evtx::Event> = Vec::new();
     let mut archives_to_extract = Vec::new();
     let mut images_to_extract = Vec::new();
+    let mut missing_pvs = Vec::new();
     let mut blobs_to_carve: Vec<PathBuf> = Vec::new();
+    let mut file_blob_rows = Vec::new();
+    let mut file_blob_dirs = HashMap::new();
     let mut unopened: Vec<(PathBuf, &'static str)> = Vec::new();
 
     // 1. Inspect direct files
@@ -678,6 +689,8 @@ pub fn prepare_evidence(
         }
     }
 
+    // Directory discovery only appends blobs after the explicitly named files.
+    let direct_blobs = blobs_to_carve.len();
     // 2. Inspect directories
     let mut links_outside: Vec<(PathBuf, PathBuf)> = Vec::new();
     if let Some(dir_list) = raw_dirs {
@@ -778,25 +791,45 @@ pub fn prepare_evidence(
             let images_total = now.len();
             // a volume group that lies on the disks of several images is read across them
             let shares = linux_image::shared_groups(&now);
-            let mut stager = ImageStager { silent, carve, directories: &mut directories, hostnames: &mut hostnames, origins: &mut origins, events: &mut events, folders: &mut folders };
+            let mut stager = ImageStager { missing_pvs: &mut missing_pvs, silent, carve, directories: &mut directories, hostnames: &mut hostnames, origins: &mut origins, events: &mut events, folders: &mut folders };
             for (image_n, img) in now.iter().enumerate() {
                 stager.stage(img, &staging, image_n + 1, images_total, None, None, &shares[image_n]);
             }
         }
 
         // Plain files carved as blobs (pagefile, memory dump, unallocated dump)
-        for blob in &blobs_to_carve {
+        for (index, blob) in blobs_to_carve.iter().enumerate() {
             let name = blob.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "blob".to_string());
-            let out_dir = staging.join(format!("blob_{}", name.replace(['.', ' '], "_"))).join("carved");
+            let mut folder = staging.join(format!("blob_{}", name.replace(['.', ' '], "_")));
+            let mut again = 0;
+            while folder.exists() {
+                folder = staging.join(format!("blob_{}", image_folder_name_apart(blob, again)));
+                again += 1;
+            }
+            let out_dir = folder.join("carved");
+            let direct = index < direct_blobs;
+            let host = if direct {
+                "Unknown".to_string()
+            } else {
+                blob.parent().map(|d| crate::parsers::windows::detect_hostname(d, None)).unwrap_or_else(|| "Unknown".to_string())
+            };
             log_message(silent, &format!("🔪 Carving {} as a raw blob", blob.display()));
-            match crate::carve::carve_blob(blob, &out_dir, &blob.parent().map(|d| crate::parsers::windows::detect_hostname(d, None)).unwrap_or_else(|| "Unknown".to_string()), silent) {
+            match crate::carve::carve_blob(blob, &out_dir, &host, silent) {
                 Ok(out) => {
                     log_message(silent, &format!("  └─ {}", out.summary()));
                     crate::progress::emit("carve_done", serde_json::json!({"source": blob.display().to_string(), "summary": out.summary(), "rows": out.events.len(), "recovered": out.dirs.len()}));
                     for (dir, prov) in out.dirs {
                         let d = dir.to_string_lossy().to_string();
+                        // A staging name such as history_carved is never a hostname.
+                        hostnames.insert(d.clone(), host.clone());
+                        if direct {
+                            file_blob_dirs.insert(d.clone(), blob.clone());
+                        }
                         origins.insert(d.clone(), prov);
                         directories.push(d);
+                    }
+                    if direct {
+                        file_blob_rows.push((blob.clone(), events.len()..events.len() + out.events.len()));
                     }
                     events.extend(out.events);
                 }
@@ -886,7 +919,7 @@ pub fn prepare_evidence(
                             }
                             let of = now.len();
                             let shares = linux_image::shared_groups(&now);
-                            let mut stager = ImageStager { silent, carve, directories: &mut directories, hostnames: &mut hostnames, origins: &mut origins, events: &mut events, folders: &mut folders };
+                            let mut stager = ImageStager { missing_pvs: &mut missing_pvs, silent, carve, directories: &mut directories, hostnames: &mut hostnames, origins: &mut origins, events: &mut events, folders: &mut folders };
                             for (i, img) in now.iter().enumerate() {
                                 stager.stage(img, &dest, i + 1, of, Some(archive), triage_host.as_deref(), &shares[i]);
                             }
@@ -924,7 +957,7 @@ pub fn prepare_evidence(
                 let paths: Vec<PathBuf> = held.iter().map(|h| h.0.clone()).collect();
                 let shares = linux_image::shared_groups(&paths);
                 let of = held.len();
-                let mut stager = ImageStager { silent, carve, directories: &mut directories, hostnames: &mut hostnames, origins: &mut origins, events: &mut events, folders: &mut folders };
+                let mut stager = ImageStager { missing_pvs: &mut missing_pvs, silent, carve, directories: &mut directories, hostnames: &mut hostnames, origins: &mut origins, events: &mut events, folders: &mut folders };
                 for (i, (img, dest, inside, host)) in held.iter().enumerate() {
                     stager.stage(img, dest, i + 1, of, inside.as_deref(), host.as_deref(), &shares[i]);
                 }
@@ -933,12 +966,24 @@ pub fn prepare_evidence(
         }
     }
 
+    if !missing_pvs.is_empty() {
+        missing_pvs.sort();
+        missing_pvs.dedup();
+        let reason = format!("[{E_STAGE_PV}] Missing LVM physical volumes: {}. Select all disks from the same acquisition together.", missing_pvs.join(", "));
+        if directories.is_empty() && files.is_empty() && events.is_empty() && file_blob_rows.is_empty() {
+            return Err(reason.into());
+        }
+        eprintln!("{reason}");
+    }
+
     Ok(EvidenceWorkspace {
         directories,
         files,
         hostnames,
         origins,
         events,
+        file_blob_rows,
+        file_blob_dirs,
         temp_dir: temp_staging_dir,
         staging_root,
     })

@@ -37,7 +37,7 @@
 
 ## Quick start
 
-Build the GUI and CLI from the repository root with stable Rust. Older [releases](https://github.com/jupyterj0nes/caarea/releases) may include only the CLI.
+Clone [evidencefs](https://github.com/jupyterj0nes/evidencefs) next to `caarea`. Build the GUI and CLI from the CAAREA repository root with stable Rust. Older [releases](https://github.com/jupyterj0nes/caarea/releases) may include only the CLI.
 
 ```bash
 cargo build --release --locked

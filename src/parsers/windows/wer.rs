@@ -37,6 +37,10 @@ fn signatures(m: &HashMap<String, String>) -> Vec<String> {
 }
 
 pub fn parse_file(path: &Path, computer: &str) -> Vec<Event> {
+    parse_file_in(path, path, computer)
+}
+
+pub(super) fn parse_file_in(path: &Path, evidence_path: &Path, computer: &str) -> Vec<Event> {
     let Ok(raw) = std::fs::read(path) else { return Vec::new() };
     let m = parse_text(&decode_text(&raw));
     if !m.contains_key("EventType") && !m.contains_key("Sig[0].Name") {
@@ -92,7 +96,7 @@ pub fn parse_file(path: &Path, computer: &str) -> Vec<Event> {
         artifact: "wer".to_string(),
         event_id: 0,
         pid,
-        subject_username: user_from_path(path),
+        subject_username: user_from_path(evidence_path),
         target_username: String::new(),
         processname,
         commandline: Some(details),

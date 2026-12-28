@@ -77,7 +77,8 @@ const AFTER_HELP: &str = "Exit codes:
        E-ARG-07  the evidence or the place of an output: no -d and no -f, no -o, a folder or a file that
                  is not there, an output in a folder that is not there, two outputs (-o,
                  --process-tree-output, --hunt-output) that name one file, however each is
-                 written (a.csv and ./a.csv, a link and what it points at)
+                 written (a.csv and ./a.csv, a link and what it points at), or an export
+                 over the timeline, its state, the case files or its cache
        E-ARG-08  a file to write is already there and --overwrite was not given
        E-ARG-09  an output is one of the evidence files read (-f), or a file already inside an
                  evidence folder (-d): never written, with --overwrite or without it
@@ -614,16 +615,7 @@ pub fn validate_input(
         }
     }
 
-    // Validate output directory
-    let parent_dir = Path::new(&output_path)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| env::current_dir().unwrap_or_default());
-
-    if !parent_dir.exists() {
-        return Err(format!("[{}] Output directory '{}' does not exist.", E_ARG_PLACE, parent_dir.display()));
-    }
+    validate_csv_place("--output", &output_path).map_err(|e| e.0)?;
 
     // Check if output file already exists and handle `overwrite`
     if Path::new(&output_path).exists() && !overwrite {
@@ -636,6 +628,19 @@ pub fn validate_input(
         }
     }
 
+    Ok(())
+}
+
+/// All CSV destinations must be usable before the timeline is replaced.
+pub fn validate_csv_place(name: &str, path: &str) -> Result<(), ArgError> {
+    let file = Path::new(path);
+    let parent = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        return Err(refused(E_ARG_PLACE, format!("{name} needs an existing output directory: '{}'", parent.display())));
+    }
+    if file.file_name().is_none() || file.is_dir() {
+        return Err(refused(E_ARG_PLACE, format!("{name} needs a file name: '{path}'")));
+    }
     Ok(())
 }
 
@@ -660,8 +665,26 @@ fn whole_path(p: &Path) -> std::path::PathBuf {
 /// Whether two paths name one file: one place written two ways, or two names of one file
 /// (a hard link) when both are there.
 pub fn same_file(a: &str, b: &str) -> bool {
-    if normalize_path(a) == normalize_path(b) {
+    let (left, right) = (normalize_path(a), normalize_path(b));
+    if left == right {
         return true;
+    }
+    // Neither destination may exist yet. Canonicalizing the directory alone
+    // leaves different spellings of the last component on a case-insensitive disk.
+    #[cfg(any(windows, target_os = "macos"))]
+    if left.to_lowercase() == right.to_lowercase() {
+        #[cfg(windows)]
+        return true;
+        #[cfg(target_os = "macos")]
+        if let Some(dir) = Path::new(&left).parent() {
+            use std::os::unix::ffi::OsStrExt;
+            if let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) {
+                // SAFETY: path owns the terminated string throughout this call.
+                if unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) } == 0 {
+                    return true;
+                }
+            }
+        }
     }
     #[cfg(unix)]
     {
@@ -702,6 +725,16 @@ mod output_place_tests {
 
     fn s(p: &std::path::Path) -> String {
         p.display().to_string()
+    }
+
+    #[test]
+    fn new_destinations_follow_the_case_rules_of_the_output_directory() {
+        let d = scratch("new_case");
+        let lower = s(&d.join("audit.caarea"));
+        let upper = s(&d.join("AUDIT.CAAREA"));
+        assert_eq!(same_file(&lower, &upper), d.join("SUB").is_dir());
+        assert!(!Path::new(&lower).exists());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

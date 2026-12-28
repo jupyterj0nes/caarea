@@ -360,6 +360,68 @@ fn bytes_of(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     std::fs::read_dir(dir).unwrap().map(|e| e.unwrap()).filter(|e| e.path().is_file()).map(|e| (e.file_name().to_string_lossy().to_string(), std::fs::read(e.path()).unwrap())).collect()
 }
 
+#[test]
+fn writing_a_timeline_preserves_a_file_already_beside_it() {
+    let d = folder("writing");
+    evidence(&d, 1_790_000_000);
+    let saved = d.join("a.csv.writing");
+    std::fs::write(&saved, "an earlier run waiting to be recovered").unwrap();
+    let (ok, _, err) = caarea(&["-d", d.join("ev").to_str().unwrap(), "-o", d.join("a.csv").to_str().unwrap(), "--silent"]);
+    assert!(ok, "{err}");
+    assert_eq!(names(&d), ["a.csv", "a.csv.writing"]);
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), "an earlier run waiting to be recovered");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn a_state_export_cannot_replace_the_timeline_or_its_state() {
+    let d = folder("export_in_place");
+    let r = results(&d, "r", 1_790_000_000);
+    let csv = r.join("WS01.csv");
+    for path in [&csv, &r.join("WS01.caarea")] {
+        let before = bytes_of(&r);
+        let (exit, out, err) = run(&["--state", csv.to_str().unwrap(), "--state-part", "procs", "--state-output", path.to_str().unwrap(), "--overwrite"]);
+        assert!(exit == 2 && out.is_empty() && err.contains("E-ARG-07"), "{exit} {out}{err}");
+        assert_eq!(bytes_of(&r), before);
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn a_csv_cannot_take_the_place_of_case_files_or_the_cache() {
+    let d = folder("reserved");
+    evidence(&d, 1_790_000_000);
+    let ev = d.join("ev");
+    let csv = d.join("WS01.csv");
+    let marker = d.join("case.json");
+    for reserved in ["WS01.caarea", "case.json", "case.agentc00pr", "cache/caarea/WS01.csv.json"] {
+        if reserved == "case.json" {
+            std::fs::write(&marker, "{}").unwrap();
+            std::fs::create_dir_all(d.join("cache/caarea")).unwrap();
+        }
+        let dest = d.join(reserved);
+        let before = bytes_of(&d);
+        let (exit, out, err) = run(&["-d", ev.to_str().unwrap(), "-o", csv.to_str().unwrap(), "--hunt", "--hunt-output", dest.to_str().unwrap(), "--overwrite", "--silent"]);
+        assert!(exit == 2 && out.is_empty() && err.contains("E-ARG-07"), "{reserved}: {exit} {out}{err}");
+        assert_eq!(bytes_of(&d), before);
+        assert!(!csv.exists() && !d.join("cache/caarea/WS01.csv.json").exists());
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn the_implicit_state_output_cannot_write_into_an_input_file() {
+    let d = folder("evidence_as_state");
+    let source = d.join("host.caarea");
+    std::fs::write(&source, "{}").unwrap();
+    let csv = d.join("host.csv");
+    let (exit, out, err) = run(&["-f", source.to_str().unwrap(), "-o", csv.to_str().unwrap(), "--process-tree", "--silent"]);
+    assert!(exit == 2 && out.is_empty() && err.contains("E-ARG-09"), "{exit} {out}{err}");
+    assert_eq!(std::fs::read_to_string(source).unwrap(), "{}");
+    assert!(!csv.exists());
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// Neither table can be worked out from the timeline (the CSV has no creator PID, no
 /// process GUID, no logon session): where one is needed and not kept, the numbered message
 /// says so and gives the command that makes it, and that command does. A picture of the
@@ -388,14 +450,18 @@ fn a_table_that_is_not_kept_is_said_with_the_command_that_makes_it_and_a_picture
         std::fs::write(here.join(name), std::fs::read(r.join(name)).unwrap()).unwrap();
     }
     std::fs::write(here.join("WS01.agentc00pr"), r#"{"agentc00pr_file": 1, "caarea": {"timeline": "WS01.csv", "window": {"view": "hunt"}}}"#).unwrap();
-    let before = bytes_of(&here);
+    #[cfg(feature = "ui")]
     let png = d.join("shot.png");
-    let (exit, out, err) = run(&["--ui", "--ui-renderer", "picture", "--ui-timeline", csv.to_str().unwrap(), "--ui-view", "processes", "--ui-shot", png.to_str().unwrap(), "--ui-shot-after", "0.3"]);
-    assert_eq!(exit, 0, "{out}{err}");
-    assert!(png.is_file());
-    assert!(err.contains("[W-STATE-16]") && err.contains(&format!("-f \"/ev/disk one.E01\" -d \"/ev/triage\" -o \"{}\" --overwrite --process-tree", csv.display())), "the window says it with the evidence of the case, though a WS01.procs.csv that fits is next to the timeline: {err}");
-    assert!(!err.contains("--state-adopt"), "{err}");
-    assert_eq!(bytes_of(&here), before, "a picture writes nothing, and no file was taken in or removed");
+    #[cfg(feature = "ui")]
+    {
+        let before = bytes_of(&here);
+        let (exit, out, err) = run(&["--ui", "--ui-renderer", "picture", "--ui-timeline", csv.to_str().unwrap(), "--ui-view", "processes", "--ui-shot", png.to_str().unwrap(), "--ui-shot-after", "0.3"]);
+        assert_eq!(exit, 0, "{out}{err}");
+        assert!(png.is_file());
+        assert!(err.contains("[W-STATE-16]") && err.contains(&format!("-f \"/ev/disk one.E01\" -d \"/ev/triage\" -o \"{}\" --overwrite --process-tree", csv.display())), "the window says it with the evidence of the case, though a WS01.procs.csv that fits is next to the timeline: {err}");
+        assert!(!err.contains("--state-adopt"), "{err}");
+        assert_eq!(bytes_of(&here), before, "a picture writes nothing, and no file was taken in or removed");
+    }
     let (ok, said, _) = caarea(&["--state", csv.to_str().unwrap()]);
     assert!(ok && !said.contains("  procs ") && !said.contains("  hunt ") && said.contains("how the window was left: view timeline"), "what is kept is the one file, and it has no table: {said}");
     // inside a case of agentc00pr: files next to the timeline are not what is kept of it
@@ -404,8 +470,11 @@ fn a_table_that_is_not_kept_is_said_with_the_command_that_makes_it_and_a_picture
     std::fs::write(host.join("WS01.caarea"), r#"{"timeline": "WS01.caarea.csv", "window": {"view": "hunt"}}"#).unwrap();
     std::fs::write(host.join("WS01.caarea.procs.csv"), std::fs::read(r.join("WS01.procs.csv")).unwrap()).unwrap();
     let before = bytes_of(&host);
-    let (exit, _, err) = run(&["--ui", "--ui-renderer", "picture", "--ui-timeline", inside.to_str().unwrap(), "--ui-view", "processes", "--ui-shot", png.to_str().unwrap(), "--ui-shot-after", "0.3"]);
-    assert!(exit == 0 && err.contains("[W-STATE-16]"), "{err}");
+    #[cfg(feature = "ui")]
+    {
+        let (exit, _, err) = run(&["--ui", "--ui-renderer", "picture", "--ui-timeline", inside.to_str().unwrap(), "--ui-view", "processes", "--ui-shot", png.to_str().unwrap(), "--ui-shot-after", "0.3"]);
+        assert!(exit == 0 && err.contains("[W-STATE-16]"), "{err}");
+    }
     assert_eq!(bytes_of(&host), before);
     assert_eq!(names(&case), ["case.json", "processed"], "no file of the case, no cache");
     let (ok, said, _) = caarea(&["--state", inside.to_str().unwrap()]);
@@ -419,8 +488,11 @@ fn a_table_that_is_not_kept_is_said_with_the_command_that_makes_it_and_a_picture
     assert!(ok, "{err}");
     let (ok, said, _) = caarea(&["--state", csv.to_str().unwrap()]);
     assert!(ok && said.matches("of the timeline as it is now").count() == 2 && !said.contains("W-STATE-"), "{said}");
-    let (exit, _, err) = run(&["--ui", "--ui-renderer", "picture", "--ui-timeline", csv.to_str().unwrap(), "--ui-view", "processes", "--ui-shot", png.to_str().unwrap(), "--ui-shot-after", "0.3"]);
-    assert!(exit == 0 && !err.contains("W-STATE-16"), "{err}");
+    #[cfg(feature = "ui")]
+    {
+        let (exit, _, err) = run(&["--ui", "--ui-renderer", "picture", "--ui-timeline", csv.to_str().unwrap(), "--ui-view", "processes", "--ui-shot", png.to_str().unwrap(), "--ui-shot-after", "0.3"]);
+        assert!(exit == 0 && !err.contains("W-STATE-16"), "{err}");
+    }
     // a table kept of another content (the timeline was written again since): the warning
     // of that and the same message, and the same command puts the right one in its place
     let mut stale = json(&here.join("WS01.caarea"));
@@ -428,8 +500,11 @@ fn a_table_that_is_not_kept_is_said_with_the_command_that_makes_it_and_a_picture
     std::fs::write(here.join("WS01.caarea"), stale.to_string()).unwrap();
     let (ok, said, _) = caarea(&["--state", csv.to_str().unwrap()]);
     assert!(ok && said.contains("[W-STATE-06]") && said.contains("[W-STATE-16] The process table") && !said.contains("[W-STATE-16] The findings"), "{said}");
-    let (exit, _, err) = run(&["--ui", "--ui-renderer", "picture", "--ui-timeline", csv.to_str().unwrap(), "--ui-view", "processes", "--ui-shot", png.to_str().unwrap(), "--ui-shot-after", "0.3"]);
-    assert!(exit == 0 && err.contains("[W-STATE-16]"), "{err}");
+    #[cfg(feature = "ui")]
+    {
+        let (exit, _, err) = run(&["--ui", "--ui-renderer", "picture", "--ui-timeline", csv.to_str().unwrap(), "--ui-view", "processes", "--ui-shot", png.to_str().unwrap(), "--ui-shot-after", "0.3"]);
+        assert!(exit == 0 && err.contains("[W-STATE-16]"), "{err}");
+    }
     let (ok, _, err) = caarea(&["-d", d.join("ev").to_str().unwrap(), "-o", csv.to_str().unwrap(), "--overwrite", "--process-tree", "--hunt", "-m", "linux", "--silent"]);
     assert!(ok, "{err}");
     let (ok, said, _) = caarea(&["--state", csv.to_str().unwrap()]);

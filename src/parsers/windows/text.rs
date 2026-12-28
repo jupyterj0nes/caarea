@@ -57,6 +57,9 @@ pub fn user_from_path(path: &Path) -> String {
             break;
         }
         if lc == "users" || lc == "documents and settings" {
+            if i + 2 == comps.len() {
+                break; // The file itself cannot be a profile folder.
+            }
             let candidate = &comps[i + 1];
             if !candidate.to_ascii_lowercase().ends_with(".dat") {
                 return candidate.clone();
@@ -92,6 +95,7 @@ mod tests {
 
     #[test]
     fn user_from_profile_path() {
+        assert_eq!(user_from_path(Path::new(r"C:\Users\Report.wer")), "");
         assert_eq!(user_from_path(Path::new(r"C:\Users\bob\AppData\Roaming\x.txt")), "bob");
         assert_eq!(user_from_path(Path::new("/evidence/C/Users/administrator.SRV01/AppData/x")), "administrator.SRV01");
         assert_eq!(user_from_path(Path::new(r"C:\Windows\x")), "");

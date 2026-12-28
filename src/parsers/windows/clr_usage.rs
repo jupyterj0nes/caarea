@@ -42,6 +42,10 @@ fn assemblies(text: &str) -> Vec<String> {
 }
 
 pub fn parse_file(path: &Path, computer: &str) -> Vec<Event> {
+    parse_file_in(path, path, computer)
+}
+
+pub(super) fn parse_file_in(path: &Path, evidence_path: &Path, computer: &str) -> Vec<Event> {
     let mtime = file_mtime_iso(path);
     if mtime.is_empty() {
         return Vec::new();
@@ -59,8 +63,8 @@ pub fn parse_file(path: &Path, computer: &str) -> Vec<Event> {
         let shown: Vec<&str> = names.iter().take(12).map(|s| s.as_str()).collect();
         said.push_str(&format!("; assemblies: {}{}", shown.join(", "), if names.len() > shown.len() { format!(" and {} more", names.len() - shown.len()) } else { String::new() }));
     }
-    let mut user = user_from_path(path);
-    if user.is_empty() && parts.iter().any(|p| p.eq_ignore_ascii_case("systemprofile")) {
+    let mut user = user_from_path(evidence_path);
+    if user.is_empty() && crate::utils::path_parts(evidence_path).iter().any(|p| p.eq_ignore_ascii_case("systemprofile")) {
         user = "SYSTEM".to_string();
     }
     vec![Event {

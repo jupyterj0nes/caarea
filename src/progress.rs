@@ -39,6 +39,17 @@ pub fn line(event: &str, seconds: f64, fields: Value) -> String {
     Value::Object(m).to_string()
 }
 
+/// Keep the total Linux count in the family event for older progress readers.
+/// Each row belongs to exactly one detail group, including new parser types.
+pub(crate) fn linux_group(artifact: &str) -> &'static str {
+    match artifact.split(':').nth(1) {
+        Some("journal" | "syslog") => "logs",
+        Some("cron" | "systemd" | "cloud_init" | "container") => "jobs",
+        Some("package") => "packages",
+        _ => "activity",
+    }
+}
+
 /// Prints one event. A line is written whole and flushed, so a reader never sees half of one.
 pub fn emit(event: &str, fields: Value) {
     if !on() {
@@ -69,6 +80,19 @@ pub fn tick(event: &str, fields: impl FnOnce() -> Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_artifacts_have_one_display_group() {
+        for (artifact, family) in [
+            ("linux:journal:process", "logs"),
+            ("linux:audit:execve", "activity"),
+            ("linux:cron", "jobs"),
+            ("linux:systemd:service", "jobs"),
+            ("linux:package:dpkg", "packages"),
+        ] {
+            assert_eq!(linux_group(artifact), family);
+        }
+    }
 
     #[test]
     fn a_line_is_one_json_object() {

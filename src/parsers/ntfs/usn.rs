@@ -15,6 +15,12 @@ const USN_COMMON_HEADER: usize = 8;
 const USN_V2_FIXED: usize = 60;
 const USN_V3_FIXED: usize = 76;
 const USN_MAX_RECORD: usize = 4096;
+const UNKNOWN_PARENT: &str = " | folder unknown: parent MFT #";
+
+/// A real directory named [UNKNOWN] can also appear in a resolved USN path.
+pub(crate) fn unresolved_folder(event: &Event) -> bool {
+    event.artifact.starts_with("ntfs:usn:") && event.commandline.as_deref().is_some_and(|s| s.contains(UNKNOWN_PARENT))
+}
 
 pub const DATA_OVERWRITE: u32 = 0x0000_0001;
 pub const DATA_EXTEND: u32 = 0x0000_0002;
@@ -321,8 +327,10 @@ impl Scanner<'_> {
         }
         let exe_for_pf = if kind.starts_with("prefetch") { Some(prefetch_executable(&rec.name)) } else { None };
         let mut said = format!("{} | USN {} | MFT #{} | {}", description, decode_reason(rec.reason), rec.entry, full);
-        if let Err(now) = dir {
-            said.push_str(&format!(" | folder unknown: parent MFT #{} had sequence {} then and has {} now, the record was given to another folder since", rec.parent, rec.parent_sequence, now));
+        match dir {
+            Err(now) => said.push_str(&format!("{UNKNOWN_PARENT}{} had sequence {} then and has {} now, the record was given to another folder since", rec.parent, rec.parent_sequence, now)),
+            Ok(None) => said.push_str(&format!("{UNKNOWN_PARENT}{} could not be resolved", rec.parent)),
+            Ok(Some(_)) => {}
         }
         self.out.events.push(Event {
             source_file: String::new(),
@@ -411,6 +419,17 @@ mod tests {
     /// A folder in use whose record has this sequence number.
     fn dir(path: &str, sequence: u16) -> Dir {
         Dir { path: path.to_string(), sequence, allocated: true }
+    }
+
+    #[test]
+    fn unresolved_usn_folders_are_not_evidence_of_a_misplaced_executable() {
+        let data = record(101, 60, 133_552_399_310_000_000, FILE_CREATE | CLOSE, 0x20, "svchost.exe");
+        for (dirs, known) in [(Dirs::new(), false), (Dirs::from([(60, dir("Temp", 4))]), false), (Dirs::from([(60, dir("[UNKNOWN]", 1))]), true)] {
+            let events = parse_buffer(&data, "$J", "H", &dirs).events;
+            assert_eq!(events[0].processname, r"C:\[UNKNOWN]\svchost.exe");
+            let result = crate::hunt::run(&events, None, None);
+            assert_eq!(result.iter().any(|f| f.rule_id == "NAM-SYSTEM-PATH"), known);
+        }
     }
 
     /// A journal entry names its folder by record number and sequence. When the record has

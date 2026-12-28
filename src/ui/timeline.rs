@@ -224,16 +224,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         // five rows at the least: in a short window with every source unfolded, they are
         // moved by a bar of their own instead of pushing the table out of the window. (The
         // wheel stays the tracks': it zooms them.)
-        let most = (ui.available_height() - TABLE_KEEPS).max(120.0);
-        egui::ScrollArea::vertical()
-            .id_salt("timeline_top")
-            .max_height(most)
-            .auto_shrink([false, true])
-            .scroll_source(egui::scroll_area::ScrollSource { scroll_bar: true, drag: egui::scroll_area::DragScroll::Never, mouse_wheel: false })
-            .show(ui, |ui| {
-                super::story::strip(app, ui, actions);
-                tracks(app, ui, actions);
-            });
+        if app.sources_only {
+            tracks(app, ui, actions);
+            return;
+        }
+        if !app.table_only {
+            let most = (ui.available_height() - TABLE_KEEPS).max(120.0);
+            egui::ScrollArea::vertical()
+                .id_salt("timeline_top")
+                .max_height(most)
+                .auto_shrink([false, true])
+                .scroll_source(egui::scroll_area::ScrollSource { scroll_bar: true, drag: egui::scroll_area::DragScroll::Never, mouse_wheel: false })
+                .show(ui, |ui| {
+                    super::story::strip(app, ui, actions);
+                    tracks(app, ui, actions);
+                });
+        }
         dates(app, ui, actions);
         ui.add_space(6.0);
         table(app, ui, actions);
@@ -242,7 +248,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 
 /// The span of time kept, as two dates to type, and the way back to the whole timeline.
 fn dates(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        let label = if app.table_only { "Show sources" } else { "Table only" };
+        let toggle = egui::Button::new(egui::RichText::new(label).color(theme::TRAIL).font(theme::strong(12.5)))
+            .fill(theme::TRAIL_DEEP).corner_radius(5).min_size(vec2(112., 25.));
+        let button = ui.add(toggle).on_hover_text("Toggle the source chart and the story. All event rows and filters stay in place.");
+        #[cfg(test)]
+        { app.table_toggle_at = Some(button.rect.center()); }
+        if button.clicked() {
+            app.table_only = !app.table_only;
+        }
         ui.label(super::caption("FROM"));
         let from = ui.add(egui::TextEdit::singleline(&mut app.span_from).desired_width(156.0).font(theme::mono(12.0)).hint_text("the start"));
         ui.label(super::caption("TO"));
@@ -371,13 +386,13 @@ fn tracks(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 
 fn chronicle(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     const LABEL: f32 = 300.0;
-    const GROUP_H: f32 = 30.0;
-    const KIND_H: f32 = 18.0;
+    let group_h = if app.sources_only { 42.0 } else { 30.0 };
+    let kind_h = if app.sources_only { 26.0 } else { 18.0 };
     /// The room one column of dots takes, at least.
     const PITCH: f32 = 7.0;
     if app.tracks.counts.len() < LANES.len() {
         // a table just opened: its rows are still being worked out
-        ui.allocate_space(vec2(ui.available_width(), GROUP_H * 5.0 + 60.0));
+        ui.allocate_space(vec2(ui.available_width(), group_h * 5.0 + 60.0));
         return;
     }
     let tr = &app.tracks;
@@ -402,6 +417,13 @@ fn chronicle(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = if app.sources_only { "Back to timeline" } else { "Sources only" };
+            let switch = ui.button(egui::RichText::new(label).color(theme::TRAIL).font(theme::strong(13.)));
+            #[cfg(test)]
+            { app.sources_toggle_at = Some(switch.rect.center()); }
+            if switch.clicked() {
+                app.sources_only = !app.sources_only;
+            }
             if groups.is_empty() {
                 return;
             }
@@ -423,12 +445,12 @@ fn chronicle(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let mut top = 0.0;
     for &lane in &groups {
         let sources = tr.kinds.iter().filter(|k| k.lane == lane).count();
-        lines.push(Line { label: LANES[lane], rows: tr.rows[lane].0, flagged: tr.rows[lane].1, counts: &tr.counts[lane], lane, kind: None, sources, last: false, top, height: GROUP_H });
-        top += GROUP_H;
+        lines.push(Line { label: LANES[lane], rows: tr.rows[lane].0, flagged: tr.rows[lane].1, counts: &tr.counts[lane], lane, kind: None, sources, last: false, top, height: group_h });
+        top += group_h;
         if app.lanes_open[lane] {
             for (k, kind) in tr.kinds.iter().enumerate().filter(|(_, kind)| kind.lane == lane) {
-                lines.push(Line { label: &kind.name, rows: kind.rows, flagged: kind.flagged, counts: &kind.counts, lane, kind: Some(k), sources: 0, last: false, top, height: KIND_H });
-                top += KIND_H;
+                lines.push(Line { label: &kind.name, rows: kind.rows, flagged: kind.flagged, counts: &kind.counts, lane, kind: Some(k), sources: 0, last: false, top, height: kind_h });
+                top += kind_h;
             }
             if let Some(l) = lines.last_mut() {
                 l.last = true;
@@ -444,7 +466,7 @@ fn chronicle(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     }
     let total = top;
     let any_open = groups.iter().any(|&l| app.lanes_open[l]);
-    let room = if any_open { total.min((ui.available_height() * 0.6).max(GROUP_H * 6.0)) } else { total };
+    let room = if app.sources_only { (ui.available_height() - 70.).max(80.).min(total) } else if any_open { total.min((ui.available_height() * 0.6).max(group_h * 6.0)) } else { total };
     let mut span = (0.0, 0.0);
     let mut hint = "drag: keep a span of time  \u{b7}  click: go to the row";
     let mut toggle: Option<usize> = None;
@@ -779,6 +801,60 @@ pub fn columns(full: f32, one_host: bool) -> Vec<(&'static str, &'static str, f3
     kept.iter().map(|c| (c.0, c.1, fixed(c.1, c.2).unwrap_or(share(c) / shares * left))).collect()
 }
 
+/// In the expanded layout the UTC column is the only frozen column.
+/// The same intervals drive clipped header buttons, cell drawing and context menus.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Columns {
+    pub offset: f32,
+    pub fit: bool,
+}
+
+type Field = (&'static str, &'static str, f32);
+
+fn wide_columns(full: f32, one_host: bool) -> Vec<Field> {
+    let widths = [196., 112., 165., 82., 128., 152., 143., (full-575.).clamp(398.,560.), 84.];
+    let span: f32 = widths.iter().sum::<f32>() - if one_host { widths[1] } else { 0. };
+    TABLE.iter().zip(widths).filter(|((_, id, _), _)| !(one_host && *id == "host"))
+        .map(|(&(name,id,_),w)| (name,id,w + if id=="command" { (full - span).max(0.) } else { 0. }))
+        .collect()
+}
+
+fn visible_column(rect: Rect, fixed: bool, freeze: f32, end: f32) -> Rect {
+    if fixed { return rect; }
+    Rect::from_min_max(pos2(rect.min.x.max(freeze), rect.min.y), pos2(rect.max.x.min(end),rect.max.y))
+}
+
+fn horizontal_bar(ui: &mut egui::Ui, track: Rect, offset: &mut f32, overflow: f32) {
+    if overflow <= 0. || track.width() < 12. { return; }
+    let id = egui::Id::unique("timeline_horizontal");
+    let bar = ui.interact(track, id, Sense::click_and_drag());
+    let grab = id.with("grab");
+    let len = (track.width().powi(2)/(track.width()+overflow)).max(32.).min(track.width()-1.);
+    let travel = track.width()-len;
+    if let Some(pos) = bar.interact_pointer_pos().filter(|_|bar.is_pointer_button_down_on()) {
+        let start = travel * *offset / overflow;
+        let x = pos.x - track.left();
+        let held = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(grab, || if (start..=start+len).contains(&x) {x-start} else {len/2.}));
+        *offset = ((x-held)/travel).clamp(0.,1.)*overflow;
+    } else {
+        ui.data_mut(|d| d.remove::<f32>(grab));
+    }
+    let p=ui.painter();
+    p.rect_filled(track.shrink2(vec2(0.,2.)),4.,theme::PANEL);
+    let at = track.left() + travel * *offset / overflow;
+    let thumb=Rect::from_center_size(pos2(at+len/2., track.center().y),vec2(len,7.));
+    p.rect_filled(thumb,4.,if bar.hovered() || bar.dragged(){theme::TRAIL}else{theme::TRACE});
+    bar.on_hover_text("Drag to inspect the other columns. Time stays pinned. You can also use Shift + wheel or a trackpad.");
+}
+
+fn header_action(ui: &mut egui::Ui, box_: Rect, id: &str, text: &str, help: &str, active:bool) -> bool {
+    let r = ui.interact(box_, egui::Id::unique(id), Sense::click());
+    let color = if r.hovered() { theme::WOOL } else if active { theme::TRAIL } else { theme::SNOW };
+    ui.painter().rect_filled(box_,4.,tint(color,0.12));
+    ui.painter().text(box_.center(), Align2::CENTER_CENTER, text, theme::strong(10.5),color);
+    r.on_hover_text(help).clicked()
+}
+
 /// The box a filter is typed in: a text the column must hold, or must not. Enter is Contains.
 fn text_in_column(ui: &mut egui::Ui, column: &str, id: egui::Id, actions: &mut Vec<Action>) {
     let mut text: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
@@ -849,22 +925,58 @@ fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     chips(app, ui, actions);
     let one_host = app.host.is_some();
     // the bar the rows are moved by stands at their right
-    let full = ui.available_width() - BAR;
-    let cols = columns(full, one_host);
+    let full = (ui.available_width() - BAR).max(1.);
     let (head, _) = ui.allocate_exact_size(vec2(full + BAR, 28.0), Sense::hover());
     ui.painter().rect_filled(head, egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, theme::PANEL);
+    let cfg=&mut app.table_columns;
+    let expanded=wide_columns(full,one_host);
+    let overflow=(expanded.iter().map(|c|c.2).sum::<f32>()-full).max(0.);
+    let button=|x,w| Rect::from_min_size(head.min+vec2(x,4.),vec2(w,20.));
+    if overflow>0.5 && full>TIME_W {
+        if header_action(ui, button(88.,39.),"time_fit", if cfg.fit {"Wide"}else{"Fit"},
+            "Switch between fitted columns and horizontal scrolling with UTC pinned.",cfg.fit){
+            cfg.fit=!cfg.fit; cfg.offset=0.;
+        }
+        let right=cfg.offset>=overflow-0.5;
+        if header_action(ui,button(131.,55.),"time_cmd", if right {"← Back"}else{"Cmd →"},
+                         "Jump to command lines or return to the first columns. UTC stays pinned.",right){
+            cfg.fit=false; cfg.offset=if right {0.}else{overflow};
+        }
+    }
+    let cols=if cfg.fit && full>=540. {columns(full,one_host)} else {expanded};
+    let freeze=head.left()+cols[0].2;
+    let edge=head.left()+full;
+    let extra=if cfg.fit && full>=540. {0.}else{overflow};
+    let bar_h=if extra>0.5 {BAR+2.}else{0.};
+    let (area,ground)=ui.allocate_exact_size(vec2(full+BAR,ui.available_height().max(ROW_H+bar_h)),Sense::hover());
+    let view=Rect::from_min_max(area.min,area.max-vec2(0.,bar_h));
+    if ground.contains_pointer() {
+        cfg.offset-=ui.input(|i| i.smooth_scroll_delta.x);
+    }
+    cfg.offset=cfg.offset.clamp(0.,extra);
+    if bar_h>0. {
+        horizontal_bar(ui,Rect::from_min_max(pos2(freeze,view.bottom()),pos2(edge,area.bottom())),&mut cfg.offset,extra);
+    }
+    let offset=cfg.offset;
     let mut x = head.left();
     let mut edges = Vec::with_capacity(cols.len());
     let draft = egui::Id::unique("filter_draft");
     for (name, column, w) in &cols {
         let w = *w;
-        let cell = Rect::from_min_size(pos2(x, head.top()), vec2(w - 8.0, head.height()));
+        let fixed=*column=="time";
+        let width=if fixed && overflow>0.5 {86.}else{w-8.};
+        let cell=visible_column(Rect::from_min_size(pos2(x,head.top()),vec2(width,head.height())),fixed,freeze,edge);
+        edges.push((x,w));
+        let start=x;
+        x+=w;
+        if fixed {x-=offset;}
+        if !cell.is_positive() {continue;}
         // the name of a column is a way to narrow by it
         let resp = ui.interact(cell, egui::Id::unique(("head", *column)), Sense::click());
         let narrowed = app.clauses.iter().any(|c| c.column.as_deref() == Some(*column));
-        let color = if narrowed { theme::TRAIL } else if resp.hovered() { theme::WOOL } else { theme::DIM };
+        let color = if narrowed { theme::TRAIL } else if resp.hovered() { theme::WOOL } else if *column=="command" || fixed {theme::SNOW} else { theme::DIM };
         let p = ui.painter().with_clip_rect(cell);
-        let g = p.text(pos2(x + 10.0, head.center().y), Align2::LEFT_CENTER, *name, theme::strong(10.5), color);
+        let g = p.text(pos2(start + 10.0, head.center().y), Align2::LEFT_CENTER, *name, theme::strong(10.5), color);
         if narrowed {
             fx::diamond(&p, pos2(g.right() + 8.0, head.center().y), 3.0, theme::TRAIL);
         }
@@ -873,13 +985,14 @@ fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         }
         let resp = resp.on_hover_text("Click to narrow the rows by this column");
         egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| text_in_column(ui, column, draft.with(*column), actions));
-        edges.push((x, w));
-        x += w;
     }
     ui.painter().line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0, theme::LINE));
 
     // the rows: only the ones in sight are drawn, each at a whole row from the first
-    let (view, ground) = ui.allocate_exact_size(vec2(full + BAR, ui.available_height().max(ROW_H)), Sense::hover());
+    if freeze<edge {
+        ui.painter().line_segment([pos2(freeze,head.top()),pos2(freeze,view.bottom())],Stroke::new(1.,tint(theme::SNOW,0.44)));
+        if offset>0. {fx::horizontal_gradient(ui.painter(), Rect::from_min_max(pos2(freeze,head.top()),pos2((freeze+9.).min(edge),view.bottom())),tint(theme::INK_DEEP,0.72),egui::Color32::TRANSPARENT);}
+    }
     #[cfg(test)]
     {
         app.table_top = view.top();
@@ -953,6 +1066,8 @@ fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let on = selected == Some(row_ix) || app.picked.contains(&row_ix);
         let hunt = theme::hunt_color(&r.hunt);
         let found = theme::origin_color(&r.state);
+        let severity=app.lab.strongest(row_ix).map(|rule|rule.level);
+        let signal=severity.map(super::lab::level_color);
         if on {
             let focused = selected == Some(row_ix);
             p.rect_filled(rect, 0.0, if focused { theme::TRAIL_DEEP } else { tint(theme::TRAIL, 0.09) });
@@ -973,6 +1088,9 @@ fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let same_day = i > scroll.first && rows[shown[i - 1]].ts.get(..10) == Some(day);
         for (k, ((_, column, _), (x, w))) in cols.iter().zip(edges.iter()).enumerate() {
             let cell = Rect::from_min_size(pos2(*x, rect.top()), vec2(w - 8.0, ROW_H));
+            let clip=visible_column(cell,k==0,freeze,edge);
+            if !clip.is_positive() {continue;}
+            let p=&p.with_clip_rect(clip);
             let left = x + 10.0;
             let room = cell.right() - left;
             let said = |text: &str, color: egui::Color32, from: f32| cell_text(p, pos2(from, mid), cell.right() - from, text, color);
@@ -998,16 +1116,36 @@ fn table(app: &mut App, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                     said(&r.column("user"), theme::DIM, left);
                 }
                 "process" => {
-                    said(r.name(), hunt.unwrap_or(theme::WOOL), left);
+                    said(r.name(), signal.or(hunt).unwrap_or(theme::WOOL), left);
                 }
                 "parent" => {
                     said(data_name(&r.parent), theme::DIM, left);
                 }
                 "command" => {
-                    said(&short(&r.cmd, 400).replace(['\n', '\r'], " "), theme::mix(theme::WOOL, theme::DIM, 0.25), left);
+                    if !r.cmd.is_empty() && !r.cmd.eq_ignore_ascii_case("N/A") && r.cmd.as_ref()!="-" {
+                        let process=crate::hunt::tree::is_process_start(&r.artifact) || r.artifact.as_ref()=="linux:journal:process";
+                        let ink=signal.or(hunt).unwrap_or(if process {theme::SNOW} else {theme::DIM});
+                        let line=short(&r.cmd,400).replace(['\n','\r','\t']," ");
+                        if process || signal.is_some() {
+                            p.rect_filled(cell.shrink2(vec2(0.,2.)),3.,tint(ink,if on {0.20}else{0.09}));
+                            p.rect_filled(Rect::from_min_size(cell.min+vec2(0.,4.),vec2(2.,ROW_H-8.)),1.,ink);
+                        }
+                        said(&line,if on {theme::WOOL}else{ink},left);
+                        if resp.hovered() && ui.input(|i|i.pointer.hover_pos().is_some_and(|q|clip.contains(q))) && r.cmd.chars().take(401).count() as f32 * 7.4 > room {
+                            resp.clone().on_hover_ui(|ui|{
+                                ui.set_max_width(520.);
+                                ui.label(egui::RichText::new(short(&r.cmd,4096)).font(theme::mono(12.)));
+                            });
+                        }
+                    }
                 }
                 _ => {
-                    if let (Some(c), true) = (hunt, k == cols.len() - 1) {
+                    if let Some(level)=severity {
+                        let c=super::lab::level_color(level);
+                        let plate=Rect::from_min_size(pos2(left,mid-9.),vec2(room.min(67.),18.));
+                        p.rect_filled(plate,4.,tint(c,0.17));
+                        p.text(plate.center(),Align2::CENTER_CENTER,level.word().to_uppercase(),theme::strong(10.5),c);
+                    } else if let (Some(c), true) = (hunt, k == cols.len() - 1) {
                         // the score, in a plate of the colour of what the hunt said
                         let text = r.score.map(|s| s.to_string()).unwrap_or_else(|| "!".to_string());
                         let g = p.layout_no_wrap(text, theme::mono(11.0), c);
@@ -1276,6 +1414,34 @@ mod tests {
         s.by(0.0, 100, height);
         assert_eq!(s.rows(100, height).end, 100);
         assert!(s.first < 100);
+    }
+
+    #[test]
+    fn horizontal_layout_clips_headers_cells_and_keeps_all_fields() {
+        for full in [360.,560.,920.,1018.,1380.,2100.] {
+            for single in [false,true] {
+                let cols=wide_columns(full,single);
+                let width=cols.iter().map(|c|c.2).sum::<f32>();
+                let frozen=cols[0].2;
+                assert_eq!(cols.len(),if single {8}else{9});
+                assert!(frozen>=TIME_W && width>=full);
+                for dx in [0.,(width-full)/2.,width-full] {
+                    let mut x=0.;
+                    let mut visible=0.;
+                    for (n,(_,_,w)) in cols.iter().enumerate(){
+                        let clipped=visible_column(Rect::from_min_size(pos2(x,0.),vec2(*w,26.)),n==0,frozen,full);
+                        if clipped.is_positive(){
+                            if n==0 {assert_eq!(clipped.left(),0.);assert_eq!(clipped.width(),frozen);}
+                            else {assert!(clipped.left()>=frozen && clipped.right()<=full);}
+                            visible+=clipped.width();
+                        }
+                        x+=*w;
+                        if n==0{x-=dx;}
+                    }
+                    assert!((visible-full).abs()<0.1);
+                }
+            }
+        }
     }
 
     #[test]

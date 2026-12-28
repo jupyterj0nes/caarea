@@ -56,31 +56,19 @@ pub fn open_source(path: &Path) -> Result<Box<dyn BlockSource>, String> {
         let (reader, size) = crate::ingest::live::open_live_volume(&label)?;
         return Ok(Box::new(DirectSource::new(reader, size, label)));
     }
-    // a device has no length to sniff; anything else opens by what it holds
-    let kind = if lower.starts_with(r"\\.\") || lower.starts_with("/dev/") {
-        crate::ingest::image::ImageKind::Raw
-    } else {
-        crate::ingest::image::image_kind(path)
-    };
-    if kind == crate::ingest::image::ImageKind::Ewf {
-        let reader = ewf::EwfReader::open(path).map_err(|e| fail(e.to_string()))?;
-        let size = reader.total_size();
+    // Non-image inputs (e.g. pagefiles) are carved byte for byte.
+    if lower.starts_with(r"\\.\") || lower.starts_with("/dev/") || !crate::ingest::image::is_supported_image(path) {
+        return blockcarve::source::open_file(path);
+    }
+    let image = evidencefs::source::open_image(path).map_err(|e| fail(e.to_string()))?;
+    if image.kind == evidencefs::ImageKind::Ewf {
         let reopen_path = path.to_path_buf();
-        let src = GuardedSource::new(reader, size, label.clone(), EWF_READ_TIMEOUT, move || {
-            ewf::EwfReader::open(&reopen_path).map_err(|e| e.to_string())
+        let src = GuardedSource::new(image.reader, image.size, label, EWF_READ_TIMEOUT, move || {
+            evidencefs::source::open_image(&reopen_path).map(|i| i.reader).map_err(|e| e.to_string())
         });
         return Ok(Box::new(src));
     }
-    if kind == crate::ingest::image::ImageKind::Vmdk {
-        let reader = crate::ingest::vmdk::VmdkReader::open(&label).map_err(fail)?;
-        let size = reader.total_size();
-        return Ok(Box::new(DirectSource::new(reader, size, label)));
-    }
-    if kind == crate::ingest::image::ImageKind::Vhd {
-        let (reader, size) = crate::ingest::vhd::open_virtual_disk(&label).map_err(fail)?;
-        return Ok(Box::new(DirectSource::new(reader, size, label)));
-    }
-    blockcarve::source::open_file(path)
+    Ok(Box::new(DirectSource::new(image.reader, image.size, label)))
 }
 
 #[derive(Debug, Default, Clone)]
@@ -274,6 +262,18 @@ pub fn carve_source(
     let mut time_aligned = Duration::ZERO;
     let pass_started = std::time::Instant::now();
 
+    // One representative byte offset per type and disk region. The scanner can
+    // recover millions of rows; limit telemetry independently of the row count.
+    let bytes = src.size();
+    let regions = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    let recovered = |kind: &'static str, offset: u64| {
+        if crate::progress::on() && offset < bytes {
+            let bin = (u128::from(offset) * 1024 / u128::from(bytes)) as u16;
+            if regions.borrow_mut().insert((kind, bin)) {
+                crate::progress::emit("carve_hit", serde_json::json!({"source":source_name,"kind":kind,"offset":offset}));
+            }
+        }
+    };
     let mut on_hit_inner = |src: &mut dyn BlockSource, offset: u64, window: &[u8], which: usize| -> HitAction {
         match which {
             0 => {
@@ -304,6 +304,7 @@ pub fn carve_source(
                 let dir = out_dir.join(format!("hive_{:012x}", offset));
                 if hive::write_carved(&dir, &header, &raw).is_ok() {
                     stats.hives += 1;
+                    recovered("hive", offset);
                     let mut prov = tag(offset);
                     prov.detail = format!("{} {}{}", prov.detail, header.file_name(), if raw.complete { "" } else { " truncated" });
                     dirs.push((dir, prov));
@@ -344,6 +345,9 @@ pub fn carve_source(
                     let rows = ntfs::file_record_events(&window[..size], computer, &source_name);
                     if !rows.is_empty() {
                         stats.file_records += 1;
+                        if !allocated && !in_container {
+                            recovered("freed_mft", offset);
+                        }
                         let prov = tag(offset);
                         events.extend(rows.into_iter().map(|mut e| {
                             e.artifact = prov.apply(&e.artifact);
@@ -407,6 +411,7 @@ pub fn carve_source(
                 match parsed {
                     Some(pf) if !pf.last_runs.is_empty() && !pf.executable.is_empty() => {
                         stats.prefetch += 1;
+                        recovered("prefetch", offset);
                         let prov = tag(offset);
                         let name = format!("{}-carved.pf", pf.executable);
                         events.extend(prefetch::events_for(&pf, &name, computer).into_iter().map(|mut e| {
@@ -492,6 +497,7 @@ pub fn carve_source(
                 if let Some((id, ft, size)) = evtx::orphan_record(b) {
                     if let Some(ts) = filetime_to_iso(ft) {
                         orphan_count += 1;
+                        recovered("orphan_evtx", base + pos as u64);
                         block_events.push(Event {
                             source_file: source_name.clone(),
                             timestamp: ts,

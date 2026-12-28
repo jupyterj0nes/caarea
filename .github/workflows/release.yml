@@ -36,6 +36,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Fetch the shared evidencefs reader
+        shell: bash
+        env:
+          EVIDENCEFS_REF: ${{ vars.EVIDENCEFS_REF || '728441e434341e4354d5f8ecebdbf1136c99c972' }}
+        run: |
+          git init -q ../evidencefs
+          git -C ../evidencefs fetch --depth 1 https://github.com/jupyterj0nes/evidencefs.git "$EVIDENCEFS_REF"
+          git -C ../evidencefs checkout --detach FETCH_HEAD
+
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
         with:

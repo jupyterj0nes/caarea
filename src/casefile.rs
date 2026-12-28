@@ -995,6 +995,10 @@ mod tests {
         assert_eq!(keeper.snapshot().get("window"), Some(&json!({"view": "timeline"})), "read once, when opened");
         // somebody holds the file: asking for a change still returns at once, and the
         // snapshot has it
+        // Reserve the writer's turn while the other program commits both
+        // changes. Unlocking the file alone lets the worker win the race:
+        // a later external change need not be in its last written snapshot.
+        let writer_turn = keeper.kept.in_file.lock().unwrap();
         let held = std::fs::File::open(&file).unwrap();
         held.lock().unwrap();
         let began = Instant::now();
@@ -1018,6 +1022,7 @@ mod tests {
             m.insert("theirs".to_string(), json!("kept"));
         })
         .unwrap();
+        drop(writer_turn);
         keeper.flush();
         assert!(keeper.settled() && keeper.problems().is_empty());
         let v = on_disk(&file);

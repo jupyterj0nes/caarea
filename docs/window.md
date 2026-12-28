@@ -264,7 +264,8 @@ Click a timeline row or an event marker. **Ctrl / Cmd + click** adds or removes 
 | Timeline selection button or right-click menu | Selected events, including rows from several CSVs |
 | Inspector | The focused event or the current selection |
 | Processes | The focused start, the tree drawn on screen, all descendants with their root, or the selected sessions |
-| Hunt | All findings, one rule’s matches, or a single match. Right-click a result to send it directly |
+| Hunting | A rule’s matches, a review group, or a single match. Right-click a group or row to send it directly |
+| Statistical hunting | The in-case events for the chosen comparison. Right-click another pattern to send that group |
 
 Only the timelines behind the selection are offered for addition to the destination case. Multiple hits on one event count once. The transfer includes the entire selection, including selections larger than 2,000 rows. The window asks for a destination on the first visit unless a case is already linked. A window opened from AgentC00pr sends its original sources back to the same case. If that case is already open and a new CSV is missing, add it from the AgentC00pr window first.
 

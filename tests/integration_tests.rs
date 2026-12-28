@@ -5,6 +5,66 @@ use caarea::utils::{escape_csv, filter_by_toi, filetime_to_iso, resolve_sid};
 use std::path::Path;
 
 #[test]
+fn carved_records_obey_the_module_and_file_host_of_the_run() {
+    let d = std::env::temp_dir().join(format!("caarea_pacct_blob_{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let blob = d.join("memory.bin");
+    // A single Linux acct_v3 entry in an otherwise empty memory capture.
+    let mut bytes = vec![0u8; 65536];
+    let r = &mut bytes[2048..2112];
+    r[1] = 3;
+    r[16..20].copy_from_slice(&244u32.to_le_bytes());
+    r[24..28].copy_from_slice(&1_790_000_000u32.to_le_bytes());
+    r[48..54].copy_from_slice(b"whoami");
+    std::fs::write(&blob, &bytes).unwrap();
+    for module in ["evtx", "registry", "windows", "linux", "all"] {
+        let out = d.join(format!("{module}.csv"));
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_caarea"));
+        cmd.arg("-f").arg(&blob).args(["--carve", "--progress-json", "-m", module, "-o"]).arg(&out);
+        if module != "all" {
+            cmd.args(["--hostname", "LNX01"]);
+        }
+        let run = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{err}");
+        let csv = std::fs::read_to_string(out).unwrap();
+        let rows = usize::from(matches!(module, "linux" | "all"));
+        assert_eq!(csv.lines().count(), rows + 1, "{module}: {csv}");
+        let progress: Vec<serde_json::Value> = String::from_utf8(run.stdout).unwrap().lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(progress.iter().find(|p| p["event"] == "reading_done").unwrap()["rows"], rows);
+        assert_eq!(err.contains("W-HOST-01"), module == "all");
+        if rows > 0 {
+            let host = if module == "all" { "Unknown" } else { "LNX01" };
+            assert!(csv.contains(&format!("\"{host}\",\"linux:process:pacct:carved [memory.bin @0x800]\"")), "{csv}");
+        }
+    }
+    assert_eq!(std::fs::read(blob).unwrap(), bytes);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn two_same_named_blobs_keep_both_histories_and_the_analysts_hostname() {
+    let d = std::env::temp_dir().join(format!("caarea_history_blob_{}", std::process::id()));
+    let out = d.join("history.csv");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_caarea"));
+    for which in ["one", "two"] {
+        std::fs::create_dir_all(d.join(which)).unwrap();
+        let blob = d.join(which).join("memory.bin");
+        let mut bytes = vec![0u8; 65536];
+        bytes.extend(format!("#1710766400\necho {which}\n\0").as_bytes());
+        std::fs::write(&blob, bytes).unwrap();
+        cmd.arg("-f").arg(blob);
+    }
+    let run = cmd.args(["--hostname", "LNX02", "--carve", "-m", "linux", "-o"]).arg(&out).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let csv = std::fs::read_to_string(out).unwrap();
+    assert_eq!(csv.lines().count(), 3, "{csv}");
+    assert!(csv.contains("echo one") && csv.contains("echo two"), "{csv}");
+    assert_eq!(csv.matches("\"LNX02\",\"linux:shell:bash_history:carved").count(), 2, "{csv}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
 fn test_default_hive_parsing_if_available() {
     let default_hive = Path::new(r"C:\Users\Default\NTUSER.DAT");
     if default_hive.exists() {
@@ -290,12 +350,19 @@ fn an_option_that_cannot_be_honoured_ends_with_its_number_and_exit_code_2() {
         (with(&["--tz", "Mars/Olympus"]), "E-ARG-05", "--tz"),
         // a value out of what the option takes
         (with(&["--threads", "0"]), "E-ARG-06", "--threads"),
+        #[cfg(feature = "ui")]
         (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--ui-shot-scale", "0"]), "E-ARG-06", "--ui-shot-scale"),
+        #[cfg(feature = "ui")]
         (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--ui-shot-scale", "NaN"]), "E-ARG-06", "--ui-shot-scale"),
+        #[cfg(feature = "ui")]
         (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--ui-shot-after=-1"]), "E-ARG-06", "--ui-shot-after"),
+        #[cfg(feature = "ui")]
         (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--ui-shot-size", "big"]), "E-ARG-06", "--ui-shot-size"),
+        #[cfg(feature = "ui")]
         (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--ui-event", ",,,,,"]), "E-ARG-06", "--ui-event"),
+        #[cfg(feature = "ui")]
         (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--ui-events-file", missing]), "E-ARG-06", "--ui-events-file"),
+        #[cfg(feature = "ui")]
         (own(&["--ui", "--ui-renderer", "picture", "--ui-shot", missing, "--ui-filter", "nonsense"]), "E-ARG-06", "--ui-filter"),
         (own(&["--state", there, "--state-add", "caarea:n"]), "E-ARG-06", "--state-add"),
         // the evidence and the place of the output
@@ -305,6 +372,9 @@ fn an_option_that_cannot_be_honoured_ends_with_its_number_and_exit_code_2() {
         (own(&["-d", no_dir, "-o", out]), "E-ARG-07", "none"),
         (own(&["-f", missing, "-o", out]), "E-ARG-07", "none"),
         (own(&["-d", ev, "-o", missing]), "E-ARG-07", "none"),
+        (with(&["--process-tree-output", missing]), "E-ARG-07", "none"),
+        (with(&["--hunt", "--hunt-output", missing]), "E-ARG-07", "none"),
+        (with(&["--hunt", "--hunt-output", ev, "--overwrite"]), "E-ARG-07", "--hunt-output"),
         (with(&["--process-tree-output", out]), "E-ARG-07", "--process-tree-output"),
         (with(&["--hunt", "--hunt-output", out]), "E-ARG-07", "--hunt-output"),
         (with(&["--hunt", "--hunt-output", there, "--process-tree-output", there, "--overwrite"]), "E-ARG-07", "--hunt-output"),
@@ -353,9 +423,20 @@ fn an_option_that_cannot_be_honoured_ends_with_its_number_and_exit_code_2() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[cfg(not(feature = "ui"))]
+#[test]
+fn a_build_without_the_window_explains_which_commands_need_it() {
+    for (args, reason) in [(vec!["--ui"], "without the window"), (vec!["--to-agentc00pr", "case", "--ui-timeline", "WS01.csv"], "no window")] {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_caarea")).args(&args).output().unwrap();
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(o.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&o.stderr).contains(reason), "{args:?}");
+    }
+}
+
 /// `--to-agentc00pr`: what the window's "agentc00pr" does, from the command line. A script in
 /// the place of agentc00pr writes down what it is asked.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "ui"))]
 #[test]
 fn a_timeline_is_taken_to_agentc00pr_from_the_command_line() {
     use std::os::unix::fs::PermissionsExt;

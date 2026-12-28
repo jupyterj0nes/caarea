@@ -306,13 +306,34 @@ pub fn windows_family() -> String {
     out
 }
 
+/// Editable starting policy for systemd hosts. Restrictive child lists are
+/// deployment-specific, so the complete Linux policy is opt-in.
+pub fn linux_family() -> String {
+    "# Expected creators on a systemd host
+systemd-journald < systemd
+systemd-udevd < systemd
+systemd-logind < systemd
+systemd-resolved < systemd
+systemd-timesyncd < systemd
+systemd-networkd < systemd
+agetty < systemd
+sshd-session < sshd
+sshd-auth < sshd-session
+# Strict cron policy. Add local shells, PAM hooks and mailers before enabling.
+cron, crond > sh, bash, dash, sendmail, postdrop, run-parts
+# Direct shells warrant investigation. Check server hooks and local exceptions.
+nginx, apache2, httpd ! sh, bash, dash, zsh, ksh
+systemd-journald, systemd-logind ! sh, bash, dash, zsh, ksh
+".to_owned()
+}
+
 /// What a rule has to say of a row it fired on beyond its title: the fact of its table the
 /// row breaks.
 pub fn reason(rule: &Rule, r: &Row) -> Option<String> {
     if !crate::hunt::tree::is_process_start(&r.artifact) {
         return None;
     }
-    let (child, parent) = (r.name().to_ascii_lowercase(), file_name(&r.parent).to_ascii_lowercase());
+    let (child, parent) = (r.name().to_ascii_lowercase(), crate::hunt::tree::parent_name(&r.parent).to_ascii_lowercase());
     rule.conds.iter().filter(|c| c.field == Field::Family).find_map(|c| Table::of(&c.text).broken(&child, &parent))
 }
 
@@ -466,7 +487,7 @@ pub fn starters() -> Vec<Rule> {
         rule("LOLBIN-PROXY", "A Windows program used to run something else", "T1218", Level::Medium, "mshta, regsvr32, rundll32 and their like are signed by Microsoft and will load a script or a library from anywhere they are pointed at.", vec![c(Field::Process, Op::Is, "mshta.exe, regsvr32.exe, rundll32.exe, installutil.exe, msbuild.exe, certutil.exe, wmic.exe"), c(Field::Command, Op::Contains, "http://, https://, scrobj.dll, javascript:, vbscript:, -decode, -urlcache, /i:http, process call create")]),
         rule("SCRATCH-FOLDER", "A program run from a folder anyone can write to", "T1036", Level::Low, "Temp, Public, ProgramData and Downloads are where things land before they are run. Installers unpack there too, so this one is a lead and not a finding: narrow it with the creator or the account.", vec![c(Field::Path, Op::Contains, "\\temp\\, \\users\\public\\, \\programdata\\, \\downloads\\, \\perflogs\\, \\windows\\tasks\\"), c(Field::Artifact, Op::Contains, "4688, sysmon:1")]),
         rule("LOG-TAMPERING", "The logs are cleared or the audit policy changed", "T1070.001", Level::High, "Clearing a log or turning auditing off is done to hide what came before it. Administrators do it rarely, and seldom from a script.", vec![c(Field::Process, Op::Is, "wevtutil.exe, auditpol.exe"), c(Field::Command, Op::Matches, r"\s(cl|clear-log|/set|/clear|/remove)\b")]),
-        rule("SHADOW-COPIES-DELETED", "Shadow copies or the recovery options removed", "T1490", Level::High, "What ransomware does just before it encrypts, so that nothing can be rolled back.", vec![c(Field::Command, Op::Contains, "delete shadows, shadowcopy delete, wbadmin delete, recoveryenabled no, resize shadowstorage")]),
+        rule("SHADOW-COPIES-DELETED", "Attempt to remove recovery options", "T1490", Level::High, "Check the process and command for attempts to inhibit recovery. A process start alone cannot confirm deletion.", vec![c(Field::Command, Op::Contains, "delete shadows, shadowcopy delete, wbadmin delete, recoveryenabled no, resize shadowstorage")]),
         rule("CREDENTIAL-ACCESS", "A command that goes after stored credentials", "T1003", Level::High, "LSASS memory, the SAM and NTDS.dit hold the passwords of the machine or the domain. Few legitimate commands name them.", vec![c(Field::Command, Op::Contains, "sekurlsa, lsass, comsvcs.dll, ntds.dit, ntdsutil, save hklm\\sam, save hklm\\security, save hklm\\system, procdump")]),
         rule("DISCOVERY-FROM-A-SHELL", "Who am I, where am I: asked from a shell", "T1033", Level::Low, "The first minutes of a hands-on intrusion look like this. One alone means nothing; several in a row from one session is somebody looking around. Open the logon session of a hit to see them together.", vec![c(Field::Process, Op::Is, "whoami.exe, net.exe, net1.exe, nltest.exe, ipconfig.exe, systeminfo.exe, quser.exe, tasklist.exe, hostname.exe, arp.exe, nslookup.exe"), c(Field::Creator, Op::Is, "cmd.exe, powershell.exe, pwsh.exe")]),
         rule("SERVICE-RUNS-A-SCRIPT", "A new service whose program is a shell or a script", "T1543.003", Level::Medium, "A service is a way to run as SYSTEM and to stay. Real services are programs; one that is a command line is how PsExec-like tools and many implants install themselves.", vec![c(Field::Artifact, Op::Contains, "7045, 4697"), c(Field::Command, Op::Contains, "cmd.exe, cmd /c, powershell, %comspec%, \\temp\\, .bat, .ps1, \\users\\public\\, \\admin$\\")]),
@@ -486,8 +507,14 @@ pub fn starters() -> Vec<Rule> {
         rule("SCRIPT-HOST-STARTS-A-SHELL", "A script host or mshta starts a shell", "T1059.005", Level::Medium, "A .js, .vbs or .hta that starts PowerShell or cmd is the second step of most script droppers: the script is the lure, the shell does the work. Logon scripts do it as well, from known shares.", vec![c(Field::Creator, Op::Is, "wscript.exe, cscript.exe, mshta.exe"), c(Field::Process, Op::Is, "cmd.exe, powershell.exe, pwsh.exe, rundll32.exe, regsvr32.exe, certutil.exe, bitsadmin.exe")]),
         rule("LINUX-SERVER-SHELL", "A Linux web or database server starts a shell", "T1505.003", Level::High, "apache2, nginx, php-fpm or a database starting sh, bash, nc, curl or an interpreter: a web shell, or a command injected into the application. CGI sites and health checks do it by design; the command says which.", vec![c(Field::Creator, Op::Is, "apache2, httpd, nginx, php-fpm, mysqld, mariadbd, postgres, tomcat, java"), c(Field::Process, Op::Is, "sh, bash, dash, zsh, ksh, nc, ncat, netcat, socat, python, python2, python3, perl, ruby, curl, wget, telnet, busybox")]),
         rule("CRON-RUNS-FROM-SCRATCH", "cron runs a program from a scratch folder", "T1053.003", Level::High, "A job that runs something out of /tmp, /dev/shm or /var/tmp: persistence for a file that was dropped, not installed.", vec![c(Field::Creator, Op::Is, "cron, crond, anacron, atd"), c(Field::Path, Op::StartsWith, "/tmp/, /dev/shm/, /var/tmp/, /run/user/")]),
-        rule("WINDOWS-FAMILY-TREE", "Everything Windows knows about who starts what, in one rule", "T1036.005", Level::High, "Windows starts its own processes in a fixed order: smss starts csrss, wininit and winlogon, wininit starts services and lsass, services starts every svchost. A process of those names with another creator is a program wearing the name, or code injected into the creator. The same table says what the processes that hold the secrets of the system may start (lsass: the crash reporter and nothing else) and which programs have no reason to start a shell. It is the table the engine's own genealogy uses, from the SANS Hunt Evil poster and Elastic's unusual parent-child rule: every line is a fact you can read, change or add to. A hit says which line it broke.", vec![c(Field::Family, Op::Is, &windows_family())]),
+        rule("WINDOWS-FAMILY-TREE", "Windows startup and process relationships", "T1036.005", Level::High, "Review unexpected creators, restricted children and sensitive pairs. Check the image, session, configured shell and local service policy. A match alone cannot establish compromise.", vec![c(Field::Family, Op::Is, &windows_family())]),
         rule("LINUX-SCRATCH-FOLDER", "A program run from /tmp or /dev/shm", "T1036", Level::Medium, "Memory-backed and temporary folders are writable by everyone and are emptied on a reboot: a good place to run something that should leave no trace.", vec![c(Field::Path, Op::StartsWith, "/tmp/, /dev/shm/, /var/tmp/, /run/user/")]),
+        Rule {
+            on: false,
+            ..rule("LINUX-FAMILY-TREE", "Linux startup and process relationships (systemd)", "", Level::Medium,
+                "For systemd hosts with audit or accounting records. Review the cron allowlist, service units and shell exceptions before enabling.",
+                vec![c(Field::Family, Op::Is, &linux_family()), c(Field::Artifact, Op::StartsWith, "linux:")])
+        },
     ]
 }
 
@@ -588,7 +615,7 @@ fn passes(rule: &Ready, t: &Timeline, i: usize, r: &Row) -> bool {
         Field::Artifact => one(c, &r.artifact),
         Field::Host => one(c, &r.host),
         // (most rows name no creator, and are let go before a letter is copied)
-        Field::Family => !r.parent.is_empty() && crate::hunt::tree::is_process_start(&r.artifact) && c.table.as_ref().is_some_and(|t| t.broken(&r.name().to_ascii_lowercase(), &file_name(&r.parent).to_ascii_lowercase()).is_some()),
+        Field::Family => !r.parent.is_empty() && crate::hunt::tree::is_process_start(&r.artifact) && c.table.as_ref().is_some_and(|t| t.broken(&r.name().to_ascii_lowercase(), &crate::hunt::tree::parent_name(&r.parent).to_ascii_lowercase()).is_some()),
         Field::Ancestor => {
             // the creator the row names, then the processes above it where the tree has them
             let named = file_name(&r.parent);
@@ -610,6 +637,10 @@ fn passes(rule: &Ready, t: &Timeline, i: usize, r: &Row) -> bool {
 /// given): each hit a row and the place of its rule in `rules`, in row order. Every core
 /// takes its share of the rows.
 pub fn fire(rules: &[Rule], t: &Timeline, host: Option<usize>) -> Vec<Hit> {
+    fire_where(rules,t,host,|_|true)
+}
+
+pub(super) fn fire_where(rules:&[Rule],t:&Timeline,host:Option<usize>,include:impl Fn(f64)->bool+Sync)->Vec<Hit>{
     let made: Vec<(usize, Ready)> = rules.iter().enumerate().filter(|(_, r)| r.on).filter_map(|(i, r)| ready(r).map(|m| (i, m))).collect();
     if made.is_empty() {
         return Vec::new();
@@ -618,7 +649,7 @@ pub fn fire(rules: &[Rule], t: &Timeline, host: Option<usize>) -> Vec<Hit> {
         .rows
         .par_iter()
         .enumerate()
-        .filter(|(_, r)| host.is_none_or(|h| r.host_ix as usize == h))
+        .filter(|(_, r)| host.is_none_or(|h| r.host_ix as usize == h) && include(r.secs))
         .flat_map_iter(|(i, r)| made.iter().filter(move |(_, m)| passes(m, t, i, r)).map(move |(rule, _)| Hit { row: i, rule: *rule }))
         .collect();
     hits.sort_unstable();
@@ -670,6 +701,31 @@ mod tests {
         off[0].on = false;
         assert_eq!(fire(&off, &t, None).len(), 2);
         assert!(fire(&rules, &t, Some(7)).is_empty());
+    }
+
+    #[test]
+    fn linux_policy_is_opt_in_and_needs_named_creators_on_linux_starts() {
+        let mut rule = starters().into_iter().find(|r| r.id == "LINUX-FAMILY-TREE").unwrap();
+        let start = "linux:audit:execve";
+        let t = table(vec![
+            row("/lib/systemd/systemd-journald", "/sbin/systemd", "", start),
+            row("systemd-journald", "PID: 1", "", start),
+            row("systemd-journald", "N/A", "", start),
+            row("systemd-journald", "1", "", start),
+            row("/bin/bash", "/usr/sbin/nginx (PID: 22)", "", start),
+            row("bash", "httpd", "", "evtx:sysmon:1"),
+            row("bash", "httpd", "", "linux:journal"),
+            row("sh", "cron", "", start),
+            row("unexpected", "crond", "", start),
+            row("systemd-journald", "other", "", "linux:process:pacct"),
+        ]);
+        assert!(!rule.on);
+        assert!(fire(std::slice::from_ref(&rule), &t, None).is_empty());
+        rule.on = true;
+        let hits = fire(std::slice::from_ref(&rule), &t, None);
+        assert_eq!(hits.iter().map(|h| h.row).collect::<Vec<_>>(), [4, 8, 9]);
+        assert!(reason(&rule, &t.rows[1]).is_none());
+        assert!(reason(&rule, &t.rows[4]).unwrap().contains("nginx"));
     }
 
     #[test]

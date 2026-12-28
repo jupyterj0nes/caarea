@@ -358,6 +358,17 @@ pub fn cache_path(timeline: &Path) -> Option<PathBuf> {
     case_of(timeline).map(|(dir, slot)| casefile::cache_file(&dir, TOOL, &slot))
 }
 
+/// Files that must stay distinct from any explicit output. Reserve both names of a
+/// dotted timeline, since a write can move its state from one to the other.
+pub(crate) fn reserved_files(timeline: &Path) -> Vec<PathBuf> {
+    if let Some((dir, slot)) = case_of(timeline) {
+        return vec![dir.join(casefile::CASE_MARK), dir.join(CASE_FILE), casefile::cache_file(&dir, TOOL, &slot)];
+    }
+    let mut files = vec![own_path(timeline)];
+    files.extend(doubled_path(timeline));
+    files
+}
+
 /// The tables kept in the cache of a case for a timeline. A cache that is not there, or
 /// does not read, holds none: it is made again by the next run.
 fn cached_tables(timeline: &Path) -> Map<String, Value> {

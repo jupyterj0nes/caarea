@@ -153,8 +153,7 @@ pub fn dedup_events(events: &mut Vec<Event>) -> usize {
             .then_with(|| a.processname.cmp(&b.processname))
             .then_with(|| a.commandline.cmp(&b.commandline))
             .then_with(|| a.parentprocessname.cmp(&b.parentprocessname))
-            .then_with(|| prov_a.origin.rank().cmp(&prov_b.origin.rank()))
-            .then_with(|| prov_a.detail.cmp(&prov_b.detail))
+            .then_with(|| prov_a.precedence().cmp(&prov_b.precedence()))
     });
     events.dedup_by(|later, first| {
         later.timestamp == first.timestamp
@@ -220,8 +219,14 @@ fn resolve_time_window(
         if !toi_window_hours.is_finite() || toi_window_hours < 0.0 {
             return Err(format!("[{}] --toi-window must be a number of hours from 0 on (6, 0.5)", E_ARG_WINDOW));
         }
-        let half = chrono::Duration::seconds((toi_window_hours * 3600.0) as i64);
-        return Ok((Some(utils::iso_utc(&(center_dt - half))), Some(utils::iso_utc(&(center_dt + half)))));
+        // The CSV has microsecond precision and sorts by four-digit UTC year.
+        use chrono::Datelike;
+        let half = chrono::Duration::microseconds((toi_window_hours * 3_600_000_000.0).round() as i64);
+        let bound = |dt: Option<chrono::DateTime<chrono::Utc>>| {
+            dt.filter(|d| (0..=9999).contains(&d.year())).map(|d| utils::iso_utc(&d))
+                .ok_or_else(|| format!("[{E_ARG_WINDOW}] --toi-window extends beyond the supported UTC years 0000 to 9999"))
+        };
+        return Ok((Some(bound(center_dt.checked_sub_signed(half))?), Some(bound(center_dt.checked_add_signed(half))?)));
     }
     Ok((start_time.map(|s| s.to_string()), end_time.map(|s| s.to_string())))
 }
@@ -298,6 +303,14 @@ fn route_file(path: &Path, header: &[u8], modules: &str) -> FileRoute {
     }
 }
 
+/// The case files and the cache are inputs to later runs, even with --overwrite.
+fn check_reserved(name: &str, output: &str, reserved: &[std::path::PathBuf]) -> Result<(), cli::ArgError> {
+    if let Some(path) = reserved.iter().find(|p| cli::same_file(output, &p.to_string_lossy())) {
+        return Err(cli::refused(cli::E_ARG_PLACE, format!("{name} '{output}' would replace '{}'. Choose a file separate from the timeline and its state", path.display())));
+    }
+    Ok(())
+}
+
 /// `--state CSV`: where what caarea keeps of a timeline is, and what it holds, one line a
 /// key; with `--state-part NAME`, that part alone, written to `--state-output FILE` (the
 /// standard output when the file is `-` or not given). The process table and the findings
@@ -314,6 +327,11 @@ fn state_command(timeline: &Path, part: Option<&str>, output: Option<&str>, over
             None => Ok(()),
         };
     };
+    if let Some(file) = output.filter(|o| *o != "-") {
+        let mut reserved = state::reserved_files(timeline);
+        reserved.push(timeline.to_owned());
+        check_reserved("--state-output", file, &reserved)?;
+    }
     let text = state::part(timeline, part)?;
     match output.filter(|o| *o != "-") {
         None => {
@@ -331,6 +349,20 @@ fn state_command(timeline: &Path, part: Option<&str>, output: Option<&str>, over
         }
     }
     Ok(())
+}
+
+/// Assign an analyst's hint only to rows that did not identify their own computer.
+fn name_file_rows<'a>(path: &Path, rows: impl IntoIterator<Item = &'a mut Event>, hostname: Option<&str>) {
+    let mut unknown = 0;
+    for row in rows.into_iter().filter(|e| e.computer == "Unknown") {
+        match hostname {
+            Some(name) => row.computer = name.to_string(),
+            None => unknown += 1,
+        }
+    }
+    if unknown > 0 {
+        eprintln!("[{}] {}: the file does not say which computer it is from; its {} row(s) have computer Unknown. --hostname NAME names it", cli::W_HOST_UNKNOWN, path.display(), unknown);
+    }
 }
 
 /// Main function to run the tool
@@ -540,13 +572,26 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     ends_in_order("--hunt-from", hunt_from, "--hunt-to", hunt_to).map_err(cli::ArgError)?;
     let process_tree = matches.get_flag("process_tree") || procs_csv.is_some();
     cli::validate_input(&directories, &files, output, modules, true, true).map_err(cli::ArgError)?;
+    let reserved = state::reserved_files(Path::new(output));
+    for path in &reserved {
+        // The case marker is read only. The state and cache can be updated even by
+        // a run that merely drops obsolete tables from a previous timeline.
+        if path.file_name().is_some_and(|n| n == casefile::CASE_MARK) {
+            continue;
+        }
+        if let Some(why) = cli::output_is_evidence("Timeline state", &path.to_string_lossy(), &directories, &files) {
+            return Err(cli::ArgError(why).into());
+        }
+    }
     // an output is one file: two that name the same one would write over each other
     let outputs = [("--output", Some(output)), ("--process-tree-output", procs_csv.as_ref()), ("--hunt-output", hunt_csv.as_ref())];
     for (n, (name, path)) in outputs.iter().enumerate() {
         let Some(path) = path else { continue };
+        cli::validate_csv_place(name, path)?;
         if let Some(why) = cli::output_is_evidence(name, path, &directories, &files) {
             return Err(cli::ArgError(why).into());
         }
+        check_reserved(name, path, &reserved)?;
         if let Some((other, _)) = outputs[..n].iter().find(|(_, p)| p.is_some_and(|p| cli::same_file(p, path))) {
             return Err(cli::refused(cli::E_ARG_PLACE, format!("{} names the same file as {} ('{}'): each output needs a file of its own", name, other, path)).into());
         }
@@ -599,7 +644,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     ingest::set_stage_limits(limits[0], limits[1]);
     // said on every run: the switch is of the process, and the window runs several
     ingest::follow_links_outside(matches.get_flag("follow_links"));
-    let workspace = {
+    let mut workspace = {
         let _t = Phase::start("ingest (stage archives, images, carve)");
         ingest::prepare_evidence(directories.as_deref(), files.as_deref(), silent, stage_dir.as_deref(), carve)?
     };
@@ -609,6 +654,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let run_windows = modules == "windows" || modules == "all";
     let run_linux = modules == "linux" || modules == "all";
 
+    // Records carved directly bypass the directory parsers. Apply their module
+    // selection here too, before reporting row counts or resolving parents.
+    let selected = |e: &Event| match e.artifact.split(':').next() {
+        Some("linux") => run_linux,
+        Some("evtx") => run_evtx,
+        Some("ntfs" | "prefetch") => run_windows,
+        _ => modules == "all",
+    };
+    for (path, range) in workspace.file_blob_rows.drain(..) {
+        name_file_rows(&path, workspace.events[range].iter_mut().filter(|e| selected(e)), hostname.as_deref());
+    }
+    workspace.events.retain(selected);
     let mut all_events: Vec<Event> = vec![];
     let targets_total = workspace.directories.len() + workspace.files.len();
     let mut targets_done = 0usize;
@@ -682,7 +739,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let _t = Phase::start(format!("linux {}", path.display()));
             let before = dir_events.len();
             dir_events.extend(parsers::linux::process_linux_listing(&listing, silent, tz_override.as_ref())?);
-            family("linux", before, &dir_events);
+            if progress::on() {
+                let mut groups = std::collections::BTreeMap::new();
+                for e in &dir_events[before..] {
+                    *groups.entry(progress::linux_group(&e.artifact)).or_insert(0_u64) += 1;
+                }
+                progress::emit("family", serde_json::json!({
+                    "family": "linux", "rows": dir_events.len() - before, "target": label, "groups": groups
+                }));
+            }
+        }
+        if let Some(blob) = workspace.file_blob_dirs.get(dir) {
+            name_file_rows(blob, &mut dir_events, hostname.as_deref());
         }
         targets_done += 1;
         let host = dir_events.first().map(|e| e.computer.clone());
@@ -742,24 +810,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // said it already); a row whose file does not say its computer is said, or named
         let rows = &mut all_events[rows_before..];
         utils::stamp_source_file(rows, &utils::source_file_name(path, path));
-        let unknown = rows.iter().filter(|e| e.computer == "Unknown").count();
-        if unknown > 0 {
-            match &hostname {
-                Some(name) => {
-                    for e in rows.iter_mut().filter(|e| e.computer == "Unknown") {
-                        e.computer = name.clone();
-                    }
-                }
-                None => eprintln!("[{}] {}: the file does not say which computer it is from; its {} row(s) have computer Unknown. --hostname NAME names it", cli::W_HOST_UNKNOWN, path.display(), unknown),
-            }
-        }
+        name_file_rows(path, rows, hostname.as_deref());
         targets_done += 1;
         progress::emit("target_done", serde_json::json!({"n": targets_done, "of": targets_total, "target": file, "rows": all_events.len() - rows_before, "total": all_events.len()}));
     }
 
     // Rows produced by ingestion itself (carved records)
     progress::emit("reading_done", serde_json::json!({"rows": all_events.len() + workspace.events.len()}));
-    all_events.extend(workspace.events.iter().cloned());
+    all_events.append(&mut workspace.events);
 
     // One host under its short name and its full one (the registry writes `DC01`, the
     // event logs of a domain member `DC01.dev.corp.test`) is one host: folded before the
@@ -965,6 +1023,36 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert!(events.iter().any(|e| e == &live), "live twin must survive untagged");
         assert!(events.iter().any(|e| e.artifact.ends_with(":vss [2026-09-01T00:00:00Z]") && e.processname == "evil.exe"));
+    }
+
+    #[test]
+    fn carved_twins_keep_the_lowest_numeric_byte_offset() {
+        for origin in [provenance::Origin::Carved, provenance::Origin::CarvedDeleted] {
+            for prefix in ["", "pagefile.sys "] {
+                let mut events: Vec<_> = ["@0x100", "@0xff"].into_iter().map(|pos| {
+                    let mut e = ev("2026-09-04T08:00:00.000000Z", "x.exe", "x.exe", 1);
+                    tag_events(std::slice::from_mut(&mut e), &Provenance::new(origin, format!("{prefix}{pos}")));
+                    e
+                }).collect();
+                assert_eq!(dedup_events(&mut events), 1);
+                assert_eq!(provenance::split(&events[0].artifact).1.detail, format!("{prefix}@0xff"));
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_toi_window_keeps_microseconds() {
+        let (start, end) = resolve_time_window(Some("2026-09-24T12:00:00.123456Z"), 0.0001, None, None).unwrap();
+        assert_eq!(start.as_deref(), Some("2026-09-24T11:59:59.763456Z"));
+        assert_eq!(end.as_deref(), Some("2026-09-24T12:00:00.483456Z"));
+    }
+
+    #[test]
+    fn toi_window_must_have_representable_bounds() {
+        for width in [24.0, 1.0e15] {
+            let err = resolve_time_window(Some("9999-12-31T12:00:00Z"), width, None, None).unwrap_err();
+            assert!(err.contains("E-ARG-03"), "{err}");
+        }
     }
 
     #[test]

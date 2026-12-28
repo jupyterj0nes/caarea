@@ -1,10 +1,11 @@
 use chrono::Local;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use vshadow::VssVolume;
 
-use crate::ingest::linux_image::{GroupShare, Joined, ReadSeek};
+use crate::ingest::linux_image::{GroupShare, Joined};
+use evidencefs::SharedReader;
 use crate::utils::filetime_to_iso;
 use crate::provenance::Provenance;
 
@@ -1001,41 +1002,24 @@ fn filetime_to_systemtime(ft: u64) -> Option<std::time::SystemTime> {
 /// Shadow Copy, each with its provenance (`vss` plus the snapshot creation time).
 #[derive(Debug, Clone)]
 pub struct ImageExtraction {
+    pub missing_pvs: Vec<String>,
     pub live_dir: PathBuf,
     pub shadow_dirs: Vec<(PathBuf, Provenance)>,
 }
 
 /// A disk image or a live device, opened with the reader of its format: the disk as it is
 /// read, its size, and what the console says of it.
-pub(crate) fn open_image_reader(image_path: &Path) -> Result<(Box<dyn ReadSeek>, u64, String), String> {
+pub(crate) fn open_image_reader(image_path: &Path) -> Result<(SharedReader, u64, String), String> {
     let path_str = image_path.to_string_lossy().to_string();
     let gb = |size: u64| size as f64 / 1_073_741_824.0;
     if crate::ingest::live::is_live_volume(&path_str) {
         let (reader, size) = crate::ingest::live::open_live_volume(&path_str)?;
         let what = if crate::ingest::live::is_physical_drive(&path_str) { "disk" } else { "volume" };
-        return Ok((Box::new(reader), size, format!("Live {} {}: {:.2} GB, read directly from the device", what, path_str, gb(size))));
+        return Ok((SharedReader::with_len(Box::new(reader), size), size, format!("Live {} {}: {:.2} GB, read directly from the device", what, path_str, gb(size))));
     }
-    match image_kind(image_path) {
-        ImageKind::Ewf => {
-            let reader = ewf::EwfReader::open(&path_str).map_err(|e| format!("Failed to open E01 image: {}", e))?;
-            let size = reader.total_size();
-            Ok((Box::new(BufReader::new(reader)), size, format!("E01 acquired capacity: {:.2} GB", gb(size))))
-        }
-        ImageKind::Vmdk => {
-            let reader = crate::ingest::vmdk::VmdkReader::open(&path_str).map_err(|e| format!("Failed to open VMDK image: {}", e))?;
-            let size = reader.total_size();
-            Ok((Box::new(BufReader::new(reader)), size, format!("VMDK virtual disk capacity: {:.2} GB", gb(size))))
-        }
-        ImageKind::Vhd => {
-            let (reader, size) = crate::ingest::vhd::open_virtual_disk(&path_str).map_err(|e| format!("Failed to open virtual disk: {}", e))?;
-            Ok((Box::new(BufReader::new(reader)), size, format!("Virtual disk capacity: {:.2} GB", gb(size))))
-        }
-        ImageKind::Raw => {
-            let file = File::open(image_path).map_err(|e| e.to_string())?;
-            let size = file.metadata().map_err(|e| e.to_string())?.len();
-            Ok((Box::new(BufReader::new(file)), size, format!("RAW disk image capacity: {:.2} GB", gb(size))))
-        }
-    }
+    let image = evidencefs::source::open_image(image_path).map_err(|e| e.to_string())?;
+    let description = format!("{} disk image capacity: {:.2} GB", image.kind.label(), gb(image.size));
+    Ok((image.reader, image.size, description))
 }
 
 /// The folder an image is staged in, under the staging folder: the stem of its name
@@ -1089,21 +1073,19 @@ pub fn unpack_disk_image_as(
 
     let (mut reader, total_size, said) = open_image_reader(image_path)?;
     log_message(silent, &format!("  ├─ {}", said));
-    let shadow_dirs = process_seekable_image(&mut reader, total_size, &live_dir, &vss_root, share, silent)?;
-
-    Ok(ImageExtraction { live_dir, shadow_dirs })
+    process_seekable_image(&mut reader, total_size, &live_dir, &vss_root, share, silent)
 }
 
 /// Processes a seekable disk image: locates partitions, extracts artifacts from the live volume
 /// and from every Volume Shadow Copy store. Returns the shadow copy directories with their tags.
-fn process_seekable_image<R: Read + Seek>(
-    reader: &mut R,
+fn process_seekable_image(
+    reader: &mut SharedReader,
     image_size: u64,
     live_dir: &Path,
     vss_root: &Path,
     share: &GroupShare,
     silent: bool,
-) -> Result<Vec<(PathBuf, Provenance)>, Box<dyn std::error::Error>> {
+) -> Result<ImageExtraction, Box<dyn std::error::Error>> {
     let partitions = find_ntfs_partitions(reader, image_size).map_err(|e| format!("Partition scan error: {}", e))?;
 
     // Linux file systems: ext and XFS partitions, ext4 and XFS logical volumes inside LVM,
@@ -1112,7 +1094,7 @@ fn process_seekable_image<R: Read + Seek>(
     if partitions.is_empty() && linux.is_empty() {
         return Err("No NTFS, ext4 or XFS partitions found in disk image (check if BitLocker or LUKS encrypted)".into());
     }
-    // a volume group that lies on several images is read once, with the first of them
+    // a volume group that lies on several images is read once, with the first by path
     linux.lvm.retain(|offset| match share.elsewhere.iter().find(|(at, _, _)| at == offset) {
         Some((_, vg, owner)) => {
             log_message(silent, &format!("  ├─ LVM at {:#x}: a physical volume of the group {}, read with {}", offset, vg, owner.display()));
@@ -1120,15 +1102,30 @@ fn process_seekable_image<R: Read + Seek>(
         }
         None => true,
     });
+    // Retain a bounded view per physical disk. The joined address space is
+    // only used by the legacy mirror reader and partition metadata pass.
+    let mut pvs = Vec::new();
+    let mut collect = |disk: &SharedReader, offsets: &[u64]| {
+        if offsets.is_empty() { return; }
+        let volumes = evidencefs::volume::list_volumes(disk);
+        for &offset in offsets {
+            if let Some(vol) = volumes.iter().find(|v| v.offset == offset && v.kind == evidencefs::VolumeKind::Lvm) {
+                pvs.push((vol.reader(disk), format!("PV at {offset:#x}")));
+            }
+        }
+    };
+    collect(reader, &linux.lvm);
     let staged = if share.with.is_empty() {
-        crate::ingest::linux_image::extract_linux_volumes(reader, &linux, live_dir)
+        let mapped = evidencefs::VolumeGroup::assemble(pvs);
+        crate::ingest::linux_image::extract_linux_volumes_of(reader, &linux, live_dir, &[], Some(&mapped))
     } else {
         let mut disks = Joined::new(Box::new(&mut *reader), image_size);
         let mut others: Vec<(u64, String)> = Vec::new();
         for (path, offsets) in &share.with {
             match open_image_reader(path) {
                 Ok((other, size, _)) => {
-                    let base = disks.add(other, size);
+                    collect(&other, offsets);
+                    let base = disks.add(Box::new(other), size);
                     linux.lvm.extend(offsets.iter().map(|o| base + o));
                     others.push((base, path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())));
                     log_message(silent, &format!("  ├─ {} holds {} physical volume(s) of a volume group of this image: they are read together", path.display(), offsets.len()));
@@ -1136,14 +1133,15 @@ fn process_seekable_image<R: Read + Seek>(
                 Err(e) => log_message(silent, &format!("  ⚠️ {} holds physical volumes of a volume group of this image and cannot be opened: {}", path.display(), e)),
             }
         }
-        crate::ingest::linux_image::extract_linux_volumes_of(&mut disks, &linux, live_dir, &others)
+        let mapped = evidencefs::VolumeGroup::assemble(pvs);
+        crate::ingest::linux_image::extract_linux_volumes_of(&mut disks, &linux, live_dir, &others, Some(&mapped))
     };
     for line in &staged.lines {
         log_message(silent, line);
     }
     if partitions.is_empty() {
         log_message(silent, &format!("  └─ Linux image: {} file system(s), {} artifacts staged", staged.volumes, staged.files));
-        return Ok(Vec::new());
+        return Ok(ImageExtraction { live_dir: live_dir.to_owned(), shadow_dirs: Vec::new(), missing_pvs: staged.missing_pvs });
     }
 
     log_message(
@@ -1245,7 +1243,7 @@ fn process_seekable_image<R: Read + Seek>(
         ),
     );
 
-    Ok(shadow_dirs)
+    Ok(ImageExtraction { live_dir: live_dir.to_owned(), shadow_dirs, missing_pvs: staged.missing_pvs })
 }
 
 #[cfg(test)]

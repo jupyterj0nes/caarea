@@ -20,10 +20,9 @@ flate2 = "1.0"
 # zstd-compressed clusters of QCOW2 images (already built for the journal reader)
 zstd = { version = "0.13", default-features = false }
 walkdir = "2.3"
-ewf = "0.4"
+evidencefs = { path = "../evidencefs" }
 ntfs = "0.4"
 mft = "0.7"
-ext4-view = { version = "1.0", features = ["std"] }
 systemd-journal-reader = "0.1.1"
 lzma-rs = "0.3"
 # bzip2 logs (`auth.log.2.bz2`), decoded in Rust: no C code to build
@@ -45,7 +44,7 @@ eframe = { version = "0.37", optional = true, default-features = false, features
 egui = { version = "0.37", optional = true }
 softwin = { version = "0.1.0", optional = true }
 rfd = { version = "0.17", optional = true }
-image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "bmp", "gif"] }
 
 [features]
 # The window is part of the binary, so a double click opens it. `cargo build --release

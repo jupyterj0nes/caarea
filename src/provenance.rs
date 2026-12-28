@@ -98,6 +98,18 @@ impl Provenance {
         Provenance::new(Origin::Carved, detail)
     }
 
+    /// Hex offsets in the CSV have no leading zeroes. Compare their values before
+    /// using the full detail as a tie breaker, including for a named container.
+    pub(crate) fn precedence(&self) -> (u8, u64, &str) {
+        let offset = match self.origin {
+            Origin::Carved | Origin::CarvedDeleted => self.detail.rsplit_once("@0x")
+                .and_then(|(_, tail)| tail.split_ascii_whitespace().next())
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok()).unwrap_or(u64::MAX),
+            _ => 0,
+        };
+        (self.origin.rank(), offset, &self.detail)
+    }
+
     pub fn is_live(&self) -> bool {
         self.origin == Origin::Live
     }

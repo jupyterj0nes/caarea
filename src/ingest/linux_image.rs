@@ -19,7 +19,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
-use ext4_view::{Ext4, Ext4Read, FileType};
+use evidencefs::ext4_view::{Ext4, Ext4Read, FileType};
 
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 const GPT_LINUX_FS_GUID: [u8; 16] = [
@@ -986,43 +986,43 @@ struct LogicalVolume {
     unread_segments: usize,
 }
 
-/// What one physical volume tells of its group: the group, itself, and the logical
-/// volumes with the segments that lie on it.
+/// Keep individual identities until the newest group metadata is known.
 struct PvView {
-    /// Its own UUID, without dashes.
     pv_id: String,
-    /// Bytes in an extent.
-    extent: u64,
-    lvs: Vec<LogicalVolume>,
-    /// The whole group, as the metadata of this volume tells it.
     meta: super::lvm_meta::Group,
 }
 
-/// The logical volumes of the LVM2 physical volume at `pv_offset`, each with the map of
-/// where its segments lie on the image. The metadata text is read here and not by the
-/// `lvm2` crate: the crate refuses the whole group when one volume of it is striped over
-/// two disks, and a host with one such volume beside its root would give nothing.
-fn logical_volumes(reader: &mut dyn ReadSeek, pv_offset: u64) -> Result<PvView, String> {
+fn pv_view(reader: &mut dyn ReadSeek, pv_offset: u64) -> Result<PvView, String> {
     let pv_id = super::lvm_meta::read_pv_uuid(reader, pv_offset).ok_or("no LVM2 label")?;
     let text = super::lvm_meta::read_text(reader, pv_offset).ok_or("no metadata area, or no text in it")?;
     let meta = super::lvm_meta::group_of_text(&text).ok_or("the metadata text is not written as LVM writes it")?;
-    let extent = meta.extent_sectors * 512;
-    if extent == 0 {
-        return Err("the metadata gives no extent size".to_string());
-    }
-    let Some(own) = meta.pvs.iter().find(|pv| pv.id.replace('-', "") == pv_id) else {
+    if meta.physical_volume(&pv_id).is_none() {
         return Err("the metadata does not name this physical volume".to_string());
-    };
+    }
+    Ok(PvView { pv_id, meta })
+}
+
+/// Translate *one* committed generation to physical runs, also for older PVs.
+/// CAAREA keeps its specialised mirror and RAID1 recovery on top of these runs.
+fn logical_volumes(meta: &super::lvm_meta::Group, own: &super::lvm_meta::Pv, pv_offset: u64, extent: u64) -> Option<Vec<LogicalVolume>> {
+    let base = pv_offset.checked_add(own.pe_start.checked_mul(512)?)?;
     let mut lvs = Vec::new();
     for lv in &meta.lvs {
         let mut found = LogicalVolume { name: lv.name.clone(), runs: Vec::new(), size: 0, unread_segments: 0 };
         for seg in &lv.segments {
-            found.size = found.size.max((seg.start + seg.count) * extent);
+            let start = seg.start.checked_mul(extent)?;
+            let len = seg.count.checked_mul(extent)?;
+            if start != found.size || len == 0 {
+                return None;
+            }
+            found.size = start.checked_add(len)?;
             // a linear segment (`striped`, one stripe) is a plain stretch of one physical
             // volume: so many extents after the place its extents start at
             match seg.areas.first() {
-                Some((pv_name, first)) if seg.kind == "striped" && seg.stripe_count == 1 && *pv_name == own.name => {
-                    found.runs.push((seg.start * extent, seg.count * extent, pv_offset + own.pe_start * 512 + first * extent));
+                Some((pv_name, first)) if seg.kind == "striped" && seg.stripe_count == 1 && seg.areas.len() == 1 && *pv_name == own.name => {
+                    let offset = base.checked_add(first.checked_mul(extent)?)?;
+                    offset.checked_add(len)?;
+                    found.runs.push((start, len, offset));
                 }
                 _ => found.unread_segments += 1,
             }
@@ -1031,7 +1031,7 @@ fn logical_volumes(reader: &mut dyn ReadSeek, pv_offset: u64) -> Result<PvView, 
     }
     // by name, as the volumes always came
     lvs.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(PvView { pv_id, extent, lvs, meta })
+    Some(lvs)
 }
 
 /// Adds what another physical volume of the same group places to the volumes known so far:
@@ -1066,11 +1066,8 @@ struct VolumeGroup {
     seen: Vec<String>,
 }
 
-/// Reads every physical volume and puts the groups together. Two physical volumes are of
-/// one group when the name and the UUID of the group are the same: two hosts both have a
-/// `vg0`. A group may lie on several physical volumes, and each of them tells the whole
-/// group but places only the segments it holds itself: what each one places is put
-/// together, volume by volume. `shown` says an offset as the console does.
+/// Group by UUID so a rename never detaches a disk. Apply the newest map to
+/// every PV by its label UUID, never by a stale alias or a device path.
 fn volume_groups(reader: &mut dyn ReadSeek, pv_offsets: &[u64], shown: &dyn Fn(u64) -> String, lines: &mut Vec<String>) -> Vec<VolumeGroup> {
     struct Found {
         at: u64,
@@ -1078,7 +1075,7 @@ fn volume_groups(reader: &mut dyn ReadSeek, pv_offsets: &[u64], shown: &dyn Fn(u
     }
     let mut groups: Vec<Vec<Found>> = Vec::new();
     for &pv_offset in pv_offsets {
-        let view = match logical_volumes(reader, pv_offset) {
+        let view = match pv_view(reader, pv_offset) {
             Ok(found) => found,
             Err(e) => {
                 let is_pv = is_lvm_label(reader, pv_offset);
@@ -1091,13 +1088,14 @@ fn volume_groups(reader: &mut dyn ReadSeek, pv_offsets: &[u64], shown: &dyn Fn(u
             }
         };
         let found = Found { at: pv_offset, view };
-        match groups.iter_mut().find(|g| g[0].view.meta.name == found.view.meta.name && g[0].view.meta.id == found.view.meta.id) {
+        match groups.iter_mut().find(|g| g[0].view.meta.id == found.view.meta.id) {
             Some(group) => group.push(found),
             None => groups.push(vec![found]),
         }
     }
     let mut out = Vec::new();
-    for mut group in groups {
+    'groups: for mut group in groups {
+        group.sort_by_key(|f| std::cmp::Reverse(f.view.meta.seqno));
         let name = group[0].view.meta.name.clone();
         // every copy of the metadata counts the changes made to the group: copies that do
         // not agree mean a disk was away from the group for a while
@@ -1111,16 +1109,33 @@ fn volume_groups(reader: &mut dyn ReadSeek, pv_offsets: &[u64], shown: &dyn Fn(u
                 said.join(", ")
             ));
         }
-        // the newest first: a segment it places is not placed again by an older copy
-        group.sort_by_key(|f| std::cmp::Reverse(f.view.meta.seqno));
-        let mut vg = VolumeGroup { name, extent: group[0].view.extent, lvs: Vec::new(), meta: None, seen: Vec::new() };
-        for found in group {
-            vg.seen.push(found.view.pv_id);
-            merge_volumes(&mut vg.lvs, found.view.lvs);
-            if vg.meta.is_none() {
-                vg.meta = Some(found.view.meta);
+        let meta = &group[0].view.meta;
+        let Some(extent) = meta.extent_sectors.checked_mul(512).filter(|n| *n != 0) else {
+            lines.push(format!("  ⚠️ Volume group {name}: invalid extent size"));
+            continue;
+        };
+        let mut vg = VolumeGroup { name, extent, lvs: Vec::new(), meta: None, seen: Vec::new() };
+        for found in &group {
+            if found.view.meta.seqno == meta.seqno && &found.view.meta != meta {
+                lines.push(format!("  ⚠️ Volume group {}: conflicting maps at seqno {}", vg.name, meta.seqno));
+                continue 'groups;
             }
+            let Some(own) = meta.physical_volume(&found.view.pv_id) else {
+                lines.push(format!("  ⚠️ Volume group {}: PV {} is absent from seqno {}", vg.name, found.view.pv_id, meta.seqno));
+                continue;
+            };
+            if vg.seen.contains(&found.view.pv_id) {
+                lines.push(format!("  ⚠️ Volume group {}: duplicate PV {}", vg.name, found.view.pv_id));
+                continue 'groups;
+            }
+            let Some(lvs) = logical_volumes(meta, own, found.at, extent) else {
+                lines.push(format!("  ⚠️ Volume group {}: inconsistent extent map", vg.name));
+                continue 'groups;
+            };
+            vg.seen.push(found.view.pv_id.clone());
+            merge_volumes(&mut vg.lvs, lvs);
         }
+        vg.meta = Some(meta.clone());
         if let Some(meta) = &vg.meta {
             let away: Vec<String> = meta.pvs.iter().filter(|pv| !vg.seen.contains(&pv.id.replace('-', ""))).map(said_pv).collect();
             if !away.is_empty() {
@@ -1343,7 +1358,7 @@ impl Seek for Joined<'_> {
 }
 
 /// What an image shares with the other images of a run: a volume group that lies on the
-/// disks of several images is read once, with the first of them.
+/// disks of several images is read once, with the first by path.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct GroupShare {
     /// Physical volumes of other images that are read with this one: the image, and where
@@ -1364,21 +1379,22 @@ pub(crate) struct PvSeen {
     pub vg_id: String,
 }
 
-/// Says which image reads each volume group that lies on several images: the first of
-/// them, in the order given, with the physical volumes of the others. A group is one by
-/// its name and its UUID together.
+/// Assign each VG to its first image in path order, just as evidencefs does.
+/// Reordering the same inputs must not change the source_file prefix or LV numbering.
 pub(crate) fn share_out(images: &[PathBuf], seen: &[PvSeen]) -> Vec<GroupShare> {
     let mut out = vec![GroupShare::default(); images.len()];
+    let mut ordered: Vec<_> = seen.iter().collect();
+    ordered.sort_by_key(|pv| (&images[pv.image], pv.offset, pv.image));
     let mut groups: Vec<(&str, &str)> = Vec::new();
-    for pv in seen {
-        if !groups.contains(&(pv.vg.as_str(), pv.vg_id.as_str())) {
+    for &pv in &ordered {
+        if !groups.iter().any(|&(_, id)| id == pv.vg_id) {
             groups.push((&pv.vg, &pv.vg_id));
         }
     }
     for (vg, vg_id) in groups {
-        let of_group = || seen.iter().filter(move |pv| pv.vg == vg && pv.vg_id == vg_id);
-        let Some(owner) = of_group().map(|pv| pv.image).min() else { continue };
-        for pv in of_group().filter(|pv| pv.image != owner) {
+        let mut members = ordered.iter().copied().filter(|pv| pv.vg_id == vg_id);
+        let Some(owner) = members.next().map(|pv| pv.image) else { continue };
+        for pv in members.filter(|pv| pv.image != owner) {
             match out[owner].with.iter_mut().find(|(image, _)| *image == images[pv.image]) {
                 Some((_, offsets)) => offsets.push(pv.offset),
                 None => out[owner].with.push((images[pv.image].clone(), vec![pv.offset])),
@@ -1434,7 +1450,7 @@ fn looks_of(images: usize, seen: &[(usize, String, String, usize)]) -> Vec<(bool
         .map(|image| {
             let mut mine = seen.iter().filter(|pv| pv.0 == image).peekable();
             let holds = mine.peek().is_some();
-            let waits = mine.any(|pv| seen.iter().filter(|other| other.1 == pv.1 && other.2 == pv.2).count() < pv.3);
+            let waits = mine.any(|pv| seen.iter().filter(|other| other.2 == pv.2).count() < pv.3);
             (holds, waits)
         })
         .collect()
@@ -1461,6 +1477,7 @@ fn foreign_content(reader: &mut dyn ReadSeek, offset: u64) -> Option<&'static st
 
 enum Source {
     Partition(u64),
+    Mapped(evidencefs::SharedReader),
     Logical { runs: Vec<Run>, size: u64 },
 }
 
@@ -1484,6 +1501,7 @@ fn with_volume<T>(reader: &mut dyn ReadSeek, vol: &Volume, f: &mut dyn FnMut(&mu
     }
     match &vol.source {
         Source::Partition(offset) => open_at(reader, *offset, vol.kind, f),
+        Source::Mapped(view) => open_at(&mut view.clone(), 0, vol.kind, f),
         Source::Logical { runs, size } => {
             let mut lv = LvReader { inner: reader, runs, size: *size, pos: 0 };
             open_at(&mut lv, 0, vol.kind, f)
@@ -1493,6 +1511,8 @@ fn with_volume<T>(reader: &mut dyn ReadSeek, vol: &Volume, f: &mut dyn FnMut(&mu
 
 /// What staging the Linux volumes of an image gave.
 pub struct LinuxExtraction {
+    /// Missing physical volumes, kept separate from human-readable progress.
+    pub missing_pvs: Vec<String>,
     /// File systems read.
     pub volumes: usize,
     /// Files staged.
@@ -1506,12 +1526,12 @@ pub struct LinuxExtraction {
 /// folder it always had (`linux_partition_<n>`, `lvm_<n>/lv_<name>`); the volumes of the
 /// same host join its tree.
 pub fn extract_linux_volumes<R: Read + Seek>(reader: &mut R, parts: &LinuxPartitions, live_dir: &Path) -> LinuxExtraction {
-    extract_linux_volumes_of(reader, parts, live_dir, &[])
+    extract_linux_volumes_of(reader, parts, live_dir, &[], None)
 }
 
 /// [`extract_linux_volumes`] on several disks read as one ([`Joined`]): `others` says
 /// where each disk after the first starts and how it is named, for the console.
-pub(crate) fn extract_linux_volumes_of(reader: &mut dyn ReadSeek, parts: &LinuxPartitions, live_dir: &Path, others: &[(u64, String)]) -> LinuxExtraction {
+pub(crate) fn extract_linux_volumes_of(reader: &mut dyn ReadSeek, parts: &LinuxPartitions, live_dir: &Path, others: &[(u64, String)], mapped: Option<&[evidencefs::VolumeGroup]>) -> LinuxExtraction {
     let mut lines: Vec<String> = Vec::new();
     let mut vols: Vec<Volume> = Vec::new();
     let shown = |offset: u64| match others.iter().rev().find(|(base, _)| offset >= *base) {
@@ -1531,10 +1551,55 @@ pub(crate) fn extract_linux_volumes_of(reader: &mut dyn ReadSeek, parts: &LinuxP
             source: Source::Partition(offset),
         });
     }
+    let mut missing_pvs = Vec::new();
     let groups = volume_groups(reader, &parts.lvm, &shown, &mut lines);
-    for (k, group) in groups.into_iter().enumerate() {
+    for (k, mut group) in groups.into_iter().enumerate() {
         let vg = group.name.clone();
+        if let Some(meta) = &group.meta {
+            missing_pvs.extend(meta.pvs.iter().filter(|pv| !group.seen.contains(&pv.id.replace('-', "")))
+                .map(|pv| format!("{vg}/{}", pv.name)));
+        }
+        if let (Some(mapped),Some(meta)) = (mapped,&group.meta) {
+            let Some(assembled) = mapped.iter().find(|v| v.vg_id()==meta.id) else {
+                lines.push(format!("  ⚠️ No verified volume map for {vg}"));
+                continue;
+            };
+            for lv in assembled.logical_volumes() {
+                if meta.lv(&lv.name).is_some_and(|l| l.segments.iter().all(|s| s.kind == "mirror")) {
+                    continue;
+                }
+                if let Some(reason) = assembled.unreadable_reason(lv) {
+                    lines.push(format!("  ⚠️ Logical volume {vg}/{} skipped: {reason}", lv.name));
+                    continue;
+                }
+                let kind = match lv.kind {
+                    evidencefs::VolumeKind::Ext => FsKind::Ext,
+                    evidencefs::VolumeKind::Xfs => FsKind::Xfs,
+                    _ => {
+                        lines.push(format!("  ├─ {vg}/{} skipped ({})",lv.name,lv.kind.label()));
+                        continue;
+                    }
+                };
+                let mut view = assembled.reader(lv);
+                let (uuid, label) = read_identity(&mut view, 0, kind);
+                let name = lv.name.replace(['/', '\\'], "_");
+                vols.push(Volume {
+                    kind,
+                    what: format!("logical volume {vg}/{} ({})", lv.name, kind.word()),
+                    dir: live_dir.join(format!("lvm_{k}")).join(format!("lv_{name}")),
+                    facts: VolumeFacts { uuid, label, part_number: None, part_uuid: None, lvm: Some((vg.clone(), lv.name.clone())) },
+                    source: Source::Mapped(view),
+                });
+            }
+            // Only legacy mirrors still require CAAREA's own run mapper.
+            // Keep their hidden legs. Never bypass a dm-raid integrity failure.
+            group.lvs.retain(|lv| meta.lv(&lv.name).is_some_and(|l| !l.visible || l.segments.iter().all(|s| s.kind == "mirror")));
+        }
         for lv in readable_volumes(group, &mut lines) {
+            if lv.unread_segments > 0 {
+                lines.push(format!("  ⚠️ Logical volume {vg}/{} skipped: {} unavailable segment(s)", lv.name, lv.unread_segments));
+                continue;
+            }
             let name = lv.name.replace(['/', '\\'], "_");
             let mut view = LvReader { inner: &mut *reader, runs: &lv.runs, size: lv.size, pos: 0 };
             let kind = if verify_ext4_superblock(&mut view, 0) {
@@ -1552,9 +1617,6 @@ pub(crate) fn extract_linux_volumes_of(reader: &mut dyn ReadSeek, parts: &LinuxP
                 continue;
             };
             let (uuid, label) = read_identity(&mut view, 0, kind);
-            if lv.unread_segments > 0 {
-                lines.push(format!("  ⚠️ Logical volume {}/{}: {} of its segments are not in what was given; files that lie there cannot be copied", vg, lv.name, lv.unread_segments));
-            }
             vols.push(Volume {
                 kind,
                 what: format!("logical volume {}/{} ({})", vg, lv.name, kind.word()),
@@ -1612,7 +1674,7 @@ pub(crate) fn extract_linux_volumes_of(reader: &mut dyn ReadSeek, parts: &LinuxP
             lines.push(format!("  ⚠️ {}: the walk of {} stopped at its limit of entries; files past it are not copied", vol.what, super::first_few(&tally.cut)));
         }
     }
-    LinuxExtraction { volumes: vols.len(), files, lines }
+    LinuxExtraction { volumes: vols.len(), files, lines, missing_pvs }
 }
 
 #[cfg(test)]
@@ -1792,6 +1854,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn incomplete_linear_volumes_do_not_stage_partial_evidence() {
+        let (a, _) = two_disks(VG_ID, 7, 7);
+        let mut disk = std::io::Cursor::new(a);
+        let parts = LinuxPartitions { ext4: vec![], xfs: vec![], lvm: vec![0], table: vec![] };
+        let dir = scratch("missing-pv");
+        let staged = extract_linux_volumes(&mut disk, &parts, &dir);
+        assert_eq!(staged.missing_pvs, ["vg0/pv1"]);
+        assert_eq!((staged.volumes, staged.files), (0, 0));
+        assert!(staged.lines.iter().any(|line| line.contains("unavailable segment")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_group_with_a_disk_not_given_says_which_one_is_missing() {
         let (a, _) = two_disks(VG_ID, 7, 7);
         let mut disk = std::io::Cursor::new(a);
@@ -1804,6 +1879,18 @@ pub(crate) mod tests {
         lines.clear();
         let lvs = readable_volumes(groups.into_iter().next().unwrap(), &mut lines);
         assert_eq!((lvs.len(), lvs[0].runs.len(), lvs[0].unread_segments), (1, 1, 1));
+    }
+
+    #[test]
+    fn lvm_staging_owner_and_offsets_are_independent_of_argument_order() {
+        let paths = ["z.raw", "a.raw", "k.raw"].map(PathBuf::from);
+        let pv = |image, offset| PvSeen { image, offset, vg: "data".into(), vg_id: "id".into() };
+        let forward = share_out(&paths, &[pv(0, 8192), pv(0, 4096), pv(1, 0), pv(2, 0)]);
+        assert_eq!(forward[1].with, vec![(paths[2].clone(), vec![0]), (paths[0].clone(), vec![4096, 8192])]);
+        let reversed = [paths[2].clone(), paths[1].clone(), paths[0].clone()];
+        let mut backward = share_out(&reversed, &[pv(0, 0), pv(1, 0), pv(2, 4096), pv(2, 8192)]);
+        backward.reverse();
+        assert_eq!(forward, backward);
     }
 
     #[test]
@@ -1837,6 +1924,18 @@ pub(crate) mod tests {
         // with the image of that disk, none waits; a group of the same name is another group
         assert_eq!(looks_of(2, &[pv(0, "vg0", 2), pv(1, "vg0", 2)]), vec![(true, false), (true, false)]);
         assert_eq!(looks_of(2, &[pv(0, "vg0", 2), (1, "vg0".to_string(), "other".to_string(), 2)]), vec![(true, true), (true, true)]);
+    }
+
+    #[test]
+    fn newest_metadata_places_extents_on_other_disks_too() {
+        let (a, _) = two_disks(VG_ID, 7, 9);
+        let size = a.len() as u64;
+        let new = two_disk_group(VG_ID, 9).replace("\"pv0\", 2", "\"pv0\", 3");
+        let b = physical_volume(PV_B, &new, size as usize);
+        let mut disks = Joined::new(Box::new(std::io::Cursor::new(a)), size);
+        let base = disks.add(Box::new(std::io::Cursor::new(b)), size);
+        let groups = volume_groups(&mut disks, &[0, base], &|o| format!("{o:#x}"), &mut Vec::new());
+        assert_eq!(groups[0].lvs[0].runs[0].2, (1 << 20) + 3 * 4096);
     }
 
     #[test]

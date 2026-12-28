@@ -349,7 +349,7 @@ pub fn logo_image() -> egui::ColorImage {
     let Ok(img) = image::load_from_memory(include_bytes!("../../resources/caarea_logo.png")) else {
         return egui::ColorImage::filled([2, 2], Color32::TRANSPARENT);
     };
-    let small = img.resize_exact(1168, 598, image::imageops::FilterType::Triangle).to_rgb8();
+    let small = img.to_rgb8();
     let (w, h) = (small.width() as usize, small.height() as usize);
     let mut pixels = Vec::with_capacity(w * h);
     for p in small.pixels() {
@@ -411,8 +411,8 @@ pub fn logo_mark() -> (egui::ColorImage, f32) {
         let (c, ink) = if green[i] >= wool[i] * 0.7 && green[i] > 0.0 { (theme::TRAIL, green[i]) } else { (theme::WOOL, wool[i]) };
         p.0 = [(c.r() as f32 * ink) as u8, (c.g() as f32 * ink) as u8, (c.b() as f32 * ink) as u8, (255.0 * ink) as u8];
     }
-    let (sw, sh) = (293u32, 180u32);
-    let small = image::imageops::resize(&rgba, sw, sh, image::imageops::FilterType::Triangle);
-    let pixels = small.pixels().map(|p| Color32::from_rgba_premultiplied(p.0[0], p.0[1], p.0[2], p.0[3])).collect();
+    // Keep the original sampling for large animated marks on high-density displays.
+    let (sw, sh) = (w as u32, h as u32);
+    let pixels = rgba.pixels().map(|p| Color32::from_rgba_premultiplied(p.0[0], p.0[1], p.0[2], p.0[3])).collect();
     (egui::ColorImage::new([sw as usize, sh as usize], pixels), sw as f32 / sh as f32)
 }

@@ -161,7 +161,9 @@ fn classify(path: &Path) -> Option<Kind> {
     None
 }
 
-fn parse_kind(kind: Kind, path: &Path, computer: &str, silent: bool) -> Vec<Event> {
+// Read bytes from the physical path, but only infer a user from the part of
+// the path inside the evidence. A staging folder can live in any user profile.
+fn parse_kind(kind: Kind, path: &Path, evidence_path: &Path, computer: &str, silent: bool) -> Vec<Event> {
     match kind {
         Kind::Prefetch => match prefetch::parse_file(path, computer) {
             Ok(rows) => rows,
@@ -170,8 +172,8 @@ fn parse_kind(kind: Kind, path: &Path, computer: &str, silent: bool) -> Vec<Even
                 Vec::new()
             }
         },
-        Kind::History => psreadline::parse_file(path, computer),
-        Kind::Wer => wer::parse_file(path, computer),
+        Kind::History => psreadline::parse_file_in(path, evidence_path, computer),
+        Kind::Wer => wer::parse_file_in(path, evidence_path, computer),
         Kind::MpLog => mplog::parse_file(path, computer),
         Kind::Pca => pca::parse_file(path, computer),
         Kind::Srum => match srum::parse_file(path, computer) {
@@ -186,9 +188,9 @@ fn parse_kind(kind: Kind, path: &Path, computer: &str, silent: bool) -> Vec<Even
                 Vec::new()
             }
         },
-        Kind::JumpList => jumplists::parse_jumplist(path, computer),
-        Kind::Lnk => jumplists::parse_lnk(path, computer),
-        Kind::Timeline => match timeline::parse_file(path, computer) {
+        Kind::JumpList => jumplists::parse_jumplist_in(path, evidence_path, computer),
+        Kind::Lnk => jumplists::parse_lnk_in(path, evidence_path, computer),
+        Kind::Timeline => match timeline::parse_file_in(path, evidence_path, computer) {
             Ok(rows) => rows,
             Err(e) => {
                 log_message(silent, &format!("  ⚠️ Timeline {}: {}", path.display(), e));
@@ -196,8 +198,8 @@ fn parse_kind(kind: Kind, path: &Path, computer: &str, silent: bool) -> Vec<Even
             }
         },
         Kind::RecentFileCache => recentfilecache::parse_file(path, computer),
-        Kind::Transcript => transcript::parse_file(path, computer),
-        Kind::ClrUsage => clr_usage::parse_file(path, computer),
+        Kind::Transcript => transcript::parse_file_in(path, evidence_path, computer),
+        Kind::ClrUsage => clr_usage::parse_file_in(path, evidence_path, computer),
     }
 }
 
@@ -228,6 +230,11 @@ pub fn process_windows_listing(listing: &crate::parsers::scope::Listing, silent:
     }
     // each file takes the name of the nearest SYSTEM hive above it (`scope`)
     let hosts = listing.windows_hosts();
+    // A directory input can itself be the Users folder.
+    let base = match target.file_name().and_then(|n| n.to_str()) {
+        Some(n) if n.eq_ignore_ascii_case("Users") || n.eq_ignore_ascii_case("Documents and Settings") => target.parent().unwrap_or(target),
+        _ => target,
+    };
     let mut events = Vec::new();
     let mut summary = Vec::new();
     for (kind, paths) in &found {
@@ -238,7 +245,8 @@ pub fn process_windows_listing(listing: &crate::parsers::scope::Listing, silent:
             paths
                 .par_iter()
                 .map(|path| {
-                    let mut file_events = parse_kind(*kind, path, hosts.of(path), silent);
+                    let relative = path.strip_prefix(base).unwrap_or(Path::new(""));
+                    let mut file_events = parse_kind(*kind, path, relative, hosts.of(path), silent);
                     crate::utils::stamp_source_file(&mut file_events, &crate::utils::source_file_name(target, path));
                     file_events
                 })
@@ -279,7 +287,7 @@ pub fn process_windows_file(path: &Path, header: &[u8], silent: bool) -> Option<
     if kind == Kind::Lnk && !jumplists::is_recent_lnk(path) {
         log_message(silent, &format!("  ⚠️ {}: no row, the shortcut is {}", path.display(), jumplists::NOT_RECENT));
     }
-    let mut events = parse_kind(kind, path, &computer, silent);
+    let mut events = parse_kind(kind, path, Path::new(""), &computer, silent);
     crate::utils::stamp_source_file(&mut events, &crate::utils::source_file_name(path, path));
     Some(events)
 }
@@ -301,6 +309,33 @@ mod tests {
         let dir = host_dir.join("C").join("Users").join("bob").join("AppData").join("Roaming").join("Microsoft").join("Windows").join("PowerShell").join("PSReadLine");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("ConsoleHost_history.txt"), format!("{command}\n")).unwrap();
+    }
+
+    #[test]
+    fn profile_inference_stops_at_the_evidence_root() {
+        let tmp = case("profiles");
+        let root = tmp.join("Users/analyst/case/disk/live/partition_0");
+        let report = root.join("WER/ReportArchive/app/Report.wer");
+        std::fs::create_dir_all(report.parent().unwrap()).unwrap();
+        std::fs::write(&report, "EventType=APPCRASH\nAppPath=example.exe\n").unwrap();
+        history(&root, "example");
+        let rows = process_windows_target(&root, true, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().find(|e| e.artifact == "wer").unwrap().subject_username, "");
+        assert_eq!(rows.iter().find(|e| e.artifact != "wer").unwrap().subject_username, "bob");
+        assert_eq!(process_windows_target(&root.join("C/Users"), true, None)[0].subject_username, "bob");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_loose_report_does_not_identify_the_analyst_as_the_subject() {
+        let tmp = case("loose_wer");
+        let report = tmp.join("Users/analyst/Downloads/Report.wer");
+        std::fs::create_dir_all(report.parent().unwrap()).unwrap();
+        std::fs::write(&report, "EventType=APPCRASH\nAppPath=example.exe\n").unwrap();
+        let rows = process_windows_file(&report, &[], true).unwrap();
+        assert_eq!(rows[0].subject_username, "");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

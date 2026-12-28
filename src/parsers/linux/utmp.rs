@@ -112,11 +112,19 @@ pub fn carved_candidate(rec: &[u8]) -> Option<(bool, i32)> {
             continue;
         }
         let secs = i32_at(rec, 340, big) as i64;
-        if !(946_684_800..2_208_988_800).contains(&secs) {
+        let micros = i32_at(rec, 344, big);
+        if !(946_684_800..2_208_988_800).contains(&secs) || !(0..1_000_000).contains(&micros) {
             continue;
         }
         let pid = i32_at(rec, 4, big);
         if !(0..1 << 22).contains(&pid) {
+            continue;
+        }
+        // A short string in a block of arbitrary bytes often begins with a NUL
+        // and hides the rest of the block. Allow one reused field with stale
+        // bytes, but require two consistent fixed-width fields before carving.
+        let padded = |b: &[u8]| b.iter().skip_while(|&&v| v != 0).all(|&v| v == 0);
+        if [&rec[8..40], &rec[44..76], &rec[76..332]].iter().filter(|b| padded(b)).count() < 2 {
             continue;
         }
         let user = cstr(&rec[44..76]);
@@ -137,6 +145,24 @@ pub fn carved_candidate(rec: &[u8]) -> Option<(bool, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carved_sessions_need_a_valid_timeval_and_consistent_string_fields() {
+        let mut r = record(BOOT_TIME, 0, "~", "reboot", "6.8.0", 1710766331);
+        r[344..348].copy_from_slice(&999999i32.to_le_bytes());
+        assert_eq!(carved_candidate(&r), Some((false, BOOT_TIME)));
+        for usec in [-1i32, 1_000_000] {
+            r[344..348].copy_from_slice(&usec.to_le_bytes());
+            assert!(carved_candidate(&r).is_none(), "microseconds {usec}");
+        }
+        r[344..348].fill(0);
+        r[35] = 1;
+        assert!(carved_candidate(&r).is_some(), "tolerate one reused field");
+        r[200] = 2;
+        assert!(carved_candidate(&r).is_none(), "binary data after two string terminators");
+        let logout = record(DEAD_PROCESS, 4321, "pts/2", "", "", 1710766332);
+        assert_eq!(carved_candidate(&logout), Some((false, DEAD_PROCESS)));
+    }
 
     fn record(ut_type: i32, pid: i32, line: &str, user: &str, host: &str, secs: i32) -> Vec<u8> {
         let mut r = vec![0u8; RECORD];

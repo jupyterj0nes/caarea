@@ -107,6 +107,10 @@ fn describe(link: &ShellLink) -> (String, String) {
 }
 
 pub fn parse_jumplist(path: &Path, computer: &str) -> Vec<Event> {
+    parse_jumplist_in(path, path, computer)
+}
+
+pub(super) fn parse_jumplist_in(path: &Path, evidence_path: &Path, computer: &str) -> Vec<Event> {
     let Ok(data) = std::fs::read(path) else { return Vec::new() };
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let lower = name.to_ascii_lowercase();
@@ -116,7 +120,7 @@ pub fn parse_jumplist(path: &Path, computer: &str) -> Vec<Event> {
         parse_custom_destinations(&data, Some(&name))
     };
     let Some(list) = list else { return Vec::new() };
-    let user = user_from_path(path);
+    let user = user_from_path(evidence_path);
     let mtime = file_mtime_iso(path);
     let app = app_label(&list.app_id.clone().unwrap_or_else(|| name.split('.').next().unwrap_or(&name).to_string()));
     let mut events = Vec::new();
@@ -169,6 +173,10 @@ pub fn parse_jumplist(path: &Path, computer: &str) -> Vec<Event> {
 /// The row of a shortcut of a `Recent` folder: its target was opened, last at the time the
 /// shortcut was written. Nothing for a shortcut anywhere else ([`is_recent_lnk`]).
 pub fn parse_lnk(path: &Path, computer: &str) -> Vec<Event> {
+    parse_lnk_in(path, path, computer)
+}
+
+pub(super) fn parse_lnk_in(path: &Path, evidence_path: &Path, computer: &str) -> Vec<Event> {
     if !is_recent_lnk(path) {
         return Vec::new();
     }
@@ -189,7 +197,7 @@ pub fn parse_lnk(path: &Path, computer: &str) -> Vec<Event> {
         artifact: "lnk".to_string(),
         event_id: 0,
         pid: 0,
-        subject_username: user_from_path(path),
+        subject_username: user_from_path(evidence_path),
         target_username: String::new(),
         processname: target,
         commandline: Some(format!("Opened by the user (Recent shortcut; the time is the shortcut's last write, when the target was last opened):{}", details)),

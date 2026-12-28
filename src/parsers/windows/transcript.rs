@@ -106,8 +106,12 @@ fn sessions(text: &str) -> Vec<Session> {
 }
 
 pub fn parse_file(path: &Path, computer: &str) -> Vec<Event> {
+    parse_file_in(path, path, computer)
+}
+
+pub(super) fn parse_file_in(path: &Path, evidence_path: &Path, computer: &str) -> Vec<Event> {
     let Ok(raw) = std::fs::read(path) else { return Vec::new() };
-    parse_text(&decode_text(&raw), &file_mtime_iso(path), &user_from_path(path), computer)
+    parse_text(&decode_text(&raw), &file_mtime_iso(path), &user_from_path(evidence_path), computer)
 }
 
 /// `mtime` is the file's last write time in canonical UTC, or empty.

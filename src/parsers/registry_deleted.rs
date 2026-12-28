@@ -250,7 +250,9 @@ mod tests {
         let put_list = |h: &mut Vec<u8>, cursor: &mut usize, offs: &[u32]| -> u32 {
             let size = (4 + offs.len() * 4).div_ceil(8) * 8;
             let off = *cursor;
-            h[bins + off..bins + off + 4].copy_from_slice(&(-(size as i32)).to_le_bytes());
+            // The deleted keys below must point to free list cells. An allocated
+            // list belongs to a live key and its values would be orphans here.
+            h[bins + off..bins + off + 4].copy_from_slice(&(size as i32).to_le_bytes());
             for (i, o) in offs.iter().enumerate() {
                 h[bins + off + 4 + i * 4..bins + off + 8 + i * 4].copy_from_slice(&o.to_le_bytes());
             }
